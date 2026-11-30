@@ -1906,3 +1906,2459 @@ Helm은 로컬에서 단독으로 실행되는 CLI이지만 실제 Chart를 설�
 #### 한 줄 요약
 
 > Helm은 운영체제에 맞는 CLI 바이너리를 설치하면 사용할 수 있는 Kubernetes 패키지 관리자이다. Minikube로 Kubernetes 클러스터를 구성하고 Kubeconfig를 통해 API Server 연결을 확인한 뒤, `helm version`, `helm list`, `helm lint`, `helm template` 등의 명령어로 설치 및 실행 환경을 검증할 수 있다.
+
+## Helm 차트 설치
+
+### Helm Chart 설치 완벽 이해: WordPress 배포부터 Repository, Release, Kubernetes 리소스 및 Minikube 접속까지
+
+Helm은 Kubernetes 애플리케이션을 설치하고 관리하기 위한 패키지 관리자이다.
+
+Kubernetes에서 애플리케이션 하나를 배포하려면 일반적으로 여러 리소스가 필요하다.
+
+예를 들어 WordPress를 Kubernetes에 설치한다고 가정하자.
+
+WordPress는 PHP 기반의 웹 애플리케이션이며, 게시글과 사용자 정보 등을 저장하기 위한 데이터베이스가 필요하다.
+
+따라서 Kubernetes에서 WordPress를 실행하려면 다음과 같은 리소스들이 필요할 수 있다.
+
+| Kubernetes 리소스 | 역할 |
+|---|---|
+| Deployment | WordPress Pod 생성 및 관리 |
+| StatefulSet | MariaDB Pod의 상태 및 배포 관리 |
+| Service | WordPress와 MariaDB에 대한 네트워크 접근 제공 |
+| ConfigMap | 애플리케이션 설정 데이터 관리 |
+| Secret | WordPress 및 데이터베이스 인증 정보 관리 |
+| PersistentVolumeClaim | WordPress 파일과 MariaDB 데이터 저장 |
+| ServiceAccount | Pod의 Kubernetes API 접근에 사용할 계정 |
+| Ingress | HTTP/HTTPS 요청을 애플리케이션으로 전달 |
+| HorizontalPodAutoscaler | 조건에 따른 Pod 수량 자동 조정 |
+
+이러한 리소스를 모두 직접 작성하고 설치할 수도 있다.
+
+하지만 Helm을 사용하면 애플리케이션에 필요한 Kubernetes 리소스를 하나의 Chart로 묶어 관리할 수 있다.
+
+사용자는 Chart를 설치하기 위한 명령어를 실행하고, Helm은 Chart와 Values를 이용하여 Kubernetes 리소스를 생성한다.
+
+```mermaid
+flowchart TD
+    A["Helm Chart"] --> B["Helm Install"]
+    B --> C["Kubernetes API Server"]
+
+    C --> D["WordPress Deployment"]
+    C --> E["MariaDB StatefulSet"]
+    C --> F["Service"]
+    C --> G["Secret"]
+    C --> H["ConfigMap"]
+    C --> I["PersistentVolumeClaim"]
+
+    D --> J["WordPress Pod"]
+    E --> K["MariaDB Pod"]
+
+    J --> K
+    F --> J
+    G --> J
+    G --> K
+    I --> J
+    I --> K
+```
+
+이 과정에서 Helm은 설치된 애플리케이션을 Release라는 단위로 관리한다.
+
+이후 Release를 기준으로 업그레이드하거나 이전 버전으로 롤백할 수 있다.
+
+이번에는 WordPress Chart를 사용하여 실제 설치 과정을 살펴보고, Helm이 생성한 Kubernetes 리소스들을 분석해보자.
+
+---
+
+### Helm Chart 설치의 기본 개념
+
+Helm을 사용하여 애플리케이션을 설치하려면 먼저 Chart가 필요하다.
+
+Chart는 Kubernetes 애플리케이션의 설치에 필요한 Template, Values, 메타데이터 등을 포함하는 패키지이다.
+
+Helm에서 Chart를 설치하는 기본 명령어는 다음과 같다.
+
+```bash
+helm install [RELEASE_NAME] [CHART] [FLAGS]
+```
+
+각 요소의 의미는 다음과 같다.
+
+| 구성 요소 | 의미 |
+|---|---|
+| `helm` | Helm CLI |
+| `install` | Chart를 설치하는 명령어 |
+| `RELEASE_NAME` | 설치할 Release의 이름 |
+| `CHART` | 설치할 Helm Chart |
+| `FLAGS` | 설치 과정에서 사용할 추가 옵션 |
+
+예를 들어 다음과 같은 명령어가 있다고 가정하자.
+
+```bash
+helm install my-release bitnami/wordpress
+```
+
+이 명령어는 다음과 같이 해석할 수 있다.
+
+```text
+helm install my-release bitnami/wordpress
+│     │        │         │       │
+│     │        │         │       └── Chart 이름
+│     │        │         │
+│     │        │         └── Repository 별칭
+│     │        │
+│     │        └── Release 이름
+│     │
+│     └── 설치 명령어
+│
+└── Helm CLI
+```
+
+즉 `bitnami`라는 이름으로 등록된 Chart Repository에서 `wordpress` Chart를 찾아 `my-release`라는 이름으로 설치하겠다는 의미이다.
+
+여기서 중요한 개념이 있다.
+
+**Chart 이름과 Release 이름은 서로 다른 것이다.**
+
+Chart는 설치에 사용할 패키지이고, Release는 해당 Chart를 이용하여 설치한 애플리케이션 인스턴스이다.
+
+동일한 Chart를 이용하여 서로 다른 Release를 설치할 수도 있다.
+
+```mermaid
+flowchart TD
+    A["WordPress Chart"] --> B["Release: wordpress-dev"]
+    A --> C["Release: wordpress-stage"]
+    A --> D["Release: wordpress-prod"]
+
+    B --> E["Development Namespace"]
+    C --> F["Staging Namespace"]
+    D --> G["Production Namespace"]
+```
+
+각 Release는 서로 다른 설정값을 적용할 수 있다.
+
+따라서 같은 WordPress Chart를 사용하더라도 개발 환경과 운영 환경을 서로 다른 구성으로 설치할 수 있다.
+
+---
+
+### Helm Install에서 사용할 수 있는 주요 옵션
+
+Helm의 설치 명령어는 다양한 옵션을 제공한다.
+
+전체 옵션을 확인하려면 다음 명령어를 사용한다.
+
+```bash
+helm install --help
+```
+
+대표적으로 다음과 같은 옵션들이 있다.
+
+| 옵션 | 역할 |
+|---|---|
+| `-n`, `--namespace` | Release를 설치할 Namespace 지정 |
+| `--create-namespace` | Namespace가 존재하지 않으면 생성 |
+| `-f`, `--values` | 별도의 Values 파일 적용 |
+| `--set` | CLI에서 Values 설정 |
+| `--set-string` | 설정값을 문자열로 지정 |
+| `--version` | 설치할 Chart 버전 지정 |
+| `--dry-run=client` | 클러스터에 설치하지 않고 설치 결과 검토 |
+| `--dry-run=server` | Kubernetes API Server와 연동하여 설치 요청 검증 |
+| `--debug` | 상세한 디버그 정보 출력 |
+| `--wait` | 지정된 리소스의 준비 상태를 확인하며 대기 |
+| `--timeout` | 작업에 사용할 제한 시간 지정 |
+| `--rollback-on-failure` | 설치에 실패했을 때 Release 제거 |
+
+Helm 4에서는 기존 Helm 3에서 사용하던 `--atomic`과 관련하여 변경 사항이 있다.
+
+Helm 4에서는 `--rollback-on-failure`를 사용한다.
+
+Helm 3에서는 다음과 같은 형태를 사용할 수 있었다.
+
+```bash
+helm install my-release ./my-chart \
+  --atomic \
+  --timeout 5m
+```
+
+Helm 4에서는 다음과 같이 작성한다.
+
+```bash
+helm install my-release ./my-chart \
+  --rollback-on-failure \
+  --timeout 5m
+```
+
+설치가 실패하면 설치 작업으로 생성된 Release를 제거하는 방식이다.
+
+다만 애플리케이션이 외부에 저장한 데이터나 별도로 보존하도록 설정한 스토리지까지 완전히 되돌리는 기능은 아니다.
+
+Helm 4에서는 설치 실패 시 복구를 위한 옵션 이름과 동작이 변경되었으므로 사용 중인 Helm 버전에 맞게 명령어를 작성해야 한다.
+
+---
+
+### Helm Chart는 어디에서 찾을 수 있을까?
+
+Helm Chart는 직접 작성할 수도 있지만, 이미 공개된 Chart를 사용할 수도 있다.
+
+Kubernetes 생태계에서는 다양한 오픈소스 애플리케이션의 Helm Chart가 제공된다.
+
+대표적으로 다음과 같은 애플리케이션이 있다.
+
+| 애플리케이션 | 주요 목적 |
+|---|---|
+| WordPress | 웹사이트 및 콘텐츠 관리 |
+| MariaDB | 관계형 데이터베이스 |
+| PostgreSQL | 관계형 데이터베이스 |
+| Redis | 캐시 및 데이터 저장 |
+| Prometheus | 메트릭 수집 및 모니터링 |
+| Grafana | 모니터링 데이터 시각화 |
+| Nginx | 웹 서버 및 Reverse Proxy |
+| Crossplane | Kubernetes 기반 클라우드 리소스 관리 |
+
+이러한 Chart를 검색할 때 사용할 수 있는 서비스가 **Artifact Hub**이다.
+
+Artifact Hub는 여러 Chart Repository와 OCI Registry에 존재하는 패키지를 검색하고 정보를 확인할 수 있도록 지원한다.
+
+Artifact Hub에서는 일반적으로 다음 정보를 확인할 수 있다.
+
+- Chart 이름
+- Chart Version
+- App Version
+- Chart 설명
+- 설치 방법
+- Repository 정보
+- 기본 Values
+- Template
+- 유지관리 정보
+
+다만 Artifact Hub의 역할을 정확하게 이해해야 한다.
+
+**Artifact Hub는 여러 저장소의 패키지 정보를 검색할 수 있게 하는 카탈로그이며, 실제 Chart 파일은 해당 Chart를 제공하는 Repository나 OCI Registry에서 다운로드한다.**
+
+예를 들어 Bitnami가 제공하는 WordPress Chart를 설치한다면 다음과 같은 흐름이 된다.
+
+```mermaid
+flowchart TD
+    A["사용자"] --> B["Artifact Hub"]
+
+    B --> C["WordPress Chart 검색"]
+    C --> D["Repository 및 설치 정보 확인"]
+
+    D --> E["Helm CLI"]
+    E --> F["Chart Repository 또는 OCI Registry"]
+
+    F --> G["WordPress Chart 다운로드"]
+
+    G --> H["Kubernetes 설치"]
+```
+
+이처럼 Artifact Hub와 Chart Repository는 서로 다른 역할을 수행한다.
+
+---
+
+### Bitnami WordPress Chart
+
+WordPress 설치에는 Bitnami에서 제공하는 Helm Chart를 사용할 수 있다.
+
+Bitnami WordPress Chart는 WordPress 애플리케이션과 관련 Kubernetes 리소스를 정의한다.
+
+필요한 경우 MariaDB를 의존 Chart로 함께 배포할 수도 있다.
+
+WordPress Chart의 구조를 개념적으로 표현하면 다음과 같다.
+
+```text
+WordPress Chart
+│
+├── Chart.yaml
+├── values.yaml
+│
+├── templates/
+│   ├── Deployment
+│   ├── Service
+│   ├── Secret
+│   ├── ConfigMap
+│   ├── ServiceAccount
+│   ├── Ingress
+│   ├── HPA
+│   └── PVC
+│
+└── charts/
+    └── MariaDB Chart
+        ├── StatefulSet
+        ├── Service
+        ├── Secret
+        └── PVC
+```
+
+위 구조는 Chart가 제공하는 주요 리소스를 개념적으로 나타낸 것이다.
+
+**Chart에 Template이 존재한다고 해서 해당 리소스가 무조건 생성되는 것은 아니다.**
+
+예를 들어 HPA와 Ingress는 Chart의 Values 설정에 따라 생성 여부가 결정될 수 있다.
+
+WordPress Chart의 현재 기본 설정에서는 Ingress가 비활성화되어 있으며, MariaDB와 데이터 영속성 기능은 기본적으로 활성화되어 있다.
+
+이제 이러한 Chart를 어떻게 검색하고 설치하는지 살펴보자.
+
+---
+
+### 2026년 기준 Bitnami Chart 사용 시 주의사항
+
+기존에는 Bitnami Chart Repository에 WordPress Chart를 등록한 뒤 다음과 같이 설치하는 방식이 널리 사용되었다.
+
+```bash
+helm repo add bitnami https://charts.bitnami.com/bitnami
+```
+
+```bash
+helm install my-release bitnami/wordpress
+```
+
+하지만 현재는 한 가지 중요한 차이가 있다.
+
+Bitnami는 2025년 8월 28일부터 공개 컨테이너 이미지 제공 정책을 변경했다.
+
+기존의 많은 컨테이너 이미지가 `bitnamilegacy` 저장소로 이동했고, 지속적인 보안 업데이트를 제공하는 이미지의 이용 방식도 변경되었다.
+
+따라서 현재 환경에서는 다음 두 가지를 구분해야 한다.
+
+| 구분 | 확인할 사항 |
+|---|---|
+| Helm Chart 다운로드 | Chart Repository나 OCI Registry에서 Chart를 가져올 수 있는가? |
+| 컨테이너 이미지 다운로드 | Chart에 정의된 WordPress와 MariaDB 이미지를 실제로 가져올 수 있는가? |
+
+Chart 다운로드에 성공했다고 해서 Pod가 정상적으로 실행되는 것은 아니다.
+
+예를 들어 Chart는 정상적으로 설치되었지만 이미지에 접근할 수 없다면 Pod가 `ImagePullBackOff` 상태에 빠질 수 있다.
+
+Bitnami의 현재 WordPress Chart는 OCI Registry 방식도 안내하고 있다.
+
+```bash
+helm install my-release \
+  oci://registry-1.docker.io/bitnamicharts/wordpress
+```
+
+다만 해당 Chart가 참조하는 컨테이너 이미지의 접근 권한과 사용 가능한 태그는 별도로 확인해야 한다.
+
+기존의 `docker.io/bitnamilegacy` 이미지는 보안 업데이트가 제공되지 않는 보관용 이미지이므로 운영 환경의 장기적인 해결책으로 사용하지 않는 것이 좋다.
+
+이후에는 전통적인 HTTP Repository 방식을 먼저 이해하고, 현재 환경에서 활용할 수 있는 OCI 방식까지 살펴본다.
+
+---
+
+### Helm Repository 등록하기
+
+Helm에서는 `helm repo` 명령어를 이용하여 Chart Repository를 관리한다.
+
+먼저 다음 명령어를 실행한다.
+
+```bash
+helm repo --help
+```
+
+Repository 관리에 사용할 수 있는 명령어들을 확인할 수 있다.
+
+대표적으로 다음과 같다.
+
+| 명령어 | 기능 |
+|---|---|
+| `helm repo add` | Chart Repository 등록 |
+| `helm repo list` | 등록된 Repository 조회 |
+| `helm repo update` | Repository 인덱스 갱신 |
+| `helm repo remove` | 등록된 Repository 제거 |
+| `helm repo index` | Chart Repository 인덱스 생성 |
+
+#### 현재 등록된 Repository 확인하기
+
+```bash
+helm repo list
+```
+
+처음 Helm을 설치한 환경에서는 등록된 Repository가 없을 수 있다.
+
+이 경우 다음과 같은 메시지가 출력될 수 있다.
+
+```text
+Error: no repositories to show
+```
+
+이는 Helm이 정상적으로 설치되지 않았다는 의미가 아니다.
+
+아직 Chart Repository가 등록되지 않은 상태일 뿐이다.
+
+#### Bitnami Repository 등록하기
+
+다음 명령어를 실행한다.
+
+```bash
+helm repo add bitnami https://charts.bitnami.com/bitnami
+```
+
+성공하면 다음과 유사한 메시지가 출력된다.
+
+```text
+"bitnami" has been added to your repositories
+```
+
+이제 다시 Repository 목록을 확인한다.
+
+```bash
+helm repo list
+```
+
+출력 예시:
+
+```text
+NAME      URL
+bitnami   https://charts.bitnami.com/bitnami
+```
+
+여기서 `bitnami`는 Repository의 별칭이다.
+
+`https://charts.bitnami.com/bitnami`는 Repository에 접근하기 위한 URL이다.
+
+이 별칭을 통해 이후 다음과 같은 형태로 Chart를 참조할 수 있다.
+
+```text
+bitnami/wordpress
+```
+
+---
+
+### Helm Repository 등록 시 내부적으로 발생하는 일
+
+`helm repo add`를 실행하면 Helm은 Repository의 접근 정보를 로컬에 등록한다.
+
+이때 중요한 점이 있다.
+
+**Repository를 등록했다고 해서 Repository에 존재하는 모든 Chart가 다운로드되는 것은 아니다.**
+
+Helm은 Repository 주소와 인덱스 정보를 이용하여 어떤 Chart가 존재하는지 확인한다.
+
+전통적인 HTTP Chart Repository에는 일반적으로 다음과 같은 파일이 존재한다.
+
+```text
+Chart Repository
+│
+├── index.yaml
+│
+├── wordpress-1.0.0.tgz
+│
+├── wordpress-1.1.0.tgz
+│
+├── mariadb-1.0.0.tgz
+│
+└── mariadb-1.1.0.tgz
+```
+
+여기서 `index.yaml`은 Chart의 목록과 버전, 다운로드 위치 등을 제공하는 파일이다.
+
+Helm은 Repository를 검색할 때 이 인덱스를 활용한다.
+
+실제 Chart를 설치할 때는 필요한 Chart 패키지를 가져온다.
+
+```mermaid
+flowchart TD
+    A["helm repo add"] --> B["Repository 등록"]
+
+    B --> C["Repository Metadata"]
+    C --> D["index.yaml"]
+
+    D --> E["Chart 이름 검색"]
+    E --> F["Chart 버전 확인"]
+
+    F --> G["helm install"]
+    G --> H["Chart 패키지 다운로드"]
+```
+
+이처럼 Repository는 Chart를 설치하기 전에 패키지를 탐색하고 다운로드할 수 있도록 하는 역할을 담당한다.
+
+---
+
+### Repository 정보 갱신하기
+
+Repository를 등록했다면 인덱스를 갱신할 수 있다.
+
+```bash
+helm repo update
+```
+
+특정 Repository만 갱신할 수도 있다.
+
+```bash
+helm repo update bitnami
+```
+
+이 명령어는 등록된 Chart Repository에서 새로운 인덱스 정보를 가져온다.
+
+다음과 같은 상황에서 유용하다.
+
+- 새 Chart 버전이 공개된 경우
+- 기존 Chart의 메타데이터가 변경된 경우
+- Repository에서 새로운 Chart가 추가된 경우
+- 오래된 로컬 인덱스를 사용하고 있는 경우
+
+다만 이 명령어는 **설치된 Release를 업그레이드하지 않는다.**
+
+Repository 인덱스를 갱신하는 작업과 Kubernetes에 설치된 애플리케이션을 업그레이드하는 작업은 별개이다.
+
+| 명령어 | 변경 대상 |
+|---|---|
+| `helm repo update` | 로컬 Repository 인덱스 |
+| `helm upgrade` | Kubernetes에 설치된 Release |
+
+이 두 명령어를 혼동하지 않는 것이 중요하다.
+
+---
+
+### Helm Repository에서 Chart 검색하기
+
+등록된 Repository의 Chart를 검색하려면 `helm search repo`를 사용한다.
+
+기본적인 형식은 다음과 같다.
+
+```bash
+helm search repo [KEYWORD]
+```
+
+예를 들어 다음과 같이 검색할 수 있다.
+
+```bash
+helm search repo bitnami
+```
+
+이 명령어는 등록된 Repository 인덱스에서 `bitnami`와 관련된 Chart들을 검색한다.
+
+WordPress Chart만 확인하려면 다음과 같이 작성할 수 있다.
+
+```bash
+helm search repo bitnami/wordpress
+```
+
+출력 결과는 Repository에 등록된 Chart 버전에 따라 달라진다.
+
+일반적으로 다음과 같은 필드가 표시된다.
+
+```text
+NAME                CHART VERSION   APP VERSION   DESCRIPTION
+bitnami/wordpress   <chart-version> <app-version> WordPress ...
+```
+
+각 필드는 다음 의미를 가진다.
+
+| 필드 | 의미 |
+|---|---|
+| NAME | Repository 별칭과 Chart 이름 |
+| CHART VERSION | Chart 패키지 버전 |
+| APP VERSION | 애플리케이션 버전 |
+| DESCRIPTION | Chart 설명 |
+
+여기서 Chart Version과 App Version은 서로 다른 값이다.
+
+예를 들어 다음과 같은 결과가 있다고 가정하자.
+
+```text
+CHART VERSION: 13.2.2
+APP VERSION:   5.x.x
+```
+
+이 경우 Chart 패키지 버전은 `13.2.2`이고, 해당 Chart가 배포하는 애플리케이션의 버전 정보는 별도로 관리된다.
+
+또한 실제 컨테이너 이미지 태그는 Chart의 Values 설정에 따라 결정될 수 있다.
+
+따라서 Chart Version만 보고 실행되는 WordPress의 정확한 버전을 판단해서는 안 된다.
+
+---
+
+### Chart의 모든 버전 검색하기
+
+기본적인 `helm search repo`는 일반적으로 최신 안정 버전의 Chart를 중심으로 결과를 보여준다.
+
+사용할 수 있는 Chart 버전들을 확인하려면 다음 옵션을 사용한다.
+
+```bash
+helm search repo bitnami/wordpress --versions
+```
+
+이 명령어는 Repository 인덱스에 등록된 여러 버전의 Chart를 조회한다.
+
+Chart 버전이 변경되면 다음 요소들이 함께 변경될 수 있다.
+
+- WordPress 이미지
+- MariaDB 이미지
+- Kubernetes 리소스 Template
+- 기본 Values
+- 의존 Chart 버전
+- 보안 설정
+- Storage 설정
+
+따라서 운영 환경에서는 단순히 가장 최신 Chart를 자동으로 설치하기보다, 검증한 Chart 버전을 명시적으로 사용하는 것이 좋다.
+
+예를 들어 다음과 같은 형태이다.
+
+```bash
+helm install my-release bitnami/wordpress \
+  --version <chart-version>
+```
+
+실제로 사용 가능한 버전은 현재 Repository에서 조회한 결과를 기준으로 선택해야 한다.
+
+---
+
+### Chart의 기본 설정값 확인하기
+
+Helm Chart는 다양한 설정값을 제공한다.
+
+기본 설정은 일반적으로 `values.yaml`에 정의되어 있다.
+
+해당 Chart의 기본 Values를 확인하려면 다음 명령어를 사용한다.
+
+```bash
+helm show values bitnami/wordpress
+```
+
+출력에는 상당히 많은 설정값이 포함될 수 있다.
+
+이러한 설정 중 대표적인 항목들을 살펴보자.
+
+```yaml
+replicaCount: 1
+
+wordpressUsername: user
+
+service:
+  type: LoadBalancer
+
+ingress:
+  enabled: false
+
+persistence:
+  enabled: true
+  size: 10Gi
+
+mariadb:
+  enabled: true
+
+  primary:
+    persistence:
+      enabled: true
+      size: 8Gi
+```
+
+위 YAML은 주요 설정을 이해하기 위해 현재 Chart의 일부 기본값만 정리한 예시이다.
+
+실제 `values.yaml`에는 훨씬 많은 설정이 포함되어 있다.
+
+각 설정의 의미는 다음과 같다.
+
+| 설정 | 의미 |
+|---|---|
+| `replicaCount` | WordPress Replica 수 |
+| `wordpressUsername` | WordPress 관리자 계정 이름 |
+| `service.type` | WordPress Service 타입 |
+| `ingress.enabled` | Ingress 생성 여부 |
+| `persistence.enabled` | WordPress 데이터 영속성 사용 여부 |
+| `persistence.size` | WordPress 데이터 PVC 크기 |
+| `mariadb.enabled` | MariaDB 배포 여부 |
+| `mariadb.primary.persistence.enabled` | MariaDB 데이터 영속성 사용 여부 |
+| `mariadb.primary.persistence.size` | MariaDB PVC 크기 |
+
+설정값을 변경하지 않고 Chart를 설치하면 기본 Values가 적용된다.
+
+하지만 실제로 생성되는 리소스는 Chart의 버전과 사용자의 추가 설정에 따라 달라진다.
+
+---
+
+### Chart Template 확인하기
+
+Values가 설정값이라면 Template은 그 설정값을 사용하여 Kubernetes 리소스를 생성하기 위한 정의이다.
+
+예를 들어 WordPress Deployment Template에는 다음과 같은 표현식이 포함될 수 있다.
+
+```yaml
+spec:
+  replicas: {{ .Values.replicaCount }}
+```
+
+이 표현식은 일반적인 Kubernetes YAML이 아니라 Helm Template 문법이다.
+
+Helm은 Template을 렌더링하면서 Values를 실제 값으로 적용한다.
+
+예를 들어 다음 설정이 있다면,
+
+```yaml
+replicaCount: 1
+```
+
+최종 Manifest는 다음과 같이 생성된다.
+
+```yaml
+spec:
+  replicas: 1
+```
+
+이러한 과정을 **Template Rendering**이라고 한다.
+
+```mermaid
+flowchart TD
+    A["Helm Chart"] --> B["Deployment Template"]
+    A --> C["Service Template"]
+    A --> D["Secret Template"]
+
+    E["values.yaml"] --> F["Helm Template Engine"]
+
+    B --> F
+    C --> F
+    D --> F
+
+    F --> G["Rendered Kubernetes Manifest"]
+```
+
+따라서 Chart에 어떤 Template이 존재하고 어떤 Values를 사용하는지 확인하면 Helm이 설치 과정에서 어떤 Kubernetes 리소스를 생성할지 이해할 수 있다.
+
+---
+
+### OCI Registry에서 WordPress Chart 조회하기
+
+현재 Bitnami는 OCI Registry를 통한 Chart 설치도 안내하고 있다.
+
+OCI Registry 방식에서는 전통적인 HTTP Repository를 로컬에 별칭으로 등록하지 않고 Chart를 직접 참조할 수 있다.
+
+다음과 같은 형식을 사용한다.
+
+```text
+oci://registry-1.docker.io/bitnamicharts/wordpress
+```
+
+이 주소에서 각 부분의 의미는 다음과 같다.
+
+| 부분 | 의미 |
+|---|---|
+| `oci://` | OCI Registry 기반 Chart 참조 |
+| `registry-1.docker.io` | Registry 서버 |
+| `bitnamicharts` | Chart가 저장된 Repository 경로 |
+| `wordpress` | Chart 이름 |
+
+Chart 메타데이터를 확인하려면 다음과 같이 작성한다.
+
+```bash
+helm show chart \
+  oci://registry-1.docker.io/bitnamicharts/wordpress
+```
+
+기본 Values도 조회할 수 있다.
+
+```bash
+helm show values \
+  oci://registry-1.docker.io/bitnamicharts/wordpress
+```
+
+이 방식은 기존의 `bitnami/wordpress`라는 Repository 별칭을 사용하는 방식과 다르다.
+
+| 구분 | HTTP Chart Repository | OCI Registry |
+|---|---|---|
+| Chart 참조 | `bitnami/wordpress` | `oci://registry-1.docker.io/bitnamicharts/wordpress` |
+| Repository 등록 | 일반적으로 필요 | 별도 `helm repo add` 불필요 |
+| Chart 검색 | `helm search repo` | Registry 또는 카탈로그 검색 |
+| 메타데이터 | `index.yaml` 활용 | OCI Manifest 활용 |
+| 다운로드 | Helm Repository | OCI Registry |
+
+OCI 방식이라고 해서 컨테이너 이미지에 대한 인증 문제까지 자동으로 해결되는 것은 아니다.
+
+Chart 패키지 접근과 WordPress·MariaDB 이미지 접근은 별도로 검증해야 한다.
+
+---
+
+### WordPress 설치를 위한 환경 확인
+
+이제 Kubernetes에 WordPress를 설치하기 위한 환경을 확인해보자.
+
+먼저 Helm 버전을 확인한다.
+
+```bash
+helm version
+```
+
+Kubernetes 클러스터에 연결할 수 있는지도 확인한다.
+
+```bash
+kubectl get nodes
+```
+
+Minikube를 사용한다면 다음과 같은 결과가 나타날 수 있다.
+
+```text
+NAME       STATUS   ROLES           AGE   VERSION
+minikube   Ready    control-plane   5m    v1.xx.x
+```
+
+여기서 Node가 `Ready` 상태인지 확인한다.
+
+다음으로 StorageClass를 확인한다.
+
+```bash
+kubectl get storageclass
+```
+
+출력 예시:
+
+```text
+NAME                 PROVISIONER                  RECLAIMPOLICY
+standard (default)   k8s.io/minikube-hostpath    Delete
+```
+
+실제 StorageClass 이름과 Provisioner는 환경에 따라 달라진다.
+
+WordPress Chart는 데이터 영속성을 위해 PVC를 생성할 수 있다.
+
+따라서 PVC를 처리할 수 있는 StorageClass 또는 PV가 필요하다.
+
+다음으로 충분한 자원이 있는지 확인한다.
+
+```bash
+kubectl top nodes
+```
+
+이 명령어는 Metrics Server가 설치되어 있어야 정상적으로 동작한다.
+
+Metrics Server가 없다면 다음 명령어로 Node의 할당 가능한 자원을 확인할 수 있다.
+
+```bash
+kubectl describe node minikube
+```
+
+WordPress와 MariaDB를 함께 실행하려면 두 애플리케이션이 사용할 메모리와 CPU가 충분해야 한다.
+
+특히 로컬 Minikube의 자원이 부족하면 Pod가 `Pending` 상태에 머무르거나 `OOMKilled`로 종료될 수 있다.
+
+---
+
+### WordPress 설치용 Namespace 생성하기
+
+리소스를 구분해서 관리하기 위해 별도의 Namespace를 사용하자.
+
+다음 명령어로 Namespace를 생성한다.
+
+```bash
+kubectl create namespace wordpress-lab
+```
+
+정상적으로 생성되면 다음과 같은 메시지가 출력된다.
+
+```text
+namespace/wordpress-lab created
+```
+
+Namespace를 확인한다.
+
+```bash
+kubectl get namespace wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME            STATUS   AGE
+wordpress-lab   Active   10s
+```
+
+Helm은 Namespace를 기준으로 Release를 관리한다.
+
+따라서 이후 설치할 WordPress Release는 `wordpress-lab` Namespace에 속하게 된다.
+
+---
+
+### WordPress 설치용 Values 파일 작성하기
+
+기본 Values를 그대로 사용할 수도 있지만, 설치에 사용할 설정을 명시적으로 관리하면 어떤 값이 적용되는지 이해하기 쉽다.
+
+이번에는 간단한 설정 파일을 작성해보자.
+
+**wordpress-values.yaml**
+
+```yaml
+# WordPress 설정
+replicaCount: 1
+
+wordpressUsername: user
+wordpressBlogName: Helm WordPress Lab
+
+# 네트워크 설정
+service:
+  type: LoadBalancer
+
+# Ingress는 별도로 사용하지 않음
+ingress:
+  enabled: false
+
+# WordPress 데이터 저장
+persistence:
+  enabled: true
+  size: 2Gi
+
+# MariaDB 사용
+mariadb:
+  enabled: true
+
+  primary:
+    persistence:
+      enabled: true
+      size: 2Gi
+
+# 선택 기능
+metrics:
+  enabled: false
+```
+
+이 설정은 로컬에서 Chart의 구조를 이해하기 위한 예시이다.
+
+WordPress의 Replica를 1개로 설정하고, 외부 접근을 확인하기 위해 Service 타입을 `LoadBalancer`로 지정했다.
+
+또한 WordPress와 MariaDB에 PVC를 사용하도록 설정했다.
+
+설정값은 다음과 같은 의미를 가진다.
+
+| 설정 | 값 | 목적 |
+|---|---|---|
+| `replicaCount` | 1 | WordPress Pod 1개 실행 |
+| `wordpressUsername` | user | 관리자 계정 이름 |
+| `wordpressBlogName` | Helm WordPress Lab | 사이트 이름 |
+| `service.type` | LoadBalancer | 외부 접근용 Service 생성 |
+| `ingress.enabled` | false | Ingress 생성 비활성화 |
+| `persistence.enabled` | true | WordPress 데이터 영속성 활성화 |
+| `persistence.size` | 2Gi | WordPress PVC 크기 |
+| `mariadb.enabled` | true | MariaDB 설치 |
+| `mariadb.primary.persistence.enabled` | true | MariaDB 데이터 영속성 활성화 |
+| `mariadb.primary.persistence.size` | 2Gi | MariaDB PVC 크기 |
+
+여기서는 관리자 비밀번호를 Values에 직접 작성하지 않았다.
+
+Chart가 비밀번호를 생성하도록 하는 방식이다.
+
+운영 환경에서는 기존 Kubernetes Secret을 참조하도록 설정하거나 별도의 Secret 관리 시스템을 사용하는 것이 좋다.
+
+또한 여러 Replica를 사용하는 WordPress 환경에서는 공유 파일 스토리지, 세션, 데이터베이스 부하 등을 함께 고려해야 하므로 단순히 `replicaCount`만 증가시키는 것은 적절하지 않을 수 있다.
+
+---
+
+### 실제 설치 전에 Chart 검사하기
+
+Chart를 실제 Kubernetes에 설치하기 전에 렌더링 결과를 확인할 수 있다.
+
+먼저 OCI Chart의 Values를 저장해보자.
+
+```bash
+helm show values \
+  oci://registry-1.docker.io/bitnamicharts/wordpress \
+  > wordpress-default-values.yaml
+```
+
+이 명령어는 Chart의 기본 Values를 파일로 저장한다.
+
+다음으로 Chart를 다운로드할 수 있다.
+
+```bash
+helm pull \
+  oci://registry-1.docker.io/bitnamicharts/wordpress \
+  --untar
+```
+
+정상적으로 다운로드되면 `wordpress` 디렉터리가 생성된다.
+
+Chart의 구조를 확인한다.
+
+```bash
+ls wordpress
+```
+
+일반적으로 다음과 같은 항목이 존재한다.
+
+```text
+Chart.yaml
+values.yaml
+templates
+charts
+```
+
+이제 Chart를 검사한다.
+
+```bash
+helm lint ./wordpress \
+  -f wordpress-values.yaml
+```
+
+이 명령어는 Chart의 구조와 Template에 대한 기본적인 검사를 수행한다.
+
+정상적으로 검사되면 다음과 유사한 결과가 나타날 수 있다.
+
+```text
+1 chart(s) linted, 0 chart(s) failed
+```
+
+실제 검사 결과는 Chart 버전과 설정에 따라 달라진다.
+
+다음으로 Kubernetes Manifest를 렌더링한다.
+
+```bash
+helm template my-release ./wordpress \
+  -n wordpress-lab \
+  -f wordpress-values.yaml
+```
+
+이 명령어는 Chart와 Values를 조합하여 최종 Kubernetes Manifest를 출력한다.
+
+하지만 Kubernetes 클러스터에 실제로 리소스를 생성하지는 않는다.
+
+출력되는 Manifest에 다음과 같은 리소스가 포함되는지 확인할 수 있다.
+
+- Deployment
+- StatefulSet
+- Service
+- Secret
+- PersistentVolumeClaim
+- ConfigMap
+
+단, 실제 생성되는 리소스는 Chart 버전과 Values 조건에 따라 달라진다.
+
+또한 렌더링 결과에는 Secret의 데이터가 포함될 수 있으므로 운영 환경의 실제 인증 정보를 사용하는 경우 출력 파일과 로그에 주의해야 한다.
+
+---
+
+### Helm Chart 설치하기
+
+이제 WordPress Chart를 설치해보자.
+
+먼저 전통적인 HTTP Repository 방식의 설치 명령어는 다음과 같다.
+
+```bash
+helm install my-release bitnami/wordpress \
+  --namespace wordpress-lab \
+  --values wordpress-values.yaml
+```
+
+이 명령어는 로컬에 `bitnami` Repository가 등록되어 있고 WordPress Chart를 제공하는 경우 사용할 수 있다.
+
+현재 Bitnami의 OCI Chart를 사용하는 방식은 다음과 같다.
+
+```bash
+helm install my-release \
+  oci://registry-1.docker.io/bitnamicharts/wordpress \
+  --namespace wordpress-lab \
+  --values wordpress-values.yaml
+```
+
+각 요소를 분석하면 다음과 같다.
+
+| 요소 | 의미 |
+|---|---|
+| `helm install` | Chart 설치 |
+| `my-release` | Release 이름 |
+| `oci://.../wordpress` | 설치할 Chart |
+| `--namespace wordpress-lab` | 설치 대상 Namespace |
+| `--values wordpress-values.yaml` | 사용자 설정값 적용 |
+
+Chart를 특정 버전으로 고정하려면 `--version`을 추가할 수 있다.
+
+```bash
+helm install my-release \
+  oci://registry-1.docker.io/bitnamicharts/wordpress \
+  --namespace wordpress-lab \
+  --values wordpress-values.yaml \
+  --version <chart-version>
+```
+
+`<chart-version>`에는 실제 Registry에서 제공하며 검증한 Chart 버전을 지정해야 한다.
+
+이번 예제에서는 Helm의 설치 흐름을 확인하기 위해 별도의 대기 옵션을 사용하지 않았다.
+
+따라서 설치 명령어가 성공하더라도 Pod가 즉시 `Running` 또는 `Ready` 상태라는 의미는 아니다.
+
+**Helm Release가 생성되는 것과 애플리케이션이 정상적으로 실행되는 것은 구분해야 한다.**
+
+또한 현재 Bitnami Chart는 컨테이너 이미지 접근 권한이 필요할 수 있으므로, 위 명령어가 모든 환경에서 WordPress의 정상 실행까지 보장하는 것은 아니다.
+
+---
+
+### Helm Install의 내부 동작
+
+Helm이 Chart를 설치할 때 어떤 일이 발생하는지 살펴보자.
+
+전체 과정은 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["helm install"] --> B["Chart 로딩"]
+
+    B --> C["Values 병합"]
+    C --> D["Template Rendering"]
+
+    D --> E["Kubernetes Manifest 생성"]
+
+    E --> F["Kubernetes API Server"]
+
+    F --> G["리소스 생성"]
+    F --> H["Release 정보 저장"]
+
+    G --> I["WordPress Deployment"]
+    G --> J["MariaDB StatefulSet"]
+    G --> K["Service"]
+    G --> L["Secret"]
+    G --> M["PVC"]
+
+    H --> N["Helm Release Secret"]
+```
+
+각 단계의 의미는 다음과 같다.
+
+#### 1. Chart 확인
+
+Helm은 설치할 Chart의 위치와 버전을 확인한다.
+
+#### 2. Chart 로딩
+
+Repository나 OCI Registry에서 Chart를 가져와 내부 구조를 읽는다.
+
+#### 3. Values 병합
+
+Chart의 기본 Values와 사용자가 전달한 Values를 병합한다.
+
+#### 4. Template Rendering
+
+Chart에 정의된 Template을 렌더링하여 Kubernetes Manifest를 생성한다.
+
+#### 5. Kubernetes 리소스 생성
+
+렌더링된 Manifest를 Kubernetes API Server에 전달한다.
+
+#### 6. Release 정보 저장
+
+설치에 사용한 Chart, Values, Manifest, Revision 등의 정보를 Release Storage에 저장한다.
+
+#### 7. Kubernetes Controller 동작
+
+생성된 Deployment와 StatefulSet 등을 기반으로 Kubernetes Controller가 Pod를 생성하고 관리한다.
+
+즉 Helm이 직접 WordPress 프로세스를 실행하는 것은 아니다.
+
+Helm은 Kubernetes에 필요한 리소스를 생성하고, Kubernetes가 실제 컨테이너 실행을 담당한다.
+
+---
+
+### Helm Install 실행 결과 확인하기
+
+설치 요청이 정상적으로 처리되면 Helm은 Release에 대한 정보를 출력한다.
+
+예를 들어 다음과 같은 결과가 나타날 수 있다.
+
+```text
+NAME: my-release
+NAMESPACE: wordpress-lab
+STATUS: deployed
+REVISION: 1
+```
+
+실제 출력에는 설치 시각, Chart 정보, 설치 후 안내 메시지 등이 추가될 수 있다.
+
+각 항목의 의미는 다음과 같다.
+
+| 항목 | 의미 |
+|---|---|
+| NAME | Release 이름 |
+| NAMESPACE | Release가 속한 Namespace |
+| STATUS | Helm Release 상태 |
+| REVISION | Release 변경 이력 번호 |
+
+여기서 `REVISION: 1`은 최초 설치를 의미한다.
+
+이후 Upgrade를 수행하면 Revision이 증가한다.
+
+```text
+최초 설치
+Revision 1
+
+       ↓
+
+첫 번째 Upgrade
+Revision 2
+
+       ↓
+
+두 번째 Upgrade
+Revision 3
+```
+
+Rollback을 수행하더라도 Revision 번호가 이전 값으로 감소하지 않는다.
+
+Rollback 자체도 새로운 Revision으로 기록된다.
+
+Helm은 이러한 Release 이력을 이용하여 이전 배포 상태를 추적하고 복구할 수 있다.
+
+---
+
+### Helm Install 이후 출력되는 NOTES.txt
+
+일부 Helm Chart는 설치가 완료된 후 사용자에게 추가적인 안내 메시지를 제공한다.
+
+이러한 메시지는 Chart 내부의 `templates/NOTES.txt`에서 정의할 수 있다.
+
+예를 들어 WordPress Chart에서는 다음과 같은 정보를 안내할 수 있다.
+
+- 웹사이트 접근 방법
+- 관리자 페이지 접근 방법
+- 관리자 계정 이름
+- 관리자 비밀번호 확인 방법
+- Service의 IP 확인 방법
+- Port Forwarding 방법
+
+설치 시 출력되는 내용은 Chart의 Version과 Values에 따라 달라질 수 있다.
+
+이 안내 메시지는 Kubernetes가 자동으로 만들어주는 정보가 아니다.
+
+Chart 작성자가 Template을 통해 제공하는 설치 후 안내 메시지이다.
+
+이미 설치된 Release의 안내 메시지를 다시 확인하려면 다음 명령어를 사용할 수 있다.
+
+```bash
+helm get notes my-release \
+  -n wordpress-lab
+```
+
+이를 통해 설치 시 출력되었던 접속 방법과 인증 정보 확인 명령어를 다시 볼 수 있다.
+
+---
+
+### 설치된 Helm Release 조회하기
+
+설치된 Release를 조회하려면 `helm list`를 사용한다.
+
+```bash
+helm list -n wordpress-lab
+```
+
+축약형인 `helm ls`도 사용할 수 있다.
+
+```bash
+helm ls -n wordpress-lab
+```
+
+출력 예시는 다음과 같다.
+
+```text
+NAME         NAMESPACE      REVISION   STATUS     CHART
+my-release   wordpress-lab  1          deployed   wordpress-<version>
+```
+
+여기서 `CHART`에는 실제 설치한 Chart 이름과 버전이 표시된다.
+
+기본적으로 `helm list`는 현재 Namespace의 Release를 조회한다.
+
+특정 Namespace를 확인하려면 `-n`을 사용한다.
+
+모든 Namespace의 Release를 확인하려면 다음과 같이 실행한다.
+
+```bash
+helm list -A
+```
+
+여기서 `-A`는 `--all-namespaces`의 축약형이다.
+
+---
+
+### Helm Status로 Release 상태 확인하기
+
+Release의 상세 상태를 확인하려면 다음 명령어를 사용한다.
+
+```bash
+helm status my-release \
+  -n wordpress-lab
+```
+
+이 명령어는 Release의 상태와 Revision 등의 정보를 보여준다.
+
+여기서 중요한 점은 Helm의 `STATUS`와 Kubernetes Pod의 상태가 서로 다른 개념이라는 것이다.
+
+예를 들어 다음과 같은 상황이 발생할 수 있다.
+
+```text
+Helm Release
+STATUS: deployed
+
+WordPress Pod
+STATUS: ImagePullBackOff
+```
+
+이는 Helm이 Kubernetes 리소스 생성 요청을 처리했지만, 실제 컨테이너 이미지를 다운로드하지 못한 상황일 수 있다.
+
+따라서 다음 두 가지를 함께 확인해야 한다.
+
+```bash
+helm status my-release -n wordpress-lab
+```
+
+```bash
+kubectl get pods -n wordpress-lab
+```
+
+**Helm Release의 상태와 Kubernetes에서 실제 실행 중인 애플리케이션의 상태를 구분하는 것이 중요하다.**
+
+---
+
+### Kubernetes에서 생성된 리소스 확인하기
+
+이제 Helm이 Kubernetes에 어떤 리소스를 생성했는지 살펴보자.
+
+먼저 Pod를 조회한다.
+
+```bash
+kubectl get pods -n wordpress-lab
+```
+
+WordPress와 MariaDB 이미지에 정상적으로 접근할 수 있고 필요한 자원이 충분하다면 다음과 유사한 구조의 Pod들이 실행될 수 있다.
+
+```text
+NAME                                    READY   STATUS    RESTARTS
+my-release-wordpress-xxxxxxxxxx-xxxxx  1/1     Running   0
+my-release-mariadb-0                    1/1     Running   0
+```
+
+실제 이름과 Pod 수량은 Chart 버전 및 설정에 따라 달라진다.
+
+여기서 중요한 점은 WordPress와 MariaDB가 서로 다른 Kubernetes 리소스에 의해 관리될 수 있다는 것이다.
+
+WordPress는 Deployment로 관리되고, MariaDB는 StatefulSet으로 관리되는 구성이 일반적이다.
+
+따라서 다음 명령어로 각각 확인할 수 있다.
+
+```bash
+kubectl get deployments -n wordpress-lab
+```
+
+```bash
+kubectl get statefulsets -n wordpress-lab
+```
+
+정상적인 경우 다음과 같은 리소스가 나타날 수 있다.
+
+```text
+Deployment
+my-release-wordpress
+
+StatefulSet
+my-release-mariadb
+```
+
+이 이름 역시 Chart의 Naming Template에 따라 달라질 수 있다.
+
+---
+
+### Deployment와 StatefulSet의 차이
+
+WordPress와 MariaDB를 서로 다른 Kubernetes Workload로 관리하는 이유를 이해해보자.
+
+Deployment는 일반적으로 상태를 외부에 저장하는 애플리케이션을 관리하는 데 적합하다.
+
+반면 StatefulSet은 Pod의 안정적인 식별자와 스토리지 연결이 중요한 애플리케이션에 사용한다.
+
+| 구분 | Deployment | StatefulSet |
+|---|---|---|
+| 대표 사용처 | 웹 애플리케이션, API 서버 | 데이터베이스, 상태 저장 시스템 |
+| Pod 이름 | ReplicaSet에 의해 동적으로 생성 | 순서가 있는 안정적인 이름 |
+| Pod 식별자 | 교체 시 변경 가능 | 안정적인 식별자 제공 |
+| 스토리지 | PVC 연결 가능 | VolumeClaimTemplate 등 활용 |
+| 배포 관리 | 롤링 업데이트 등 | 순서와 상태를 고려한 관리 |
+
+WordPress는 웹 애플리케이션이므로 Deployment로 관리할 수 있다.
+
+MariaDB는 데이터 저장이 중요한 애플리케이션이므로 StatefulSet으로 관리하는 경우가 많다.
+
+다만 StatefulSet을 사용한다고 해서 데이터베이스의 백업이나 고가용성이 자동으로 보장되는 것은 아니다.
+
+실제 운영에서는 스토리지 안정성과 데이터베이스 백업, 복구 전략을 별도로 구성해야 한다.
+
+---
+
+### ConfigMap 확인하기
+
+Chart에서 ConfigMap을 생성하도록 설정했다면 다음 명령어로 확인할 수 있다.
+
+```bash
+kubectl get configmaps -n wordpress-lab
+```
+
+Helm Chart는 설정값을 ConfigMap으로 제공할 수 있다.
+
+예를 들어 MariaDB 설정이나 WordPress 관련 파일 구성이 ConfigMap으로 관리될 수 있다.
+
+특정 ConfigMap의 내용을 확인하려면 다음과 같이 작성한다.
+
+```bash
+kubectl get configmap <configmap-name> \
+  -n wordpress-lab \
+  -o yaml
+```
+
+하지만 모든 설정이 ConfigMap에 저장되는 것은 아니다.
+
+일부 설정은 Deployment의 환경 변수로 직접 전달될 수도 있고, 민감한 정보는 Secret에 저장될 수 있다.
+
+따라서 생성된 ConfigMap의 개수와 내용은 Chart마다 다르다.
+
+---
+
+### Service 확인하기
+
+WordPress와 MariaDB는 서로 네트워크 통신을 수행한다.
+
+WordPress는 MariaDB에 접속하여 게시글과 사용자 정보 등을 읽고 저장한다.
+
+이를 위해 Kubernetes에서는 Service를 사용할 수 있다.
+
+다음 명령어로 Service를 조회한다.
+
+```bash
+kubectl get services -n wordpress-lab
+```
+
+예를 들어 다음과 같은 구성이 나타날 수 있다.
+
+```text
+NAME                   TYPE           CLUSTER-IP      EXTERNAL-IP
+my-release-wordpress   LoadBalancer   10.96.100.10    <pending>
+my-release-mariadb     ClusterIP      10.96.200.20    <none>
+```
+
+실제 IP 주소와 리소스 이름은 환경에 따라 다르다.
+
+여기서 두 Service는 역할이 다르다.
+
+| Service | Type | 목적 |
+|---|---|---|
+| WordPress | LoadBalancer | 클러스터 외부에서 웹사이트 접근 |
+| MariaDB | ClusterIP | 클러스터 내부에서 데이터베이스 접근 |
+
+전체 통신 구조는 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["Web Browser"] --> B["WordPress LoadBalancer Service"]
+
+    B --> C["WordPress Pod"]
+
+    C --> D["MariaDB ClusterIP Service"]
+
+    D --> E["MariaDB Pod"]
+
+    F["WordPress PVC"] --> C
+    G["MariaDB PVC"] --> E
+```
+
+WordPress Service는 사용자의 HTTP 요청을 WordPress Pod로 전달한다.
+
+MariaDB Service는 WordPress가 데이터베이스에 접근할 수 있는 내부 네트워크 경로를 제공한다.
+
+---
+
+### PersistentVolumeClaim 확인하기
+
+WordPress와 MariaDB는 데이터를 저장해야 한다.
+
+예를 들어 WordPress는 업로드한 이미지와 플러그인 파일 등을 저장한다.
+
+MariaDB는 게시글과 사용자 정보 등 관계형 데이터를 저장한다.
+
+이러한 데이터를 Pod의 임시 파일 시스템에만 저장하면 Pod가 교체되었을 때 데이터가 유실될 수 있다.
+
+따라서 PersistentVolumeClaim을 이용하여 영속적인 스토리지를 요청한다.
+
+다음 명령어로 PVC를 확인한다.
+
+```bash
+kubectl get pvc -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME                           STATUS   VOLUME       CAPACITY
+data-my-release-mariadb-0      Bound    pvc-xxxx     2Gi
+my-release-wordpress           Bound    pvc-yyyy     2Gi
+```
+
+PVC 이름은 Chart 버전에 따라 달라질 수 있다.
+
+여기서 중요한 필드는 `STATUS`이다.
+
+`Bound`는 PVC가 PV와 바인딩되었다는 의미이다.
+
+다만 **PVC가 Bound 상태라고 해서 애플리케이션 Pod에 정상적으로 마운트되었다는 사실까지 보장하는 것은 아니다.**
+
+실제 마운트 상태를 확인하려면 Pod의 상태와 이벤트를 함께 조회해야 한다.
+
+```bash
+kubectl describe pod <pod-name> \
+  -n wordpress-lab
+```
+
+PVC의 상세 정보도 확인할 수 있다.
+
+```bash
+kubectl describe pvc <pvc-name> \
+  -n wordpress-lab
+```
+
+일반적인 관계는 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["Pod"] --> B["Volume Mount"]
+
+    B --> C["PersistentVolumeClaim"]
+
+    C --> D["PersistentVolume"]
+
+    D --> E["Storage Backend"]
+```
+
+PVC는 필요한 저장 공간을 요청하는 Kubernetes 리소스이다.
+
+PV는 실제 저장소를 나타낸다.
+
+StorageClass와 Provisioner를 사용하면 PVC 요청에 따라 PV가 동적으로 생성될 수 있다.
+
+---
+
+### Secret 확인하기
+
+WordPress와 MariaDB는 인증 정보를 사용한다.
+
+예를 들어 WordPress 관리자 비밀번호와 MariaDB 사용자 비밀번호가 필요하다.
+
+Helm Chart는 이러한 정보를 Kubernetes Secret으로 관리할 수 있다.
+
+Secret 목록을 조회한다.
+
+```bash
+kubectl get secrets -n wordpress-lab
+```
+
+여기서 다음과 같은 종류의 Secret을 확인할 수 있다.
+
+```text
+WordPress 인증 정보 Secret
+
+MariaDB 인증 정보 Secret
+
+Helm Release Secret
+```
+
+이 중 Helm Release Secret은 애플리케이션 인증 정보를 저장하는 Secret과 역할이 다르다.
+
+Helm Release Secret은 Release의 메타데이터와 변경 이력 등을 저장하기 위한 리소스이다.
+
+일반적으로 다음과 같은 이름을 가진다.
+
+```text
+sh.helm.release.v1.my-release.v1
+```
+
+이는 `my-release`라는 Release의 첫 번째 Revision에 해당한다.
+
+Helm Release Secret만 조회하려면 다음 명령어를 사용할 수 있다.
+
+```bash
+kubectl get secrets \
+  -n wordpress-lab \
+  -l owner=helm
+```
+
+이러한 구조를 통해 Helm은 별도의 Tiller 서버 없이 Release 이력을 관리할 수 있다.
+
+---
+
+### WordPress 관리자 비밀번호 확인하기
+
+WordPress에 로그인하려면 관리자 계정과 비밀번호가 필요하다.
+
+현재 Bitnami WordPress Chart의 기본 관리자 계정 이름은 일반적으로 `user`이다.
+
+다만 사용자가 `wordpressUsername`을 변경했다면 해당 값이 적용된다.
+
+비밀번호는 Kubernetes Secret에서 확인할 수 있다.
+
+예를 들어 WordPress 인증 정보 Secret의 이름이 `my-release-wordpress`라면 다음 명령어를 사용할 수 있다.
+
+Linux 환경:
+
+```bash
+kubectl get secret my-release-wordpress \
+  -n wordpress-lab \
+  -o jsonpath='{.data.wordpress-password}' |
+  base64 --decode
+```
+
+macOS 환경:
+
+```bash
+kubectl get secret my-release-wordpress \
+  -n wordpress-lab \
+  -o jsonpath='{.data.wordpress-password}' |
+  base64 -D
+```
+
+이 명령어는 Kubernetes Secret에 Base64 형태로 저장된 비밀번호를 출력한다.
+
+여기서 주의할 점이 있다.
+
+**Base64는 암호화가 아니라 인코딩이다.**
+
+Secret에 저장된 값이 Base64로 표현되어 있다고 해서 해당 값이 암호학적으로 보호되는 것은 아니다.
+
+따라서 Kubernetes Secret에 대한 RBAC 권한을 적절하게 제한해야 한다.
+
+또한 비밀번호를 터미널에 출력하면 화면 기록 등에 남을 수 있으므로 운영 환경에서는 노출에 주의해야 한다.
+
+---
+
+### Minikube에서 LoadBalancer가 바로 동작하지 않는 이유
+
+이제 WordPress 웹사이트에 접근해보자.
+
+WordPress Service를 조회한다.
+
+```bash
+kubectl get svc -n wordpress-lab
+```
+
+다음과 같은 결과가 나타날 수 있다.
+
+```text
+NAME                   TYPE           CLUSTER-IP      EXTERNAL-IP
+my-release-wordpress   LoadBalancer   10.96.100.10    <pending>
+```
+
+여기서 `EXTERNAL-IP`가 `<pending>`으로 표시되어 있다.
+
+왜 외부 IP가 할당되지 않았을까?
+
+일반적인 클라우드 Kubernetes 환경에서는 LoadBalancer 타입의 Service를 생성하면 클라우드의 Load Balancer Controller 또는 관련 구성 요소가 외부 Load Balancer를 준비한다.
+
+예를 들어 AWS EKS 환경에서는 적절한 클라우드 통합 구성을 통해 외부 Load Balancer가 생성될 수 있다.
+
+하지만 Minikube는 로컬 개발 환경이다.
+
+따라서 클라우드 환경처럼 외부 Load Balancer가 자동으로 생성되지 않을 수 있다.
+
+이 문제를 해결하기 위해 Minikube는 `minikube tunnel` 기능을 제공한다.
+
+---
+
+### Minikube Tunnel이란?
+
+`minikube tunnel`은 Minikube에서 LoadBalancer 타입의 Service에 접근할 수 있도록 네트워크 경로를 구성하는 기능이다.
+
+Minikube에서 일반적으로 다음과 같은 상황이 발생한다.
+
+```mermaid
+flowchart TD
+    A["Web Browser"] --> B["LoadBalancer Service"]
+
+    B --> C["EXTERNAL-IP: pending"]
+
+    C --> D["외부 접근 경로 없음"]
+```
+
+여기서 Minikube Tunnel을 실행하면 다음과 같은 경로가 구성될 수 있다.
+
+```mermaid
+flowchart TD
+    A["Web Browser"] --> B["Minikube Tunnel"]
+
+    B --> C["LoadBalancer Service"]
+
+    C --> D["WordPress Pod"]
+```
+
+Minikube Tunnel은 호스트 시스템에서 실행되며 Service에 접근하기 위한 네트워크 라우팅을 구성한다.
+
+환경에 따라 관리자 권한을 요구할 수 있다.
+
+이 기능을 사용하면 로컬 Kubernetes에서도 LoadBalancer 타입의 Service에 접근할 수 있다.
+
+---
+
+### Minikube Tunnel 실행하기
+
+먼저 별도의 터미널을 실행한다.
+
+첫 번째 터미널에서는 Kubernetes 리소스를 조회하고, 두 번째 터미널에서는 Minikube Tunnel을 실행하는 방식이다.
+
+두 번째 터미널에서 다음 명령어를 실행한다.
+
+```bash
+minikube tunnel
+```
+
+정상적으로 실행되면 다음과 유사한 상태 정보가 표시될 수 있다.
+
+```text
+Status:
+    machine: minikube
+    minikube: Running
+    services: [my-release-wordpress]
+    errors:
+        minikube: no errors
+        router: no errors
+        loadbalancer emulator: no errors
+```
+
+실제 출력은 Minikube 버전과 실행 환경에 따라 달라질 수 있다.
+
+Tunnel은 계속 실행 중인 상태를 유지해야 한다.
+
+따라서 해당 터미널을 종료하면 네트워크 라우팅이 제거될 수 있다.
+
+이제 첫 번째 터미널에서 Service를 다시 조회한다.
+
+```bash
+kubectl get svc -n wordpress-lab
+```
+
+다음과 같은 형태로 `EXTERNAL-IP`가 할당될 수 있다.
+
+```text
+NAME                   TYPE           CLUSTER-IP      EXTERNAL-IP
+my-release-wordpress   LoadBalancer   10.96.100.10    10.96.100.10
+```
+
+실제 IP 주소는 환경에 따라 달라진다.
+
+또한 macOS의 Docker Driver처럼 네트워크 구조가 다른 환경에서는 할당된 IP에 직접 접근하는 방식에 제약이 있을 수 있다.
+
+이 경우 Port Forwarding을 이용하는 것이 더 간단할 수 있다.
+
+---
+
+### WordPress 웹사이트에 접근하기
+
+LoadBalancer의 외부 IP가 할당되었다면 해당 IP로 접속할 수 있다.
+
+예를 들어 다음과 같은 주소가 할당되었다고 가정하자.
+
+```text
+10.96.100.10
+```
+
+브라우저에서 다음 주소로 접근한다.
+
+```text
+http://10.96.100.10
+```
+
+WordPress가 정상적으로 실행되고 Service에 접근할 수 있다면 WordPress 웹사이트가 표시된다.
+
+관리자 페이지는 일반적으로 다음 경로를 사용한다.
+
+```text
+http://10.96.100.10/wp-admin
+```
+
+다만 WordPress는 설치 시 설정한 URL이나 Hostname을 기준으로 Redirect를 수행할 수 있다.
+
+따라서 실제 접속 주소와 WordPress 설정의 URL이 일치하지 않으면 다른 주소로 이동할 수 있다.
+
+이러한 경우에는 WordPress URL 설정과 Chart의 네트워크 관련 Values를 함께 확인해야 한다.
+
+---
+
+### Port Forwarding으로 WordPress 접속하기
+
+Minikube Tunnel을 사용하지 않고도 WordPress에 접근할 수 있다.
+
+이때 사용할 수 있는 기능이 `kubectl port-forward`이다.
+
+예를 들어 WordPress Service 이름이 `my-release-wordpress`라면 다음 명령어를 실행한다.
+
+```bash
+kubectl port-forward \
+  -n wordpress-lab \
+  svc/my-release-wordpress \
+  8080:80
+```
+
+이 명령어는 로컬 시스템의 8080 포트를 Kubernetes Service의 80 포트에 연결한다.
+
+```mermaid
+flowchart LR
+    A["Browser localhost:8080"] --> B["kubectl port-forward"]
+
+    B --> C["WordPress Service: 80"]
+
+    C --> D["WordPress Pod"]
+```
+
+이제 브라우저에서 다음 주소로 접근할 수 있다.
+
+```text
+http://localhost:8080
+```
+
+관리자 페이지는 다음과 같다.
+
+```text
+http://localhost:8080/wp-admin
+```
+
+Port Forwarding은 로컬에서 실행되는 프로세스이므로 명령어를 실행한 터미널을 종료하면 연결도 종료된다.
+
+또한 WordPress의 URL 설정에 따라 Redirect가 발생할 수 있다는 점은 LoadBalancer 방식과 동일하다.
+
+Minikube를 사용하는 로컬 환경에서는 이러한 방법이 네트워크 문제를 확인하는 데 유용하다.
+
+---
+
+### Helm으로 설치한 Kubernetes 리소스 전체 확인하기
+
+지금까지 생성된 리소스를 종류별로 확인했다.
+
+하지만 한 번에 여러 리소스를 조회할 수도 있다.
+
+```bash
+kubectl get all -n wordpress-lab
+```
+
+이 명령어는 Namespace에 존재하는 주요 Workload와 Service 등을 보여준다.
+
+다만 이름과 달리 Kubernetes의 모든 리소스 유형을 표시하는 것은 아니다.
+
+예를 들어 ConfigMap, Secret, PVC 등은 별도로 조회해야 한다.
+
+따라서 다음처럼 필요한 리소스 종류를 명시하는 것이 더 정확하다.
+
+```bash
+kubectl get \
+  deployments,statefulsets,pods,services,configmaps,secrets,pvc \
+  -n wordpress-lab
+```
+
+이 명령어를 통해 WordPress와 MariaDB를 구성하는 주요 리소스를 확인할 수 있다.
+
+Helm Release의 관점에서 어떤 리소스가 생성되었는지도 확인할 수 있다.
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab
+```
+
+이 명령어는 Helm이 Release에 사용한 Kubernetes Manifest를 출력한다.
+
+다만 의존 Chart에서 생성된 리소스나 Hook 리소스 등은 각각의 관리 방식에 따라 확인 결과를 해석해야 한다.
+
+---
+
+### Helm Release Secret과 애플리케이션 Secret의 차이
+
+WordPress를 설치하면 여러 Secret이 생성될 수 있다.
+
+이때 Secret을 모두 같은 목적으로 이해해서는 안 된다.
+
+예를 들어 다음 두 Secret은 역할이 다르다.
+
+```text
+my-release-wordpress
+```
+
+```text
+sh.helm.release.v1.my-release.v1
+```
+
+첫 번째 Secret은 WordPress 인증 정보 등을 저장하는 용도로 사용될 수 있다.
+
+두 번째 Secret은 Helm Release의 정보를 저장하는 용도이다.
+
+비교하면 다음과 같다.
+
+| 구분 | 애플리케이션 Secret | Helm Release Secret |
+|---|---|---|
+| 목적 | 애플리케이션 인증 정보 관리 | Release 정보 및 이력 관리 |
+| 저장 데이터 | 비밀번호, 인증 정보 등 | Chart, Values, Manifest, Revision 등 |
+| 사용 주체 | Pod 및 애플리케이션 | Helm |
+| 이름 규칙 | Chart 설정에 따라 결정 | `sh.helm.release.v1...` |
+| 생성 시점 | Chart의 Secret Template 등에 따라 생성 | Helm Release 생성 과정 |
+
+이 차이를 이해하면 Kubernetes Secret 목록에서 Helm이 관리하는 데이터와 애플리케이션이 사용하는 데이터를 쉽게 구분할 수 있다.
+
+---
+
+### Helm Release에 적용된 Values 확인하기
+
+설치한 WordPress에 어떤 설정이 적용되었는지 확인하려면 다음 명령어를 사용한다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab
+```
+
+이 명령어는 사용자가 Release에 전달한 Values를 조회한다.
+
+기본 Values까지 포함하여 확인하려면 다음과 같이 작성한다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --all
+```
+
+두 명령어의 차이를 이해해야 한다.
+
+| 명령어 | 조회 내용 |
+|---|---|
+| `helm get values` | 사용자가 지정한 Values |
+| `helm get values --all` | 기본값과 사용자 설정을 반영한 Values |
+
+예를 들어 다음 설정 파일을 전달했다면,
+
+```yaml
+replicaCount: 1
+
+service:
+  type: LoadBalancer
+```
+
+해당 값들이 Release 설정에 반영된다.
+
+Helm은 이러한 값을 저장하기 때문에 이후 Upgrade 과정에서 기존 설정을 확인할 수 있다.
+
+---
+
+### Helm Chart 설치를 분석하는 10가지 관점
+
+Helm의 설치 기능을 제대로 이해하려면 명령어 실행 결과만 확인하는 것보다 각 구성 요소가 어떤 역할을 수행하는지 분석하는 것이 중요하다.
+
+#### 1. Chart와 Release를 구분한다
+
+Chart는 설치할 패키지이다.
+
+Release는 실제 설치된 인스턴스이다.
+
+하나의 Chart에서 여러 Release를 생성할 수 있다.
+
+#### 2. Repository와 Release를 구분한다
+
+`helm repo list`는 등록된 Chart Repository를 조회한다.
+
+`helm list`는 설치된 Release를 조회한다.
+
+두 명령어의 관리 대상은 서로 다르다.
+
+#### 3. Chart Version과 App Version을 구분한다
+
+Chart Version은 Chart 패키지의 버전이다.
+
+App Version은 애플리케이션의 버전 메타데이터이다.
+
+실제 컨테이너 이미지 버전은 Template과 Values를 함께 확인해야 한다.
+
+#### 4. Chart 설치와 Pod 실행을 구분한다
+
+Helm Install에 성공했더라도 Pod가 `Running` 상태가 아닐 수 있다.
+
+따라서 Helm 상태뿐 아니라 Kubernetes Pod의 상태를 함께 확인해야 한다.
+
+#### 5. Template 존재 여부와 실제 생성 여부를 구분한다
+
+Chart에 HPA나 Ingress Template이 존재하더라도 Values 설정에 따라 실제 리소스는 생성되지 않을 수 있다.
+
+#### 6. WordPress와 MariaDB의 책임을 구분한다
+
+WordPress는 웹 애플리케이션이다.
+
+MariaDB는 데이터를 저장하는 데이터베이스이다.
+
+둘은 서로 다른 Pod와 Service, 스토리지를 사용할 수 있다.
+
+#### 7. PVC Bound와 실제 마운트 상태를 구분한다
+
+PVC가 Bound 상태라는 것은 PV와 바인딩되었다는 의미이다.
+
+실제 Pod에 정상적으로 마운트되었는지는 Pod 상태와 이벤트를 확인해야 한다.
+
+#### 8. Helm Release Secret과 애플리케이션 Secret을 구분한다
+
+Helm Release Secret은 Helm의 설치 이력을 저장한다.
+
+애플리케이션 Secret은 WordPress나 MariaDB의 인증 정보를 저장할 수 있다.
+
+#### 9. LoadBalancer 생성과 외부 접근 가능 여부를 구분한다
+
+Service가 LoadBalancer 타입이더라도 실제 외부 IP가 할당되지 않을 수 있다.
+
+Minikube에서는 Tunnel이나 Port Forwarding을 활용할 수 있다.
+
+#### 10. Chart 다운로드와 컨테이너 이미지 다운로드를 구분한다
+
+Chart Repository나 OCI Registry에 접근할 수 있다고 해서 Pod에서 사용하는 이미지까지 다운로드할 수 있다는 의미는 아니다.
+
+특히 Bitnami처럼 이미지 제공 정책이 변경된 프로젝트에서는 두 가지를 별도로 확인해야 한다.
+
+---
+
+### Helm Chart 설치 시 발생하는 주요 문제
+
+#### 1. Chart를 찾을 수 없는 경우
+
+다음과 같은 명령어를 실행했다고 가정하자.
+
+```bash
+helm install my-release bitnami/wordpress
+```
+
+그런데 Chart를 찾을 수 없다는 오류가 발생할 수 있다.
+
+이 경우 다음 항목을 확인한다.
+
+```bash
+helm repo list
+```
+
+Repository가 등록되어 있는지 확인한다.
+
+```bash
+helm repo update
+```
+
+Repository 인덱스를 갱신한다.
+
+```bash
+helm search repo bitnami/wordpress
+```
+
+해당 Chart가 검색되는지 확인한다.
+
+OCI Chart를 사용한다면 주소와 인증 상태를 별도로 확인해야 한다.
+
+---
+
+#### 2. ImagePullBackOff가 발생하는 경우
+
+Pod가 다음과 같은 상태에 머무를 수 있다.
+
+```text
+STATUS
+ImagePullBackOff
+```
+
+이 경우 Kubernetes가 컨테이너 이미지를 가져오지 못한 것이다.
+
+먼저 Pod의 상세 정보를 조회한다.
+
+```bash
+kubectl describe pod <pod-name> \
+  -n wordpress-lab
+```
+
+출력의 Events 부분을 확인한다.
+
+이미지 다운로드 실패 원인은 다양하다.
+
+- 이미지 Repository 주소 오류
+- 이미지 태그가 존재하지 않음
+- Private Registry 인증 실패
+- 네트워크 또는 DNS 문제
+- Registry 접근 제한
+- 이미지 제공 정책 변경
+
+특히 Bitnami WordPress Chart에서는 현재 사용 중인 이미지 Repository와 접근 권한을 확인해야 한다.
+
+단순히 Helm을 다시 실행한다고 해결되는 문제는 아니다.
+
+---
+
+#### 3. PVC가 Pending 상태인 경우
+
+다음과 같은 결과가 나타날 수 있다.
+
+```text
+NAME                   STATUS
+my-release-wordpress   Pending
+```
+
+이 경우 PVC가 사용할 PV를 확보하지 못한 상태일 수 있다.
+
+StorageClass를 확인한다.
+
+```bash
+kubectl get storageclass
+```
+
+PVC의 상세 정보를 확인한다.
+
+```bash
+kubectl describe pvc <pvc-name> \
+  -n wordpress-lab
+```
+
+대표적인 원인은 다음과 같다.
+
+- 기본 StorageClass가 없음
+- 동적 Provisioner가 정상적으로 동작하지 않음
+- 요청한 Storage 크기를 제공할 수 없음
+- Access Mode가 지원되지 않음
+- 스토리지 자원이 부족함
+
+WordPress와 MariaDB는 데이터를 저장해야 하므로 스토리지 구성이 중요하다.
+
+---
+
+#### 4. Helm Release는 deployed인데 Pod가 정상적으로 실행되지 않는 경우
+
+다음과 같은 상황을 생각해보자.
+
+```text
+Helm Status: deployed
+
+Pod Status: CrashLoopBackOff
+```
+
+이 경우 Helm이 리소스를 생성한 이후 애플리케이션이 실행 과정에서 실패했을 수 있다.
+
+Pod 로그를 조회한다.
+
+```bash
+kubectl logs <pod-name> \
+  -n wordpress-lab
+```
+
+컨테이너가 여러 개라면 이름을 지정한다.
+
+```bash
+kubectl logs <pod-name> \
+  -n wordpress-lab \
+  -c <container-name>
+```
+
+Pod의 상세 정보도 확인한다.
+
+```bash
+kubectl describe pod <pod-name> \
+  -n wordpress-lab
+```
+
+애플리케이션 실행 실패는 데이터베이스 연결 문제, 설정 오류, 메모리 부족 등 다양한 원인으로 발생할 수 있다.
+
+따라서 Helm의 오류인지, Kubernetes 리소스 생성의 오류인지, 애플리케이션 자체의 오류인지 구분해야 한다.
+
+---
+
+#### 5. Minikube에서 External IP가 할당되지 않는 경우
+
+다음과 같은 상황이다.
+
+```text
+EXTERNAL-IP
+<pending>
+```
+
+Minikube Tunnel을 실행한다.
+
+```bash
+minikube tunnel
+```
+
+다른 터미널에서 Service를 확인한다.
+
+```bash
+kubectl get svc -n wordpress-lab
+```
+
+여전히 접근할 수 없다면 Port Forwarding을 사용할 수 있다.
+
+```bash
+kubectl port-forward \
+  -n wordpress-lab \
+  svc/my-release-wordpress \
+  8080:80
+```
+
+이 경우 브라우저에서 다음 주소로 접근한다.
+
+```text
+http://localhost:8080
+```
+
+---
+
+### 설치된 WordPress의 전체 구조
+
+지금까지 생성한 리소스들의 관계를 정리해보자.
+
+```mermaid
+flowchart TD
+    A["Helm Chart"] --> B["Helm Install"]
+
+    B --> C["Release: my-release"]
+
+    C --> D["WordPress Deployment"]
+    C --> E["MariaDB StatefulSet"]
+
+    D --> F["WordPress Pod"]
+    E --> G["MariaDB Pod"]
+
+    H["Web Browser"] --> I["LoadBalancer Service"]
+    I --> F
+
+    F --> J["MariaDB ClusterIP Service"]
+    J --> G
+
+    K["WordPress Secret"] --> F
+    L["MariaDB Secret"] --> G
+
+    M["WordPress PVC"] --> F
+    N["MariaDB PVC"] --> G
+
+    O["Helm Release Secret"] --> C
+```
+
+이 구조에서 각 구성 요소의 역할은 다음과 같다.
+
+**Helm Chart**는 애플리케이션의 Kubernetes 리소스 정의와 설정값을 제공한다.
+
+**Helm Release**는 Chart를 이용하여 설치한 애플리케이션의 관리 단위이다.
+
+**WordPress Deployment**는 WordPress Pod를 관리한다.
+
+**MariaDB StatefulSet**은 MariaDB Pod를 관리한다.
+
+**LoadBalancer Service**는 WordPress에 접근하기 위한 네트워크 경로를 제공한다.
+
+**ClusterIP Service**는 WordPress와 MariaDB 사이의 내부 통신에 사용된다.
+
+**PVC**는 애플리케이션의 영속적인 데이터 저장을 지원한다.
+
+**Secret**은 애플리케이션 인증 정보 등을 저장한다.
+
+**Helm Release Secret**은 Release의 설치 정보와 변경 이력을 저장한다.
+
+이러한 리소스들을 Helm Chart 하나를 통해 생성하고 관리할 수 있다는 것이 Helm의 중요한 장점이다.
+
+---
+
+### Helm Chart 설치 후 반드시 확인해야 할 사항
+
+Helm Chart 설치가 완료되었다면 다음 항목들을 확인하는 것이 좋다.
+
+| 확인 항목 | 명령어 | 확인 목적 |
+|---|---|---|
+| Helm Release | `helm list` | Release 생성 여부 |
+| Release 상태 | `helm status` | Helm 관점의 배포 상태 |
+| Pod | `kubectl get pods` | 애플리케이션 실행 상태 |
+| Deployment | `kubectl get deploy` | WordPress Workload 확인 |
+| StatefulSet | `kubectl get sts` | MariaDB Workload 확인 |
+| Service | `kubectl get svc` | 네트워크 구성 확인 |
+| ConfigMap | `kubectl get cm` | 설정 리소스 확인 |
+| Secret | `kubectl get secret` | 인증 및 Release 저장 구조 확인 |
+| PVC | `kubectl get pvc` | 스토리지 바인딩 상태 확인 |
+| Pod Events | `kubectl describe pod` | 실행 실패 원인 확인 |
+| Container Logs | `kubectl logs` | 애플리케이션 오류 확인 |
+| Rendered Manifest | `helm get manifest` | 실제 설치에 사용한 Kubernetes Manifest 확인 |
+
+특히 Helm Release의 `deployed` 상태와 Pod의 `Running` 상태는 다르므로 반드시 함께 확인해야 한다.
+
+또한 `Running` 상태이더라도 애플리케이션이 정상적으로 요청을 처리한다는 사실까지 보장되지는 않는다.
+
+따라서 웹사이트 접속이나 HTTP 응답 확인까지 수행하면 배포 결과를 더 정확하게 검증할 수 있다.
+
+---
+
+### 실무에서 Helm Chart를 안전하게 설치하는 방법
+
+실제 운영 환경에서는 다음과 같은 절차를 사용하는 것이 적절하다.
+
+먼저 설치할 Chart를 선택한다.
+
+```bash
+helm show chart \
+  oci://registry-1.docker.io/bitnamicharts/wordpress
+```
+
+Chart의 기본 Values를 확인한다.
+
+```bash
+helm show values \
+  oci://registry-1.docker.io/bitnamicharts/wordpress
+```
+
+Chart를 다운로드한다.
+
+```bash
+helm pull \
+  oci://registry-1.docker.io/bitnamicharts/wordpress \
+  --untar
+```
+
+Chart의 구조를 확인한다.
+
+```bash
+helm lint ./wordpress \
+  -f wordpress-values.yaml
+```
+
+최종 Manifest를 확인한다.
+
+```bash
+helm template my-release ./wordpress \
+  -n wordpress-lab \
+  -f wordpress-values.yaml
+```
+
+실제 설치를 수행한다.
+
+```bash
+helm install my-release ./wordpress \
+  -n wordpress-lab \
+  -f wordpress-values.yaml
+```
+
+단, 설치 전에 컨테이너 이미지 접근 권한과 StorageClass, Kubernetes 버전 호환성 등을 확인해야 한다.
+
+설치한 Release를 조회한다.
+
+```bash
+helm list -n wordpress-lab
+```
+
+Kubernetes 리소스를 확인한다.
+
+```bash
+kubectl get pods,svc,pvc \
+  -n wordpress-lab
+```
+
+마지막으로 실제 애플리케이션의 HTTP 접근까지 검증한다.
+
+이러한 절차를 자동화하면 개발 환경과 운영 환경에서 동일한 Chart를 일관된 방식으로 관리할 수 있다.
+
+---
+
+### 정리
+
+Helm은 Kubernetes 애플리케이션을 Chart라는 패키지로 설치하고 관리하는 도구이다.
+
+Chart에는 Kubernetes 리소스를 생성하기 위한 Template과 기본 Values 등이 포함되어 있다.
+
+사용자는 `helm install` 명령어를 이용하여 Chart를 Kubernetes 클러스터에 설치할 수 있다.
+
+기본적인 설치 명령어는 다음과 같다.
+
+```bash
+helm install [RELEASE_NAME] [CHART]
+```
+
+예를 들어 WordPress Chart를 설치하려면 다음과 같은 형태를 사용할 수 있다.
+
+```bash
+helm install my-release bitnami/wordpress
+```
+
+또는 OCI Registry를 통해 Chart를 직접 참조할 수도 있다.
+
+```bash
+helm install my-release \
+  oci://registry-1.docker.io/bitnamicharts/wordpress
+```
+
+Chart가 설치되면 Helm은 Chart에 정의된 Template과 Values를 이용하여 Kubernetes Manifest를 생성한다.
+
+이 Manifest는 Kubernetes API Server에 전달되고, Kubernetes는 Deployment, StatefulSet, Service, Secret, PVC 등의 리소스를 생성한다.
+
+설치된 애플리케이션은 Helm에서 Release라는 단위로 관리한다.
+
+Release는 이름과 Namespace, Chart Version, Revision, 상태 등의 정보를 가진다.
+
+이러한 정보를 확인하려면 다음 명령어를 사용할 수 있다.
+
+```bash
+helm list -n wordpress-lab
+```
+
+또한 Release의 상세 상태는 다음 명령어로 확인할 수 있다.
+
+```bash
+helm status my-release -n wordpress-lab
+```
+
+하지만 Helm Release가 `deployed` 상태라고 해서 실제 애플리케이션이 정상적으로 실행되고 있다는 의미는 아니다.
+
+따라서 Kubernetes 리소스의 상태도 함께 확인해야 한다.
+
+```bash
+kubectl get pods -n wordpress-lab
+```
+
+```bash
+kubectl get svc -n wordpress-lab
+```
+
+```bash
+kubectl get pvc -n wordpress-lab
+```
+
+WordPress Chart를 이용하면 WordPress와 MariaDB를 구성하는 다양한 Kubernetes 리소스의 관계도 확인할 수 있다.
+
+WordPress는 Deployment로 관리될 수 있고, MariaDB는 StatefulSet으로 관리될 수 있다.
+
+WordPress Service는 웹사이트에 접근하기 위한 네트워크 경로를 제공하며, MariaDB Service는 내부 데이터베이스 접근 경로를 제공한다.
+
+PVC는 영속적인 데이터 저장을 지원하며, Secret은 애플리케이션 인증 정보와 Helm Release 정보 등을 저장하는 데 사용된다.
+
+또한 Minikube 환경에서는 LoadBalancer 타입의 Service에 외부 IP가 바로 할당되지 않을 수 있다.
+
+이 경우 다음 명령어를 사용할 수 있다.
+
+```bash
+minikube tunnel
+```
+
+또는 Port Forwarding을 이용해 로컬에서 접근할 수 있다.
+
+```bash
+kubectl port-forward \
+  -n wordpress-lab \
+  svc/my-release-wordpress \
+  8080:80
+```
+
+이번에 살펴본 주요 명령어를 정리하면 다음과 같다.
+
+| 명령어 | 역할 |
+|---|---|
+| `helm repo add` | Chart Repository 등록 |
+| `helm repo list` | 등록된 Repository 조회 |
+| `helm repo update` | Repository 인덱스 갱신 |
+| `helm search repo` | 등록된 Repository에서 Chart 검색 |
+| `helm show chart` | Chart 메타데이터 조회 |
+| `helm show values` | Chart 기본 Values 조회 |
+| `helm pull` | Chart 다운로드 |
+| `helm lint` | Chart 검사 |
+| `helm template` | 최종 Kubernetes Manifest 렌더링 |
+| `helm install` | Chart 설치 |
+| `helm list` | Release 목록 조회 |
+| `helm status` | Release 상태 확인 |
+| `helm get values` | Release에 적용된 Values 조회 |
+| `helm get manifest` | 설치된 Release의 Manifest 조회 |
+| `helm get notes` | 설치 후 안내 메시지 확인 |
+| `kubectl get pods` | Pod 상태 확인 |
+| `kubectl get svc` | Service 조회 |
+| `kubectl get pvc` | PVC 상태 확인 |
+| `kubectl get secrets` | Secret 조회 |
+| `minikube tunnel` | LoadBalancer 접근을 위한 네트워크 구성 |
+| `kubectl port-forward` | 로컬 포트를 Kubernetes 리소스에 연결 |
+
+Helm의 핵심 가치는 여러 Kubernetes 리소스를 한 번에 생성할 수 있다는 사실에만 있지 않다.
+
+**여러 리소스를 하나의 애플리케이션 패키지로 정의하고, Release라는 관리 단위를 통해 설치 정보와 변경 이력을 일관되게 유지할 수 있다는 점이 중요하다.**
+
+이를 통해 애플리케이션 설치뿐 아니라 이후 Upgrade, Rollback, Uninstall 등의 작업도 체계적으로 수행할 수 있다.
+
+#### 한 줄 요약
+
+> Helm Chart는 Kubernetes 애플리케이션에 필요한 리소스를 하나의 패키지로 정의하며, `helm install`은 Chart와 Values를 이용해 Kubernetes 리소스를 생성하고 Release를 관리한다. 설치 후에는 Helm Release 상태와 Kubernetes 리소스의 실제 실행 상태를 함께 확인해야 하며, Minikube 환경에서는 Tunnel 또는 Port Forwarding을 활용하여 애플리케이션에 접근할 수 있다.
