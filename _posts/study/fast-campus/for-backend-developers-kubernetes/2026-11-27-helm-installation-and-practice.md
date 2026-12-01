@@ -4362,3 +4362,2313 @@ Helm의 핵심 가치는 여러 Kubernetes 리소스를 한 번에 생성할 수
 #### 한 줄 요약
 
 > Helm Chart는 Kubernetes 애플리케이션에 필요한 리소스를 하나의 패키지로 정의하며, `helm install`은 Chart와 Values를 이용해 Kubernetes 리소스를 생성하고 Release를 관리한다. 설치 후에는 Helm Release 상태와 Kubernetes 리소스의 실제 실행 상태를 함께 확인해야 하며, Minikube 환경에서는 Tunnel 또는 Port Forwarding을 활용하여 애플리케이션에 접근할 수 있다.
+
+## Helm 차트 업그레이드
+
+### Helm Upgrade 완벽 이해: Values 변경, Release Revision 관리 및 Helm Diff 활용
+
+Kubernetes에서 Helm을 사용하면 여러 리소스를 하나의 Chart로 구성하고 Release 단위로 관리할 수 있다.
+
+예를 들어 WordPress를 Kubernetes에 설치한다고 가정하자.
+
+Helm은 WordPress Chart에 정의된 Deployment, Service, ConfigMap, Secret, PersistentVolumeClaim 등의 리소스를 Kubernetes에 생성한다.
+
+이렇게 설치된 애플리케이션은 Helm에서 Release라는 단위로 관리된다.
+
+그런데 애플리케이션을 운영하다 보면 최초 설치한 설정을 그대로 유지하는 경우는 많지 않다.
+
+서비스에 접속하는 사용자가 증가하면 Pod 수량을 늘려야 할 수 있다.
+
+애플리케이션의 새로운 버전이 출시되면 컨테이너 이미지를 변경해야 한다.
+
+운영 환경에 맞게 CPU와 Memory 설정을 변경하거나 새로운 환경 변수를 추가해야 할 수도 있다.
+
+이처럼 이미 설치한 애플리케이션의 설정을 변경할 때 사용하는 기능이 **Helm Upgrade**이다.
+
+Helm Upgrade는 기존 Release에 새로운 Chart 또는 Values를 적용하여 Kubernetes 리소스의 구성을 변경하는 기능이다.
+
+```mermaid
+flowchart TD
+    A["Helm Release Revision 1"] --> B["Chart + Values"]
+
+    B --> C["Deployment"]
+    C --> D["replicas: 1"]
+
+    E["새로운 Values"] --> F["helm upgrade"]
+
+    A --> F
+    F --> G["Helm Release Revision 2"]
+
+    G --> H["Deployment"]
+    H --> I["replicas: 3"]
+```
+
+예를 들어 최초 설치 시에는 WordPress Pod를 하나만 실행했다고 가정하자.
+
+```yaml
+replicaCount: 1
+```
+
+이후 다음과 같이 설정을 변경한다.
+
+```yaml
+replicaCount: 3
+```
+
+그리고 Helm Upgrade를 실행하면 Deployment의 원하는 Replica 수량이 3개로 변경될 수 있다.
+
+이 과정에서 Helm Release의 Revision도 1에서 2로 증가한다.
+
+이번에는 Helm Upgrade의 개념부터 Values 변경, Revision 관리, 변경 사항 비교까지 자세히 살펴보자.
+
+---
+
+### Helm Upgrade란?
+
+Helm Upgrade는 이미 설치된 Release를 새로운 설정으로 업데이트하는 명령어이다.
+
+기본적인 사용 방법은 다음과 같다.
+
+```bash
+helm upgrade [RELEASE_NAME] [CHART] [FLAGS]
+```
+
+각 요소의 의미는 다음과 같다.
+
+| 구성 요소 | 의미 |
+|---|---|
+| `helm` | Helm CLI |
+| `upgrade` | 기존 Release를 변경하는 명령어 |
+| `RELEASE_NAME` | 변경할 Release 이름 |
+| `CHART` | 적용할 Helm Chart |
+| `FLAGS` | Values 및 배포 동작을 제어하는 옵션 |
+
+예를 들어 다음 명령어가 있다고 가정하자.
+
+```bash
+helm upgrade my-release bitnami/wordpress
+```
+
+이 명령어는 `my-release`라는 Release에 `bitnami/wordpress` Chart를 적용하여 업그레이드한다는 의미이다.
+
+Chart의 기본 설정이나 사용자가 전달한 Values에 따라 최종 Kubernetes Manifest가 생성된다.
+
+Helm은 기존 Release의 Manifest와 새롭게 생성한 Manifest를 기준으로 Kubernetes 리소스를 변경한다.
+
+여기서 중요한 점이 있다.
+
+**Helm Upgrade는 반드시 애플리케이션의 버전을 변경하는 작업만 의미하지 않는다.**
+
+동일한 Chart Version을 사용하더라도 설정값을 변경하면 Upgrade를 수행할 수 있다.
+
+예를 들어 다음과 같은 상황도 모두 Upgrade에 해당한다.
+
+| 변경 대상 | 기존 설정 | 변경 설정 |
+|---|---|---|
+| Replica 수 | 1 | 3 |
+| Container Image | 1.0.0 | 1.1.0 |
+| CPU Requests | 100m | 500m |
+| Memory Limits | 512Mi | 1Gi |
+| Service Type | ClusterIP | LoadBalancer |
+| 환경 변수 | development | production |
+| Chart Version | 1.0.0 | 1.1.0 |
+
+물론 모든 Kubernetes 필드가 자유롭게 변경되는 것은 아니다.
+
+Kubernetes에서 변경할 수 없도록 정의한 필드를 수정하려는 경우에는 Helm Upgrade도 실패할 수 있다.
+
+따라서 Helm Upgrade는 **기존 Release에 새로운 원하는 상태를 적용하는 작업**이라고 이해하는 것이 정확하다.
+
+Helm 공식 문서에서도 Upgrade를 기존 Release에 새로운 Chart 또는 설정을 적용하는 작업으로 설명한다.
+
+---
+
+### Helm Install과 Helm Upgrade의 차이
+
+Helm Install과 Helm Upgrade는 모두 Chart를 사용하여 Kubernetes 리소스를 관리한다.
+
+하지만 관리 대상에 차이가 있다.
+
+Helm Install은 새로운 Release를 생성한다.
+
+반면 Helm Upgrade는 기존 Release를 변경한다.
+
+| 구분 | Helm Install | Helm Upgrade |
+|---|---|---|
+| 목적 | 새로운 애플리케이션 설치 | 기존 애플리케이션 변경 |
+| 대상 Release | 새롭게 생성 | 기존 Release |
+| 대표 명령어 | `helm install` | `helm upgrade` |
+| 최초 Revision | 1 | 기존 Revision에서 증가 |
+| Values 적용 | Chart 기본값 및 사용자 설정 | Chart 및 Values 변경 적용 |
+| Kubernetes 리소스 | 새로운 리소스 생성 | 필요한 리소스 생성·수정·삭제 |
+| 변경 이력 | 최초 설치 이력 | 새로운 Revision 기록 |
+
+예를 들어 다음과 같이 WordPress를 처음 설치했다고 가정하자.
+
+```bash
+helm install my-release bitnami/wordpress \
+  --namespace wordpress-lab
+```
+
+설치가 완료되면 다음과 같은 Release가 생성된다.
+
+```text
+Release Name: my-release
+Revision: 1
+Status: deployed
+```
+
+이후 설정값을 변경하여 Upgrade를 수행한다.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  --namespace wordpress-lab \
+  --set replicaCount=3
+```
+
+정상적으로 업그레이드되면 새로운 Revision이 기록된다.
+
+```text
+Release Name: my-release
+Revision: 2
+Status: deployed
+```
+
+이처럼 Helm은 동일한 Release를 유지하면서 변경 이력을 관리한다.
+
+---
+
+### Helm Release와 Revision의 관계
+
+Helm에서 Revision은 Release의 변경 이력을 나타내는 번호이다.
+
+처음 설치한 Release는 일반적으로 Revision 1부터 시작한다.
+
+이후 Upgrade를 수행하면 Revision이 증가한다.
+
+```mermaid
+flowchart TD
+    A["helm install"] --> B["Revision 1"]
+
+    B --> C["helm upgrade"]
+    C --> D["Revision 2"]
+
+    D --> E["helm upgrade"]
+    E --> F["Revision 3"]
+
+    F --> G["helm rollback"]
+    G --> H["Revision 4"]
+```
+
+여기서 중요한 점은 **Rollback을 실행하더라도 Revision 번호가 감소하지 않는다는 것**이다.
+
+예를 들어 Revision 3에서 Revision 1의 설정으로 되돌리더라도 새로운 Revision 4가 생성된다.
+
+이유는 Rollback 자체도 Release의 변경 작업이기 때문이다.
+
+Release의 변경 이력이 다음과 같다고 가정하자.
+
+| Revision | 작업 | Replica | 상태 |
+|---|---|---:|---|
+| 1 | 최초 설치 | 1 | superseded |
+| 2 | 첫 번째 Upgrade | 3 | superseded |
+| 3 | 두 번째 Upgrade | 5 | superseded |
+| 4 | Revision 1로 Rollback | 1 | deployed |
+
+Revision 4의 설정은 Revision 1을 기반으로 하지만, Revision 4는 새로운 변경 이력으로 관리된다.
+
+따라서 Revision과 Chart Version, App Version은 서로 구분해야 한다.
+
+#### Chart Version, App Version, Revision
+
+| 항목 | 의미 | 예시 |
+|---|---|---|
+| Chart Version | Chart 패키지의 버전 | 1.2.0 |
+| App Version | 애플리케이션 버전 메타데이터 | 2.0.0 |
+| Revision | Release의 변경 이력 번호 | 3 |
+
+동일한 Chart Version으로 Upgrade하더라도 Revision은 증가할 수 있다.
+
+---
+
+### 현재 설치된 Helm Release 확인하기
+
+이제 WordPress를 설치한 상태에서 Upgrade를 진행한다고 가정하자.
+
+Release 이름은 `my-release`, Namespace는 `wordpress-lab`이다.
+
+먼저 Helm Release 목록을 확인한다.
+
+```bash
+helm list -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME         NAMESPACE      REVISION   STATUS     CHART
+my-release   wordpress-lab  1          deployed   wordpress-<version>
+```
+
+각 필드의 의미는 다음과 같다.
+
+| 필드 | 설명 |
+|---|---|
+| NAME | Release 이름 |
+| NAMESPACE | Release가 속한 Namespace |
+| REVISION | 현재 변경 이력 번호 |
+| STATUS | Helm에서 관리하는 배포 상태 |
+| CHART | 설치에 사용된 Chart 및 버전 |
+
+여기서는 현재 Revision이 1이다.
+
+즉 최초 설치 이후 Upgrade가 수행되지 않은 상태라고 가정할 수 있다.
+
+현재 Release의 상세 정보도 확인할 수 있다.
+
+```bash
+helm status my-release \
+  -n wordpress-lab
+```
+
+Release의 변경 이력을 조회하려면 다음 명령어를 사용한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+최초 설치만 수행한 상태라면 다음과 같은 결과가 나타날 수 있다.
+
+```text
+REVISION   STATUS     CHART
+1          deployed   wordpress-<version>
+```
+
+이제 WordPress의 Replica 수량을 변경해보자.
+
+---
+
+### WordPress의 Replica 수 확인하기
+
+WordPress Chart에서는 일반적으로 `replicaCount`라는 Values를 사용하여 WordPress Deployment의 Replica 수량을 설정한다.
+
+기본값은 1이다.
+
+```yaml
+replicaCount: 1
+```
+
+이 값은 WordPress Deployment Template에서 사용된다.
+
+개념적으로 다음과 같은 구조이다.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+
+metadata:
+  name: my-release-wordpress
+
+spec:
+  replicas: 1
+```
+
+실제 Helm Template에서는 다음과 같은 표현식을 사용할 수 있다.
+
+```yaml
+spec:
+  replicas: {{ .Values.replicaCount }}
+```
+
+Helm은 Template Rendering 과정에서 `.Values.replicaCount`를 실제 값으로 변경한다.
+
+따라서 `replicaCount`가 1이라면 다음과 같은 Manifest가 생성된다.
+
+```yaml
+spec:
+  replicas: 1
+```
+
+3으로 변경하면 다음과 같이 렌더링된다.
+
+```yaml
+spec:
+  replicas: 3
+```
+
+이렇게 생성된 새로운 Manifest를 Kubernetes API Server에 전달하는 것이 Helm Upgrade의 주요 동작이다.
+
+#### 현재 Deployment 확인
+
+다음 명령어를 실행한다.
+
+```bash
+kubectl get deployments -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME                   READY   UP-TO-DATE   AVAILABLE
+my-release-wordpress   1/1     1            1
+```
+
+WordPress Pod도 확인한다.
+
+```bash
+kubectl get pods -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME                                    READY   STATUS
+my-release-wordpress-xxxxxxxxxx-xxxxx  1/1     Running
+my-release-mariadb-0                    1/1     Running
+```
+
+여기서 WordPress Pod는 1개이다.
+
+MariaDB Pod는 별도로 존재한다.
+
+따라서 `replicaCount`를 변경하더라도 일반적으로 WordPress Deployment의 Replica 수량이 변경되는 것이지 MariaDB의 Replica 수량까지 함께 증가하는 것은 아니다.
+
+---
+
+### Helm Upgrade에서 Values를 변경하는 방법
+
+Helm Upgrade에서는 새로운 설정값을 여러 방법으로 전달할 수 있다.
+
+대표적으로 두 가지 방법이 있다.
+
+첫 번째는 Values 파일을 사용하는 방법이다.
+
+두 번째는 CLI의 `--set` 옵션을 사용하는 방법이다.
+
+| 방법 | 명령어 | 특징 |
+|---|---|---|
+| Values 파일 | `-f values.yaml` | 여러 설정을 파일로 관리 |
+| CLI 직접 설정 | `--set replicaCount=3` | 특정 값만 빠르게 변경 |
+| 문자열 직접 설정 | `--set-string key=value` | 값을 문자열로 전달 |
+| 여러 Values 파일 | `-f a.yaml -f b.yaml` | 환경별 설정 조합 |
+| 기존 Values 재사용 | `--reuse-values` | 이전 Release의 사용자 설정 유지 |
+
+설정이 많지 않은 경우에는 `--set`을 사용하는 것이 편리하다.
+
+반면 운영 환경에서는 Values 파일을 사용하여 설정 변경 이력을 Git으로 관리하는 방식이 더 적합할 수 있다.
+
+각 방법을 살펴보자.
+
+---
+
+### Values 파일을 이용한 Helm Upgrade
+
+먼저 새로운 Values 파일을 작성한다.
+
+파일 이름은 `my-values.yaml`로 지정하자.
+
+**my-values.yaml**
+
+```yaml
+replicaCount: 3
+```
+
+이 파일에는 변경할 설정만 포함되어 있다.
+
+기존에는 Replica 수량이 1이었다.
+
+```yaml
+replicaCount: 1
+```
+
+이제 새로운 Values에서는 Replica 수량을 3으로 지정했다.
+
+```yaml
+replicaCount: 3
+```
+
+다음 명령어로 업그레이드한다.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  --namespace wordpress-lab \
+  --values my-values.yaml
+```
+
+여기서 `--values`는 `-f`로 줄여 사용할 수 있다.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml
+```
+
+각 옵션의 의미는 다음과 같다.
+
+| 구성 요소 | 의미 |
+|---|---|
+| `helm upgrade` | 기존 Release 업그레이드 |
+| `my-release` | 변경할 Release 이름 |
+| `bitnami/wordpress` | 적용할 Chart |
+| `-n wordpress-lab` | Release Namespace |
+| `-f my-values.yaml` | 새로운 Values 파일 |
+
+위 명령어는 전통적인 HTTP Chart Repository를 사용하는 형식이다.
+
+OCI Registry를 사용하는 경우에는 다음과 같이 작성할 수 있다.
+
+```bash
+helm upgrade my-release \
+  oci://registry-1.docker.io/bitnamicharts/wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml
+```
+
+단, 기존 Release와 동일한 Chart Version을 사용하려면 `--version`을 명시해야 한다.
+
+```bash
+helm upgrade my-release \
+  oci://registry-1.docker.io/bitnamicharts/wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml \
+  --version <chart-version>
+```
+
+여기서 `<chart-version>`은 현재 Release에서 사용 중인 Chart Version으로 대체한다.
+
+Chart Version을 고정하지 않으면 새로운 Chart Version이 선택되어 Replica 외의 설정까지 변경될 수 있다.
+
+따라서 **Replica 변경만 검증하려는 경우에는 기존 Chart Version을 유지하는 것이 중요하다.**
+
+---
+
+### --set 옵션을 이용한 Helm Upgrade
+
+Values 파일을 작성하지 않고 CLI에서 직접 값을 지정할 수도 있다.
+
+다음 명령어를 실행한다.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  --set replicaCount=3
+```
+
+이 명령어는 `replicaCount`를 3으로 설정한다.
+
+다른 설정도 함께 변경할 수 있다.
+
+예를 들어 다음과 같이 작성할 수 있다.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  --set replicaCount=3 \
+  --set service.type=ClusterIP
+```
+
+이 경우 두 가지 설정이 적용된다.
+
+```yaml
+replicaCount: 3
+
+service:
+  type: ClusterIP
+```
+
+중첩된 Mapping에 접근할 때는 점(`.`)을 사용한다.
+
+이는 yq에서 Mapping의 하위 Key에 접근하는 방식과 유사하다.
+
+#### 같은 Key를 여러 번 지정하면?
+
+다음 명령어를 살펴보자.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  --set replicaCount=2 \
+  --set replicaCount=3
+```
+
+동일한 Key를 여러 번 지정했다.
+
+이 경우 나중에 지정한 값이 우선 적용된다.
+
+따라서 최종 설정은 다음과 같다.
+
+```yaml
+replicaCount: 3
+```
+
+이러한 규칙은 Values 파일을 여러 개 지정할 때도 적용된다.
+
+---
+
+### 여러 Values 파일을 사용하는 방법
+
+운영 환경에서는 하나의 Values 파일에 모든 설정을 작성하기보다 역할별로 분리하기도 한다.
+
+예를 들어 다음과 같은 구조를 사용할 수 있다.
+
+```text
+helm-values/
+├── values-common.yaml
+├── values-development.yaml
+└── values-production.yaml
+```
+
+공통 설정은 `values-common.yaml`에 작성한다.
+
+**values-common.yaml**
+
+```yaml
+service:
+  type: ClusterIP
+
+replicaCount: 1
+```
+
+운영 환경 설정은 `values-production.yaml`에 작성한다.
+
+**values-production.yaml**
+
+```yaml
+replicaCount: 3
+```
+
+다음과 같이 두 파일을 함께 적용할 수 있다.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  -f values-common.yaml \
+  -f values-production.yaml
+```
+
+이 경우 나중에 지정한 `values-production.yaml`의 값이 우선 적용된다.
+
+최종적으로 다음 설정이 사용된다.
+
+```yaml
+service:
+  type: ClusterIP
+
+replicaCount: 3
+```
+
+두 파일에 서로 다른 Key가 존재하면 설정을 병합할 수 있다.
+
+동일한 Key가 있다면 우선순위가 높은 값이 적용된다.
+
+이 방식은 개발·스테이징·운영 환경의 설정을 구분할 때 유용하다.
+
+---
+
+### Helm Upgrade에서 Values 병합 시 주의할 점
+
+Helm Upgrade에서는 기존 Release의 Values를 어떻게 처리할지 결정하는 것이 중요하다.
+
+예를 들어 기존 Release가 다음과 같은 사용자 설정을 가지고 있다고 가정하자.
+
+```yaml
+replicaCount: 1
+
+service:
+  type: LoadBalancer
+
+wordpressBlogName: Production Blog
+```
+
+이후 다음 파일만 전달하여 업그레이드한다고 가정하자.
+
+```yaml
+replicaCount: 3
+```
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml
+```
+
+이 경우 기존에 사용자가 지정한 모든 설정이 무조건 유지된다고 생각하면 안 된다.
+
+Helm은 Upgrade 시 사용자가 새로운 Values를 전달하는지, 기존 Values를 재사용하도록 지정했는지에 따라 설정을 처리한다.
+
+대표적인 옵션은 다음과 같다.
+
+| 옵션 | 동작 |
+|---|---|
+| `--reset-values` | Chart 기본값을 기준으로 새 설정 적용 |
+| `--reuse-values` | 이전 Release의 Values를 재사용하면서 새 설정 병합 |
+| `--reset-then-reuse-values` | Chart 기본값에 이전 Release의 Values와 새 설정을 순서대로 반영 |
+
+Helm은 명시적으로 Values를 제공한 경우와 제공하지 않은 경우에 기본 병합 동작이 달라질 수 있다.
+
+따라서 어떤 설정이 유지되는지 명확하게 관리하려면 관련 옵션을 사용하는 것이 좋다.
+
+#### 기존 Values를 유지하면서 일부만 변경하기
+
+기존 사용자 설정을 유지하면서 `replicaCount`만 변경하려면 다음과 같이 작성할 수 있다.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  --reuse-values \
+  --set replicaCount=3
+```
+
+이 명령어는 기존 Release의 Values를 재사용하면서 Replica 수량을 변경한다.
+
+하지만 운영 환경에서는 장기적으로 Values 전체를 Git에서 관리하고, 변경할 때마다 완전한 환경 설정을 전달하는 방식도 고려할 만하다.
+
+그렇게 하면 현재 운영 상태를 Helm Release에만 의존하지 않고 Git에 저장된 설정으로 재현할 수 있다.
+
+---
+
+### Helm Upgrade 실행 전 변경 사항 확인하기
+
+실제 운영 환경에서는 변경 사항을 적용하기 전에 최종 Manifest가 어떻게 달라지는지 확인하는 과정이 중요하다.
+
+특히 WordPress처럼 여러 Kubernetes 리소스를 생성하는 Chart에서는 하나의 Values 변경이 예상보다 많은 리소스에 영향을 줄 수 있다.
+
+먼저 Chart Template을 렌더링해보자.
+
+```bash
+helm template my-release bitnami/wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml
+```
+
+이 명령어는 Chart를 렌더링하여 Kubernetes Manifest를 출력한다.
+
+실제 Kubernetes 리소스를 변경하지는 않는다.
+
+렌더링 결과에서 WordPress Deployment의 Replica 수량을 확인할 수 있다.
+
+예를 들어 다음과 같은 YAML이 생성될 수 있다.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+
+metadata:
+  name: my-release-wordpress
+
+spec:
+  replicas: 3
+```
+
+Helm의 Dry Run 기능도 사용할 수 있다.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml \
+  --dry-run=client
+```
+
+`--dry-run=client`는 실제 리소스를 변경하지 않고 Upgrade 결과를 확인하기 위한 옵션이다.
+
+단, 클러스터에 저장된 이전 Release 정보나 Chart의 구성에 따라 일부 Kubernetes 접근이 필요할 수 있다.
+
+또한 Dry Run으로 생성된 Manifest가 유효하다고 해서 실제 Pod가 정상적으로 실행된다는 사실까지 보장되지는 않는다.
+
+예를 들어 다음 문제들은 실제 배포 이후에 발견될 수 있다.
+
+- 컨테이너 이미지 다운로드 실패
+- PVC 마운트 실패
+- 리소스 부족
+- 애플리케이션 시작 오류
+- Readiness Probe 실패
+
+따라서 Template 검사와 실제 실행 상태 검증은 별도로 수행해야 한다.
+
+---
+
+### Helm Upgrade 실행 결과 확인하기
+
+Upgrade가 정상적으로 수행되었다고 가정하자.
+
+다음 명령어를 사용한다.
+
+```bash
+helm list -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME         NAMESPACE      REVISION   STATUS     CHART
+my-release   wordpress-lab  2          deployed   wordpress-<version>
+```
+
+이전에는 Revision이 1이었다.
+
+```text
+REVISION: 1
+```
+
+이제 Revision이 2로 변경되었다.
+
+```text
+REVISION: 2
+```
+
+이 의미는 Helm이 새로운 Release 변경 이력을 생성했다는 것이다.
+
+하지만 여기서도 중요한 차이가 있다.
+
+**Release Revision이 증가했다는 사실만으로 애플리케이션의 모든 Pod가 정상적으로 실행되고 있다고 판단할 수는 없다.**
+
+따라서 Kubernetes 리소스의 상태를 함께 확인해야 한다.
+
+---
+
+### Kubernetes Deployment의 Replica 수 확인하기
+
+먼저 Deployment를 조회한다.
+
+```bash
+kubectl get deployments -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME                   READY   UP-TO-DATE   AVAILABLE
+my-release-wordpress   3/3     3            3
+```
+
+여기서 `READY`가 `3/3`이라면 세 개의 Replica가 Ready 상태라는 의미이다.
+
+하지만 이는 모든 Pod가 정상적으로 준비되었을 때의 결과이다.
+
+Replica 변경 직후에는 다음과 같이 표시될 수 있다.
+
+```text
+NAME                   READY   UP-TO-DATE   AVAILABLE
+my-release-wordpress   1/3     3            1
+```
+
+Kubernetes는 원하는 Replica 수량을 3개로 변경했지만 아직 모든 Pod가 Ready 상태는 아닌 것이다.
+
+이는 Deployment Controller가 새로운 Pod를 생성하고 준비 상태를 확인하는 과정에서 발생할 수 있다.
+
+Pod 상태도 확인한다.
+
+```bash
+kubectl get pods -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME                                    READY   STATUS
+my-release-wordpress-xxxxxxxxxx-aaaaa  1/1     Running
+my-release-wordpress-xxxxxxxxxx-bbbbb  1/1     Running
+my-release-wordpress-xxxxxxxxxx-ccccc  1/1     Running
+my-release-mariadb-0                    1/1     Running
+```
+
+여기서 WordPress Pod는 3개이다.
+
+MariaDB Pod는 1개이다.
+
+이것이 정상적으로 확장된 상태의 예시이다.
+
+---
+
+### WordPress Replica를 3개로 늘릴 때 주의할 점
+
+여기서는 반드시 고려해야 할 사항이 있다.
+
+**Bitnami WordPress Chart에서 `replicaCount`를 3으로 설정한다고 해서 모든 Kubernetes 환경에서 WordPress Pod 3개가 정상적으로 실행되는 것은 아니다.**
+
+가장 중요한 이유 중 하나는 스토리지이다.
+
+WordPress는 업로드 파일, 플러그인, 테마 등의 데이터를 파일 시스템에 저장할 수 있다.
+
+따라서 여러 WordPress Pod를 운영할 때는 Pod 사이에서 필요한 파일을 공유할 수 있어야 한다.
+
+Bitnami WordPress Chart의 기본 영속성 설정에서는 일반적으로 `ReadWriteOnce`를 사용한다.
+
+```yaml
+persistence:
+  enabled: true
+
+  accessModes:
+    - ReadWriteOnce
+```
+
+하지만 Bitnami WordPress Chart는 Replica를 2개 이상 사용하는 경우 `ReadWriteMany`를 지원하는 PVC가 필요하다고 명시한다.
+
+#### ReadWriteOnce와 ReadWriteMany
+
+| Access Mode | 의미 |
+|---|---|
+| ReadWriteOnce | 하나의 Node에서 읽기·쓰기 형태로 마운트 |
+| ReadOnlyMany | 여러 Node에서 읽기 전용 마운트 |
+| ReadWriteMany | 여러 Node에서 읽기·쓰기 형태로 마운트 |
+| ReadWriteOncePod | 하나의 Pod에서 읽기·쓰기 형태로 사용 |
+
+여기서 `ReadWriteOnce`는 반드시 Pod 하나만 마운트할 수 있다는 의미는 아니다.
+
+동일한 Node에 존재하는 여러 Pod가 해당 볼륨을 사용할 수 있는 경우도 있다.
+
+하지만 여러 Node에 분산된 WordPress Pod가 동일한 파일을 안정적으로 공유하려면 적절한 공유 스토리지 구성이 필요하다.
+
+따라서 단순히 Replica 수량만 증가시키는 방식은 운영 환경에서 문제가 될 수 있다.
+
+예를 들어 다음과 같은 구성이 필요할 수 있다.
+
+```yaml
+replicaCount: 3
+
+persistence:
+  enabled: true
+
+  accessModes:
+    - ReadWriteMany
+```
+
+다만 위 설정을 적용하려면 실제 StorageClass와 스토리지 시스템이 `ReadWriteMany`를 지원해야 한다.
+
+또한 기존 PVC의 Access Mode를 단순히 변경할 수 없는 환경도 있다.
+
+따라서 기존 PVC를 유지하면서 Replica 수량을 늘리는 작업에는 별도의 스토리지 이전이나 재구성이 필요할 수 있다.
+
+WordPress에서 여러 Replica를 운영하려면 스토리지뿐 아니라 세션, 캐시, 파일 동기화, 데이터베이스 부하도 함께 고려해야 한다.
+
+이러한 이유로 **Replica 1에서 3으로 변경하는 작업은 Helm Upgrade의 동작을 이해하기 위한 예제로 활용하되, 실제 운영에서는 WordPress의 다중 Pod 구성을 별도로 검증해야 한다.**
+
+---
+
+### Helm Upgrade와 Kubernetes Controller의 관계
+
+Helm Upgrade가 실제 Pod를 직접 3개 생성하는 것은 아니다.
+
+Helm은 Deployment의 원하는 상태를 변경한다.
+
+예를 들어 기존 Deployment는 다음과 같았다.
+
+```yaml
+spec:
+  replicas: 1
+```
+
+Upgrade 이후에는 다음과 같이 변경된다.
+
+```yaml
+spec:
+  replicas: 3
+```
+
+Kubernetes Deployment Controller는 이 변경된 상태를 확인한다.
+
+그리고 필요한 Replica 수량을 맞추기 위해 ReplicaSet을 통해 Pod를 생성한다.
+
+```mermaid
+flowchart TD
+    A["Helm Upgrade"] --> B["Deployment Manifest 변경"]
+
+    B --> C["spec.replicas: 3"]
+
+    C --> D["Kubernetes API Server"]
+
+    D --> E["Deployment Controller"]
+
+    E --> F["ReplicaSet"]
+
+    F --> G["Pod 1"]
+    F --> H["Pod 2"]
+    F --> I["Pod 3"]
+```
+
+즉 각 구성 요소의 책임은 다음과 같다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| Helm | Chart와 Values를 기반으로 Manifest 생성 및 변경 |
+| Kubernetes API Server | 리소스 변경 요청 처리 |
+| Deployment Controller | Deployment의 원하는 상태 관리 |
+| ReplicaSet | 원하는 Pod 수량 유지 |
+| Scheduler | Pod를 실행할 Node 선택 |
+| Kubelet | Node에서 컨테이너 실행 및 상태 관리 |
+
+이렇게 보면 Helm Upgrade와 Kubernetes의 동작을 명확하게 구분할 수 있다.
+
+---
+
+### Helm Release의 변경 이력 확인하기
+
+Upgrade 이후에는 Release의 변경 이력을 확인할 수 있다.
+
+다음 명령어를 실행한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+REVISION   STATUS       CHART
+1          superseded   wordpress-<version>
+2          deployed     wordpress-<version>
+```
+
+Revision 1은 이전에 사용하던 상태이다.
+
+Revision 2는 현재 배포된 상태이다.
+
+여기서 `superseded`는 새로운 Revision에 의해 이전 Revision이 대체되었다는 의미이다.
+
+`deployed`는 현재 배포된 Release Revision이라는 의미이다.
+
+이러한 이력을 통해 어떤 Revision이 현재 사용되고 있는지 확인할 수 있다.
+
+또한 각 Revision에서 사용한 설정도 조회할 수 있다.
+
+---
+
+### Helm Release 정보는 어디에 저장될까?
+
+Helm 3 이후에는 기본적으로 Kubernetes Secret을 사용하여 Release 정보를 저장한다.
+
+Secret에는 Release의 Chart, Values, Manifest, Revision 등의 정보가 포함된다.
+
+예를 들어 최초 설치한 Release의 Revision이 1이라면 다음과 같은 Secret이 생성될 수 있다.
+
+```text
+sh.helm.release.v1.my-release.v1
+```
+
+Upgrade를 수행하여 Revision이 2가 되면 다음과 같은 Secret이 추가로 생성될 수 있다.
+
+```text
+sh.helm.release.v1.my-release.v2
+```
+
+즉 다음과 같은 구조가 된다.
+
+```text
+wordpress-lab Namespace
+│
+├── sh.helm.release.v1.my-release.v1
+│   └── Revision 1 정보
+│
+└── sh.helm.release.v1.my-release.v2
+    └── Revision 2 정보
+```
+
+이를 그림으로 표현하면 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["Helm Release: my-release"] --> B["Revision 1"]
+    A --> C["Revision 2"]
+
+    B --> D["Kubernetes Secret v1"]
+    C --> E["Kubernetes Secret v2"]
+
+    D --> F["Chart / Values / Manifest"]
+    E --> G["Chart / Values / Manifest"]
+```
+
+이렇게 Revision별 정보를 저장하기 때문에 Helm은 과거의 배포 구성을 조회하거나 이전 상태로 되돌릴 수 있다.
+
+다만 Release 이력의 보존 개수는 Helm 설정과 작업 옵션에 따라 제한될 수 있다.
+
+따라서 모든 Revision이 영구적으로 보존된다고 가정해서는 안 된다.
+
+---
+
+### Kubernetes Secret에서 Release Revision 확인하기
+
+실제로 Helm Release Secret을 조회해보자.
+
+다음 명령어를 실행한다.
+
+```bash
+kubectl get secrets \
+  -n wordpress-lab \
+  -l owner=helm
+```
+
+출력 예시:
+
+```text
+NAME                                TYPE                 DATA
+sh.helm.release.v1.my-release.v1    helm.sh/release.v1   1
+sh.helm.release.v1.my-release.v2    helm.sh/release.v1   1
+```
+
+이 결과에서 두 개의 Revision이 저장되어 있음을 확인할 수 있다.
+
+특정 Release의 Secret만 조회하고 싶다면 다음과 같이 작성한다.
+
+```bash
+kubectl get secrets \
+  -n wordpress-lab \
+  -l owner=helm,name=my-release
+```
+
+Secret의 Label을 확인할 수도 있다.
+
+```bash
+kubectl get secret \
+  sh.helm.release.v1.my-release.v2 \
+  -n wordpress-lab \
+  -o yaml
+```
+
+주요 메타데이터는 다음과 같은 형태를 가질 수 있다.
+
+```yaml
+metadata:
+  name: sh.helm.release.v1.my-release.v2
+
+  labels:
+    name: my-release
+    owner: helm
+    status: deployed
+    version: "2"
+
+type: helm.sh/release.v1
+```
+
+여기서 `version: "2"`는 Release Revision을 나타낸다.
+
+Chart Version이나 WordPress 애플리케이션 버전을 의미하지 않는다.
+
+---
+
+### helm get 명령어란?
+
+Helm은 이미 설치된 Release의 정보를 조회하기 위해 `helm get` 명령어를 제공한다.
+
+대표적으로 다음과 같은 하위 명령어가 있다.
+
+| 명령어 | 역할 |
+|---|---|
+| `helm get values` | Release에 적용된 Values 조회 |
+| `helm get manifest` | Release에 사용된 Manifest 조회 |
+| `helm get notes` | 설치 후 안내 메시지 조회 |
+| `helm get hooks` | Release Hook 정보 조회 |
+| `helm get metadata` | Release 메타데이터 조회 |
+| `helm get all` | Release 관련 주요 정보 조회 |
+
+Upgrade를 분석할 때 특히 중요한 명령어는 다음 두 가지이다.
+
+```bash
+helm get values
+```
+
+```bash
+helm get manifest
+```
+
+첫 번째 명령어는 설정값을 조회한다.
+
+두 번째 명령어는 실제 Kubernetes Manifest를 조회한다.
+
+이 두 가지를 함께 사용하면 **어떤 설정값을 변경했으며, 그 결과 어떤 Kubernetes 리소스가 달라졌는지** 확인할 수 있다.
+
+---
+
+### helm get values로 현재 설정 확인하기
+
+먼저 현재 Release의 사용자 설정값을 조회해보자.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  -o yaml
+```
+
+예를 들어 Replica 수량만 변경했다면 다음과 같은 결과가 나타날 수 있다.
+
+```yaml
+replicaCount: 3
+```
+
+이 결과는 사용자가 지정한 Values를 보여준다.
+
+여기서 주의해야 할 점은 `helm get values`가 기본적으로 Chart의 모든 기본값을 보여주는 명령어는 아니라는 것이다.
+
+Chart의 기본값까지 포함하여 확인하려면 `--all` 옵션을 사용한다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --all \
+  -o yaml
+```
+
+이 명령어는 기본값과 사용자 설정을 반영한 Values를 조회한다.
+
+따라서 훨씬 많은 설정값이 출력될 수 있다.
+
+두 명령어를 비교하면 다음과 같다.
+
+| 명령어 | 조회 대상 |
+|---|---|
+| `helm get values` | 사용자가 전달한 Values |
+| `helm get values --all` | 최종적으로 계산된 Values |
+
+Helm 4에서도 `--revision`, `--all` 등의 옵션을 지원한다.
+
+---
+
+### 특정 Revision의 Values 조회하기
+
+Helm은 현재 Revision뿐 아니라 이전 Revision의 Values도 조회할 수 있다.
+
+이때 사용하는 옵션이 `--revision`이다.
+
+먼저 Revision 1의 값을 조회해보자.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 1 \
+  -o yaml
+```
+
+최초 설치 시 별도의 Values를 전달하지 않았다면 사용자 지정 값이 없다는 결과가 출력될 수 있다.
+
+출력 형태는 Helm 버전에 따라 달라질 수 있다.
+
+반면 최초 설치 시 별도의 Values 파일을 전달했다면 해당 설정값이 출력된다.
+
+이제 Revision 2를 조회한다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 2 \
+  -o yaml
+```
+
+출력 예시:
+
+```yaml
+replicaCount: 3
+```
+
+이렇게 하면 특정 Revision에 어떤 사용자 설정값이 적용되었는지 확인할 수 있다.
+
+다만 Revision 간에 실제로 변경된 Kubernetes 리소스를 확인하려면 Values만 비교하는 것으로는 부족할 수 있다.
+
+Chart Version이나 Template이 변경되었을 가능성도 있기 때문이다.
+
+따라서 최종 Manifest도 함께 비교하는 것이 좋다.
+
+---
+
+### helm get manifest로 실제 리소스 설정 확인하기
+
+`helm get manifest`는 해당 Release의 렌더링된 Kubernetes Manifest를 조회한다.
+
+다음 명령어를 실행한다.
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab
+```
+
+이 명령어는 Release에 포함된 Kubernetes 리소스의 Manifest를 출력한다.
+
+WordPress Chart라면 Deployment, Service, Secret 등 여러 리소스가 포함될 수 있다.
+
+특정 Revision의 Manifest도 조회할 수 있다.
+
+Revision 1:
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 1
+```
+
+Revision 2:
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 2
+```
+
+여기서 WordPress Deployment의 Replica 수량을 비교해보면 다음과 같은 차이를 확인할 수 있다.
+
+Revision 1:
+
+```yaml
+spec:
+  replicas: 1
+```
+
+Revision 2:
+
+```yaml
+spec:
+  replicas: 3
+```
+
+즉 사용자 Values의 변경이 실제 Kubernetes Manifest에 어떻게 반영되었는지 확인할 수 있다.
+
+Helm은 `helm get manifest` 명령어에서도 `--revision` 옵션을 지원한다.
+
+---
+
+### Revision별 Manifest를 직접 비교하기
+
+Helm Diff 플러그인을 설치하지 않아도 기본 명령어를 조합하여 Revision을 비교할 수 있다.
+
+먼저 Revision 1의 Manifest를 파일로 저장한다.
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 1 \
+  > revision-1.yaml
+```
+
+다음으로 Revision 2의 Manifest를 저장한다.
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 2 \
+  > revision-2.yaml
+```
+
+이제 두 파일을 비교한다.
+
+```bash
+diff -u revision-1.yaml revision-2.yaml
+```
+
+출력 예시는 다음과 같다.
+
+```diff
+ spec:
+-  replicas: 1
++  replicas: 3
+```
+
+여기서 `-`는 이전 Manifest에 존재하던 값을 의미한다.
+
+`+`는 새로운 Manifest에 적용된 값을 의미한다.
+
+따라서 Replica 수량이 1에서 3으로 변경되었음을 확인할 수 있다.
+
+이 방법은 별도의 Helm 플러그인이 없어도 사용할 수 있다는 장점이 있다.
+
+하지만 복잡한 Chart에서는 YAML의 순서나 포맷 차이까지 함께 나타날 수 있다.
+
+이러한 문제를 줄이고 Helm Release의 변경 사항을 더 편리하게 확인하기 위해 사용할 수 있는 도구가 Helm Diff 플러그인이다.
+
+---
+
+### Helm Diff란?
+
+Helm Diff는 Helm Release의 변경 사항을 비교할 수 있는 플러그인이다.
+
+Helm 자체의 기본 설치 명령어와는 별도로 제공된다.
+
+대표적으로 다음 두 가지 기능을 사용할 수 있다.
+
+첫 번째는 Upgrade를 실행하기 전에 변경될 Manifest를 미리 확인하는 것이다.
+
+두 번째는 이미 저장된 두 Revision의 Manifest를 비교하는 것이다.
+
+대표적인 명령어는 다음과 같다.
+
+```bash
+helm diff upgrade
+```
+
+```bash
+helm diff revision
+```
+
+두 명령어의 목적은 서로 다르다.
+
+| 명령어 | 목적 |
+|---|---|
+| `helm diff upgrade` | 현재 Release와 새롭게 적용할 Chart·Values 비교 |
+| `helm diff revision` | 이미 저장된 두 Revision 비교 |
+
+따라서 다음처럼 구분할 수 있다.
+
+**Upgrade 전에는 `helm diff upgrade`를 사용한다.**
+
+**Upgrade 후에는 `helm diff revision`을 사용한다.**
+
+Helm Diff는 현재 Release의 Manifest와 새롭게 렌더링할 Manifest를 비교하거나, 저장된 두 Revision을 비교하는 기능을 제공한다.
+
+---
+
+### Helm Diff 플러그인 설치하기
+
+Helm Diff는 별도로 설치해야 한다.
+
+먼저 현재 설치된 플러그인을 확인한다.
+
+```bash
+helm plugin list
+```
+
+Helm Diff가 이미 설치되어 있다면 `diff`라는 플러그인을 확인할 수 있다.
+
+#### Helm 3에서 설치하기
+
+최신 Helm Diff 플러그인은 Helm 3.18 이상의 버전을 요구한다.
+
+호환되는 Helm 3 환경에서는 다음 명령어로 설치할 수 있다.
+
+```bash
+helm plugin install https://github.com/databus23/helm-diff
+```
+
+설치 후 확인한다.
+
+```bash
+helm plugin list
+```
+
+또는 다음 명령어를 실행한다.
+
+```bash
+helm diff version
+```
+
+Helm Diff의 버전 정보가 출력된다면 설치가 완료된 것이다.
+
+#### Helm 4에서 설치하기
+
+Helm 4에서는 플러그인 검증 체계가 변경되었다.
+
+따라서 Helm 3에서 사용하던 Git Repository 기반 설치 명령어를 그대로 사용하면 검증 과정에서 문제가 발생할 수 있다.
+
+Helm Diff 프로젝트는 Helm 4에서 서명된 플러그인 패키지를 설치하는 방법을 제공한다.
+
+먼저 GPG 공개키를 다운로드한다.
+
+```bash
+curl -fsSLo helm-diff-public-key.asc \
+  https://github.com/databus23.gpg
+```
+
+공개키를 가져온다.
+
+```bash
+gpg --import helm-diff-public-key.asc
+```
+
+공개키의 Fingerprint를 확인한다.
+
+```bash
+gpg --fingerprint EA17A2A206AFF8CD
+```
+
+공식적으로 게시된 Fingerprint와 일치하는지 확인한다.
+
+```text
+C564 5EF4 7482 257A 1F80
+6D2B EA17 A2A2 06AF F8CD
+```
+
+다음으로 운영체제와 아키텍처를 확인한다.
+
+```bash
+OS_NAME=$(uname -s | tr '[:upper:]' '[:lower:]' | sed 's/darwin/macos/')
+ARCH=$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
+```
+
+Apple Silicon Mac이라면 일반적으로 다음과 같은 값이 설정된다.
+
+```text
+OS_NAME=macos
+ARCH=arm64
+```
+
+이제 공식 릴리스 패키지를 설치한다.
+
+```bash
+helm plugin install \
+  "https://github.com/databus23/helm-diff/releases/latest/download/helm-diff-${OS_NAME}-${ARCH}.tgz"
+```
+
+Helm 4는 플러그인의 출처와 무결성을 확인하기 위한 검증 체계를 사용한다.
+
+따라서 플러그인 배포자의 공개키를 확인한 후 서명된 릴리스 패키지를 설치하는 것이 적절하다.
+
+위 과정은 Helm Diff 프로젝트의 Helm 4 설치 지침을 기준으로 한다.
+
+설치가 완료되었다면 다음 명령어를 실행한다.
+
+```bash
+helm diff version
+```
+
+그리고 사용 가능한 명령어를 확인한다.
+
+```bash
+helm diff --help
+```
+
+---
+
+### Helm Diff로 Upgrade 전에 변경 사항 확인하기
+
+Helm Diff가 설치되었다면 Upgrade를 수행하기 전에 변경 사항을 확인할 수 있다.
+
+기존 Release는 다음과 같은 설정을 사용한다고 가정하자.
+
+```yaml
+replicaCount: 1
+```
+
+새로운 Values 파일에는 다음 설정이 있다.
+
+**my-values.yaml**
+
+```yaml
+replicaCount: 3
+```
+
+이제 다음 명령어로 변경 사항을 확인한다.
+
+```bash
+helm diff upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml
+```
+
+이 명령어는 실제 Upgrade를 실행하지 않는다.
+
+현재 Release의 Manifest와 새로운 설정으로 렌더링한 Manifest를 비교한다.
+
+따라서 다음과 같은 변경 사항을 확인할 수 있다.
+
+```diff
+ spec:
+-  replicas: 1
++  replicas: 3
+```
+
+출력에는 변경된 Kubernetes 리소스의 이름과 종류, 관련 Template 정보 등이 함께 표시될 수 있다.
+
+실제 Chart의 변경 내용에 따라 Replica 외의 설정 차이도 표시될 수 있다.
+
+이러한 이유로 Upgrade 전 변경 사항 확인은 운영 환경에서 특히 중요하다.
+
+---
+
+### Helm Diff로 Revision 1과 Revision 2 비교하기
+
+이번에는 이미 저장된 두 Revision을 비교해보자.
+
+먼저 Release 이력을 확인한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+REVISION   STATUS       CHART
+1          superseded   wordpress-<version>
+2          deployed     wordpress-<version>
+```
+
+이제 다음 명령어로 두 Revision을 비교한다.
+
+```bash
+helm diff revision my-release 1 2 \
+  -n wordpress-lab
+```
+
+명령어의 구조를 분석하면 다음과 같다.
+
+```text
+helm diff revision my-release 1 2
+│    │      │         │      │ │
+│    │      │         │      │ └── Revision 2
+│    │      │         │      │
+│    │      │         │      └── Revision 1
+│    │      │         │
+│    │      │         └── Release 이름
+│    │      │
+│    │      └── Revision 비교
+│    │
+│    └── Diff 플러그인
+│
+└── Helm CLI
+```
+
+이 명령어는 Revision 1과 Revision 2에 저장된 Manifest를 비교한다.
+
+예를 들어 다음과 같은 결과를 확인할 수 있다.
+
+```diff
+# Source: wordpress/templates/deployment.yaml
+
+ spec:
+-  replicas: 1
++  replicas: 3
+```
+
+여기서 `Source`는 변경된 Kubernetes 리소스가 어떤 Chart Template에서 생성되었는지 나타낼 수 있다.
+
+즉 WordPress Deployment Template을 통해 생성된 Deployment의 Replica 수량이 변경되었음을 알 수 있다.
+
+Helm Diff는 두 Revision을 지정하는 다음 형식을 지원한다.
+
+```bash
+helm diff revision RELEASE REVISION1 REVISION2
+```
+
+이러한 기능은 배포 이력을 분석할 때 유용하다.
+
+---
+
+### Values 비교와 Manifest 비교의 차이
+
+여기서 중요한 개념을 구분해야 한다.
+
+Helm은 Values와 Manifest를 모두 관리한다.
+
+하지만 두 데이터의 역할은 다르다.
+
+Values는 사용자가 전달한 설정값이다.
+
+Manifest는 Chart Template에 Values를 적용하여 생성한 Kubernetes 리소스 정의이다.
+
+예를 들어 다음 Values가 있다고 가정하자.
+
+```yaml
+replicaCount: 3
+```
+
+이 값은 Helm Template에서 사용된다.
+
+```yaml
+spec:
+  replicas: {{ .Values.replicaCount }}
+```
+
+최종 결과는 다음과 같다.
+
+```yaml
+spec:
+  replicas: 3
+```
+
+따라서 다음 두 명령어는 서로 다른 정보를 보여준다.
+
+```bash
+helm get values my-release
+```
+
+```bash
+helm get manifest my-release
+```
+
+차이를 정리하면 다음과 같다.
+
+| 구분 | Values | Manifest |
+|---|---|---|
+| 의미 | Chart에 전달한 설정값 | 렌더링된 Kubernetes 리소스 정의 |
+| 대표 명령어 | `helm get values` | `helm get manifest` |
+| 주요 목적 | 사용자가 어떤 값을 설정했는지 확인 | 실제 어떤 Kubernetes 설정이 생성되었는지 확인 |
+| 변경 원인 | Values 수정 | Values 또는 Template·Chart 변경 |
+| 분석 활용 | 환경별 설정 비교 | 실제 배포 리소스 비교 |
+
+실무에서는 두 가지를 함께 확인하는 것이 좋다.
+
+예를 들어 Replica 수량이 달라졌다면 다음과 같은 순서로 분석할 수 있다.
+
+```mermaid
+flowchart TD
+    A["Replica 수 변경 발견"] --> B["helm get values"]
+
+    B --> C["replicaCount 변경 확인"]
+
+    C --> D["helm get manifest"]
+
+    D --> E["Deployment spec.replicas 확인"]
+
+    E --> F["helm diff revision"]
+
+    F --> G["Revision 간 변경 사항 확인"]
+```
+
+이렇게 하면 변경 원인과 실제 Kubernetes에 반영된 결과를 함께 추적할 수 있다.
+
+---
+
+### Helm Upgrade 시 Chart Version을 고정해야 하는 이유
+
+Helm Upgrade에서는 기존 Release와 동일한 Chart Version을 사용하는지 확인해야 한다.
+
+예를 들어 최초 설치 당시 다음 Chart를 사용했다고 가정하자.
+
+```text
+wordpress-13.2.2
+```
+
+이후 Upgrade를 실행한다.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml
+```
+
+만약 Repository에서 새로운 Chart Version이 제공되고 있다면 다른 Chart Version이 선택될 수 있다.
+
+그렇다면 Replica 수량 변경뿐 아니라 다음과 같은 변화가 함께 발생할 수 있다.
+
+- Deployment Template 변경
+- Container Image 변경
+- SecurityContext 변경
+- Service 설정 변경
+- 의존 Chart 변경
+- 새로운 Kubernetes 리소스 추가
+- 기존 리소스 삭제
+
+따라서 Replica 수량만 변경하려는 작업에서는 Chart Version을 고정하는 것이 좋다.
+
+예를 들어 다음과 같이 작성한다.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml \
+  --version <current-chart-version>
+```
+
+실제 버전은 현재 Release에서 사용하고 있는 Chart Version을 확인하여 지정해야 한다.
+
+이러한 방식은 원하지 않는 Chart 업데이트가 함께 발생하는 상황을 줄이는 데 도움이 된다.
+
+---
+
+### Upgrade 전에 변경 사항을 검증하는 절차
+
+운영 환경에서는 다음과 같은 순서로 Upgrade를 수행하는 것이 좋다.
+
+```mermaid
+flowchart TD
+    A["현재 Release 확인"] --> B["현재 Values 백업"]
+
+    B --> C["새로운 Values 작성"]
+
+    C --> D["Chart Version 고정"]
+
+    D --> E["helm lint"]
+
+    E --> F["helm template"]
+
+    F --> G["helm diff upgrade"]
+
+    G --> H{"변경 사항 검토"}
+
+    H -->|"문제 발견"| I["Values 수정"]
+    I --> F
+
+    H -->|"정상"| J["helm upgrade"]
+
+    J --> K["Release Revision 확인"]
+
+    K --> L["Kubernetes 리소스 상태 확인"]
+
+    L --> M["애플리케이션 동작 검증"]
+```
+
+구체적인 작업 순서를 살펴보자.
+
+#### 1. 현재 Release 확인
+
+```bash
+helm list -n wordpress-lab
+```
+
+#### 2. 현재 Values 백업
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --all \
+  -o yaml \
+  > current-values.yaml
+```
+
+이 명령어는 현재 계산된 Values를 파일로 저장한다.
+
+다만 이 파일에는 민감한 정보가 포함될 수 있으므로 저장 위치와 접근 권한에 주의해야 한다.
+
+#### 3. 새로운 Values 작성
+
+```yaml
+replicaCount: 3
+```
+
+#### 4. Chart 검사
+
+Chart를 로컬에 다운로드한 상태라면 다음과 같이 검사할 수 있다.
+
+```bash
+helm lint ./wordpress \
+  -f my-values.yaml
+```
+
+#### 5. Template 확인
+
+```bash
+helm template my-release ./wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml
+```
+
+#### 6. 변경 사항 비교
+
+```bash
+helm diff upgrade my-release ./wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml
+```
+
+#### 7. Upgrade 실행
+
+```bash
+helm upgrade my-release ./wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml
+```
+
+#### 8. Release 이력 확인
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+#### 9. Kubernetes 상태 확인
+
+```bash
+kubectl get deployments,pods \
+  -n wordpress-lab
+```
+
+#### 10. 변경 사항 확인
+
+```bash
+helm diff revision my-release 1 2 \
+  -n wordpress-lab
+```
+
+이 과정을 거치면 어떤 변경 사항을 적용했으며, 실제 Kubernetes에서 어떤 결과가 발생했는지 체계적으로 확인할 수 있다.
+
+---
+
+### Helm Upgrade에서 --wait 옵션 사용하기
+
+앞에서 살펴본 Helm Upgrade는 새로운 리소스 설정을 Kubernetes에 적용한다.
+
+하지만 명령어가 성공했다고 해서 모든 Pod가 준비된 상태라는 의미는 아니다.
+
+예를 들어 다음과 같은 상황이 발생할 수 있다.
+
+```text
+Helm Release: deployed
+
+Deployment:
+READY 1/3
+```
+
+Helm은 Upgrade 요청을 처리했지만 Kubernetes는 아직 추가 Pod를 생성하거나 준비하는 중일 수 있다.
+
+이러한 상황에서 사용할 수 있는 옵션이 `--wait`이다.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml \
+  --wait \
+  --timeout 5m
+```
+
+이 명령어는 관련 Kubernetes 리소스가 준비될 때까지 지정된 시간 내에서 상태를 확인한다.
+
+대표적으로 다음 사항들이 확인 대상이 될 수 있다.
+
+- Deployment의 준비 상태
+- Pod의 Ready 상태
+- PVC의 바인딩 상태
+- Service의 준비 상태
+
+실제 대기 조건은 Helm 버전과 옵션에 따라 달라질 수 있다.
+
+중요한 것은 **`--wait`를 사용하더라도 애플리케이션의 모든 비즈니스 기능이 정상적으로 동작한다고 보장되는 것은 아니라는 점**이다.
+
+예를 들어 Spring Boot 애플리케이션의 Readiness Probe는 성공하지만 실제 결제 API가 외부 PG사에 접근하지 못하는 문제가 있을 수 있다.
+
+따라서 배포 완료 여부와 애플리케이션의 기능적 정상 여부는 구분해야 한다.
+
+---
+
+### Helm Upgrade 실패 시 이전 상태로 복구하기
+
+Helm 4에서는 Upgrade에 실패했을 때 이전의 성공한 Release로 되돌리는 옵션을 제공한다.
+
+대표적으로 다음과 같이 사용할 수 있다.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml \
+  --rollback-on-failure \
+  --timeout 5m
+```
+
+이 옵션은 Upgrade에 실패하면 이전 성공 상태로 되돌리는 동작을 수행한다.
+
+Helm 3에서는 유사한 목적으로 `--atomic`을 사용해 왔다.
+
+Helm 4에서는 `--rollback-on-failure`를 사용한다.
+
+하지만 이러한 자동 복구에도 한계가 있다.
+
+예를 들어 Upgrade와 함께 데이터베이스 스키마를 변경했다면 Helm이 Kubernetes 리소스를 이전 상태로 되돌려도 데이터베이스 스키마까지 자동으로 복구되지는 않는다.
+
+또한 PVC의 데이터나 외부 시스템에 전달한 메시지도 자동으로 되돌아가지 않는다.
+
+따라서 Helm의 Rollback은 Kubernetes 리소스 구성의 복구를 지원하는 기능이지, 애플리케이션 전체의 데이터와 외부 상태를 모두 복구하는 기능은 아니다.
+
+---
+
+### Helm Upgrade와 kubectl scale의 차이
+
+Replica 수량을 변경하는 방법은 Helm Upgrade만 있는 것은 아니다.
+
+Kubernetes에서는 다음 명령어로 Deployment의 Replica 수량을 직접 변경할 수도 있다.
+
+```bash
+kubectl scale deployment/my-release-wordpress \
+  --replicas=3 \
+  -n wordpress-lab
+```
+
+이 명령어는 Deployment의 원하는 Replica 수량을 3으로 변경한다.
+
+그렇다면 Helm Upgrade와 무엇이 다를까?
+
+| 구분 | helm upgrade | kubectl scale |
+|---|---|---|
+| 변경 대상 | Helm Release를 통해 관리되는 리소스 | Kubernetes Deployment 등 |
+| 설정 기준 | Chart 및 Values | 직접 지정한 Replica 수량 |
+| Release Revision 증가 | 일반적으로 증가 | 증가하지 않음 |
+| Helm 변경 이력 | 기록됨 | 직접적인 Release 이력 없음 |
+| Values 변경 | 가능 | 불가능 |
+| 적합한 상황 | 지속적으로 유지할 설정 변경 | 임시적인 Replica 조정 |
+
+예를 들어 Helm으로 다음 설정을 사용하고 있다고 가정하자.
+
+```yaml
+replicaCount: 1
+```
+
+그런데 `kubectl scale`로 Replica를 3으로 변경했다.
+
+```bash
+kubectl scale deployment/my-release-wordpress \
+  --replicas=3 \
+  -n wordpress-lab
+```
+
+Kubernetes의 실제 Deployment는 3개를 원하게 된다.
+
+하지만 Helm Release에는 여전히 `replicaCount: 1`이라는 설정이 저장되어 있을 수 있다.
+
+이후 Helm Upgrade를 수행하면 Helm에서 관리하는 설정과 Kubernetes의 실제 상태 사이에서 다시 변경이 발생할 수 있다.
+
+따라서 Helm으로 지속적으로 관리하는 리소스라면 Replica 수량도 Helm Values를 통해 관리하는 것이 일관성을 유지하는 데 도움이 된다.
+
+이 문제는 GitOps 도구와 Helm을 함께 사용하는 환경에서도 중요하다.
+
+---
+
+### 실무에서 Helm Upgrade를 활용하는 10가지 방법
+
+Helm Upgrade는 단순히 Replica 수량을 늘리는 기능에 그치지 않는다.
+
+애플리케이션 배포 및 운영 과정에서 다양한 설정 변경을 관리하는 데 활용할 수 있다.
+
+#### 1. 애플리케이션 Replica 변경
+
+```yaml
+replicaCount: 3
+```
+
+트래픽 증가에 따라 애플리케이션의 수평 확장을 수행할 수 있다.
+
+다만 상태 저장 애플리케이션에서는 공유 스토리지와 세션 관리 등을 함께 고려해야 한다.
+
+#### 2. 컨테이너 이미지 변경
+
+```yaml
+image:
+  repository: example/payment-service
+  tag: "1.2.0"
+```
+
+새로운 애플리케이션 버전을 배포할 수 있다.
+
+운영 환경에서는 이미지 Digest를 사용하여 실행 이미지를 명확하게 고정하는 방식도 고려할 수 있다.
+
+#### 3. CPU Requests 변경
+
+```yaml
+resources:
+  requests:
+    cpu: "500m"
+```
+
+애플리케이션이 필요로 하는 CPU 자원을 조정할 수 있다.
+
+#### 4. Memory Limits 변경
+
+```yaml
+resources:
+  limits:
+    memory: "1Gi"
+```
+
+애플리케이션에 허용할 메모리 사용량을 변경할 수 있다.
+
+#### 5. 환경 변수 변경
+
+```yaml
+app:
+  environment: production
+```
+
+Chart에서 해당 값을 환경 변수나 ConfigMap에 반영하도록 구성할 수 있다.
+
+#### 6. Service 타입 변경
+
+```yaml
+service:
+  type: ClusterIP
+```
+
+서비스의 네트워크 노출 방식을 변경할 수 있다.
+
+다만 Service 타입 변경이 실제 외부 접근 경로에 미치는 영향을 검토해야 한다.
+
+#### 7. Ingress 설정 변경
+
+```yaml
+ingress:
+  enabled: true
+```
+
+Chart가 지원하는 경우 Ingress를 생성하거나 관련 설정을 변경할 수 있다.
+
+#### 8. 모니터링 설정 활성화
+
+```yaml
+metrics:
+  enabled: true
+```
+
+Chart가 지원한다면 Metrics Exporter 등의 기능을 활성화할 수 있다.
+
+#### 9. Chart Version 업그레이드
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  --version <target-version> \
+  -n wordpress-lab
+```
+
+Chart의 새로운 버전을 적용할 수 있다.
+
+이 경우 Template과 의존성의 변경 사항도 함께 검토해야 한다.
+
+#### 10. 장애 발생 시 이전 설정으로 복구
+
+```bash
+helm rollback my-release 1 \
+  -n wordpress-lab
+```
+
+이전 Revision의 Kubernetes 리소스 구성으로 복구할 수 있다.
+
+Rollback은 새로운 Revision을 생성하며, 데이터베이스나 외부 시스템의 상태까지 자동으로 되돌리지는 않는다.
+
+---
+
+### Helm Upgrade에서 반드시 주의해야 할 사항
+
+#### 1. Chart Version을 고정한다
+
+Replica 변경만 수행하려는 상황에서 Chart Version까지 함께 변경되면 실제 수정 범위를 파악하기 어려워진다.
+
+따라서 원하는 변경 범위를 명확하게 정의하고 Chart Version을 고정하는 것이 좋다.
+
+#### 2. 기존 Values의 유지 여부를 확인한다
+
+Upgrade 시 새로운 Values를 전달하면 기존 사용자 설정이 예상과 다르게 처리될 수 있다.
+
+따라서 `--reuse-values`, `--reset-values` 등의 동작을 이해해야 한다.
+
+#### 3. Upgrade 전에 Manifest를 확인한다
+
+```bash
+helm template my-release ./my-chart \
+  -f my-values.yaml
+```
+
+렌더링 결과를 확인하면 Kubernetes에 실제로 적용할 리소스 구성을 검토할 수 있다.
+
+#### 4. Helm Diff를 이용해 변경 범위를 확인한다
+
+```bash
+helm diff upgrade my-release ./my-chart \
+  -f my-values.yaml
+```
+
+어떤 리소스가 생성·수정·삭제되는지 미리 확인하는 것이 좋다.
+
+#### 5. Release 상태와 Pod 상태를 구분한다
+
+Helm Upgrade가 성공했더라도 Pod가 정상적으로 실행되지 않을 수 있다.
+
+따라서 Kubernetes Workload의 상태도 함께 확인해야 한다.
+
+#### 6. Replica 증가 시 스토리지를 고려한다
+
+WordPress처럼 파일 시스템에 데이터를 저장하는 애플리케이션은 여러 Replica가 공유 스토리지에 접근해야 할 수 있다.
+
+#### 7. Secret과 민감한 Values를 보호한다
+
+Helm Release 정보에는 Values가 포함될 수 있다.
+
+따라서 비밀번호나 API Key를 Values에 직접 기록하는 방식은 신중하게 사용해야 한다.
+
+#### 8. Upgrade와 Rollback의 범위를 이해한다
+
+Helm은 Kubernetes 리소스의 구성을 관리한다.
+
+데이터베이스 스키마나 외부 서비스의 데이터 변경까지 자동으로 복구하지는 않는다.
+
+#### 9. 현재 상태와 Release에 기록된 상태를 구분한다
+
+운영 중 `kubectl`로 직접 변경한 설정은 Helm Release에 저장된 설정과 다를 수 있다.
+
+이러한 차이를 관리하지 않으면 이후 Upgrade 과정에서 예상하지 못한 변경이 발생할 수 있다.
+
+#### 10. Release 이력을 영구적인 백업으로 생각하지 않는다
+
+Helm은 Revision별 변경 이력을 제공하지만 이력 보존 정책에 따라 과거 Revision이 삭제될 수 있다.
+
+따라서 중요한 배포 설정은 Git 등 별도의 버전 관리 시스템에서도 관리하는 것이 좋다.
+
+---
+
+### Helm Upgrade의 전체 동작 구조
+
+지금까지 살펴본 내용을 하나의 흐름으로 정리해보자.
+
+```mermaid
+flowchart TD
+    A["기존 Release"] --> B["Revision 1"]
+
+    C["새로운 Values"] --> D["Helm Upgrade"]
+
+    B --> D
+
+    D --> E["Chart + Values"]
+
+    E --> F["Template Rendering"]
+
+    F --> G["새로운 Kubernetes Manifest"]
+
+    G --> H["Kubernetes API Server"]
+
+    H --> I["Deployment 변경"]
+
+    I --> J["ReplicaSet"]
+    J --> K["Pod 수량 조정"]
+
+    D --> L["Release Revision 2"]
+
+    L --> M["Kubernetes Secret"]
+
+    M --> N["helm get / helm history"]
+    M --> O["helm diff revision"]
+    M --> P["helm rollback"]
+```
+
+이 구조에서 중요한 개념은 다음과 같다.
+
+**Helm Upgrade는 기존 Release에 새로운 Chart와 Values를 적용한다.**
+
+**Helm은 새롭게 렌더링된 Manifest를 Kubernetes API Server에 전달한다.**
+
+**Kubernetes Controller는 변경된 원하는 상태에 따라 실제 리소스를 조정한다.**
+
+**Helm은 새로운 Release Revision을 저장하여 변경 이력을 관리한다.**
+
+이러한 구조 덕분에 변경된 설정을 추적하고 필요할 때 이전 Revision으로 되돌릴 수 있다.
+
+---
+
+### 정리
+
+Helm Upgrade는 이미 설치된 Release의 Chart 또는 Values를 변경하기 위한 기능이다.
+
+최초 설치 시 생성된 Release는 일반적으로 Revision 1부터 시작한다.
+
+이후 Upgrade를 수행하면 새로운 Revision이 생성된다.
+
+예를 들어 WordPress의 Replica 수량을 1에서 3으로 변경한다고 가정하자.
+
+기존 설정은 다음과 같다.
+
+```yaml
+replicaCount: 1
+```
+
+변경할 설정은 다음과 같다.
+
+```yaml
+replicaCount: 3
+```
+
+이 값을 `my-values.yaml`에 저장하고 다음 명령어를 실행할 수 있다.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml
+```
+
+업그레이드가 정상적으로 수행되면 새로운 Release Revision이 생성된다.
+
+```text
+Revision 1
+    ↓
+Revision 2
+```
+
+이후 Kubernetes의 Deployment를 확인하면 변경된 Replica 수량을 확인할 수 있다.
+
+```bash
+kubectl get deployments -n wordpress-lab
+```
+
+다만 실제 Pod가 3개 모두 정상적으로 실행되는지는 스토리지, 리소스, 컨테이너 이미지 등 다양한 조건에 영향을 받는다.
+
+특히 WordPress는 여러 Replica를 사용할 때 공유 스토리지를 고려해야 한다.
+
+Helm은 Release의 변경 이력도 관리한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+각 Revision의 사용자 설정은 다음과 같이 조회할 수 있다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 1 \
+  -o yaml
+```
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 2 \
+  -o yaml
+```
+
+실제 Kubernetes Manifest는 다음과 같이 조회한다.
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 1
+```
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 2
+```
+
+Helm Diff 플러그인을 사용하면 두 Revision의 차이도 확인할 수 있다.
+
+```bash
+helm diff revision my-release 1 2 \
+  -n wordpress-lab
+```
+
+또한 Upgrade 전에 변경될 Manifest를 확인할 수도 있다.
+
+```bash
+helm diff upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  -f my-values.yaml
+```
+
+이번에 살펴본 주요 명령어를 정리하면 다음과 같다.
+
+| 명령어 | 역할 |
+|---|---|
+| `helm upgrade` | 기존 Release 업그레이드 |
+| `--values`, `-f` | Values 파일 지정 |
+| `--set` | CLI에서 Values 직접 지정 |
+| `--reuse-values` | 이전 Release의 Values 재사용 |
+| `--reset-values` | Chart 기본값 기준으로 설정 초기화 |
+| `--version` | Chart Version 지정 |
+| `--dry-run=client` | 실제 적용 없이 Upgrade 결과 검토 |
+| `--wait` | 리소스 준비 상태 확인 |
+| `--timeout` | Upgrade 대기 시간 설정 |
+| `--rollback-on-failure` | 실패 시 이전 성공 Release로 복구 |
+| `helm list` | Release 목록 확인 |
+| `helm status` | Release 상태 확인 |
+| `helm history` | Revision 변경 이력 조회 |
+| `helm get values` | Release Values 조회 |
+| `helm get manifest` | Release Manifest 조회 |
+| `helm plugin install` | Helm 플러그인 설치 |
+| `helm plugin list` | 설치된 플러그인 목록 확인 |
+| `helm diff upgrade` | Upgrade 전 변경 사항 비교 |
+| `helm diff revision` | 저장된 Revision 간 변경 사항 비교 |
+| `kubectl get deployments` | Deployment 상태 확인 |
+| `kubectl get pods` | Pod 실행 상태 확인 |
+
+Helm Upgrade의 가장 중요한 가치는 단순히 새로운 설정을 적용하는 것만이 아니다.
+
+**변경된 설정과 Kubernetes Manifest를 Release Revision으로 관리하여 배포 이력을 추적하고, 문제가 발생했을 때 이전 상태로 복구할 수 있도록 지원한다는 점**이 중요하다.
+
+실제 운영에서는 Upgrade 전에 변경 사항을 검증하고, Upgrade 이후 Kubernetes 리소스와 애플리케이션의 정상 동작을 확인하는 절차를 함께 구성하는 것이 좋다.
+
+이러한 과정을 표준화하면 Kubernetes 애플리케이션을 더욱 안정적이고 일관된 방식으로 배포하고 관리할 수 있다.
+
+#### 한 줄 요약
+
+> Helm Upgrade는 기존 Release에 새로운 Chart 또는 Values를 적용하여 Kubernetes 리소스를 변경하는 기능이다. 변경 사항은 새로운 Revision으로 관리되며, `helm get`, `helm history`, `helm diff`를 이용하면 Revision별 설정과 Manifest의 차이를 확인하고 이후 Rollback에 활용할 수 있다.
