@@ -6672,3 +6672,2181 @@ Helm Upgrade의 가장 중요한 가치는 단순히 새로운 설정을 적용�
 #### 한 줄 요약
 
 > Helm Upgrade는 기존 Release에 새로운 Chart 또는 Values를 적용하여 Kubernetes 리소스를 변경하는 기능이다. 변경 사항은 새로운 Revision으로 관리되며, `helm get`, `helm history`, `helm diff`를 이용하면 Revision별 설정과 Manifest의 차이를 확인하고 이후 Rollback에 활용할 수 있다.
+
+## Helm 차트 콜백
+
+### Helm Rollback 완벽 이해: Release Revision 복구, Kubernetes Secret 및 배포 이력 관리
+
+Kubernetes에서 Helm을 사용하면 Chart를 이용하여 애플리케이션을 설치하고, Values를 변경하여 기존 Release를 업그레이드할 수 있다.
+
+하지만 애플리케이션을 업그레이드했다고 해서 항상 정상적으로 동작하는 것은 아니다.
+
+예를 들어 새로운 애플리케이션 버전을 배포했는데 기존에 정상적으로 처리되던 API에서 오류가 발생할 수 있다.
+
+또는 Deployment의 Replica 수량을 변경했지만 스토리지 문제로 새로운 Pod가 정상적으로 실행되지 않을 수도 있다.
+
+이처럼 배포 이후 문제가 발생했을 때는 이전에 정상적으로 동작하던 설정으로 복구해야 하는 상황이 생긴다.
+
+Helm에서는 이러한 작업을 수행하기 위해 **Rollback** 기능을 제공한다.
+
+Helm Rollback은 이미 설치된 Release를 특정 Revision의 설정과 Kubernetes 리소스 구성으로 되돌리는 기능이다.
+
+예를 들어 WordPress 애플리케이션을 다음과 같이 설치했다고 가정하자.
+
+```yaml
+replicaCount: 1
+```
+
+이후 사용자가 증가하여 Replica 수량을 3개로 변경했다.
+
+```yaml
+replicaCount: 3
+```
+
+Helm Upgrade를 수행하면 새로운 Release Revision이 생성된다.
+
+그런데 업그레이드 이후 애플리케이션에 문제가 발생했다면 Helm Rollback을 통해 이전 Replica 설정으로 돌아갈 수 있다.
+
+```mermaid
+flowchart TD
+    A["Helm Install"] --> B["Revision 1"]
+    B --> C["replicaCount: 1"]
+
+    C --> D["Helm Upgrade"]
+    D --> E["Revision 2"]
+    E --> F["replicaCount: 3"]
+
+    F --> G["Helm Rollback"]
+    G --> H["Revision 3"]
+    H --> I["replicaCount: 1"]
+```
+
+여기서 중요한 사실이 있다.
+
+Rollback을 수행하면 기존 Revision 1이 현재 Revision으로 다시 지정되는 것이 아니다.
+
+**Revision 1의 설정을 기반으로 새로운 Revision 3이 생성된다.**
+
+이것이 Helm Rollback을 이해하는 핵심 개념이다.
+
+---
+
+### Helm Rollback이란?
+
+Helm Rollback은 특정 Release를 이전에 저장된 Revision의 상태로 되돌리는 명령어이다.
+
+기본 문법은 다음과 같다.
+
+```bash
+helm rollback <RELEASE_NAME> [REVISION] [FLAGS]
+```
+
+각 구성 요소의 의미는 다음과 같다.
+
+| 구성 요소 | 의미 |
+|---|---|
+| `helm` | Helm CLI |
+| `rollback` | Release 복구 명령어 |
+| `RELEASE_NAME` | 복구할 Release 이름 |
+| `REVISION` | 복구 대상으로 사용할 Revision 번호 |
+| `FLAGS` | Namespace, Dry Run, Wait 등의 옵션 |
+
+예를 들어 다음 명령어를 살펴보자.
+
+```bash
+helm rollback my-release 1
+```
+
+이 명령어는 `my-release`라는 Release를 Revision 1의 배포 구성으로 되돌린다는 의미이다.
+
+여기서 `1`은 Chart Version이나 애플리케이션 버전이 아니다.
+
+Helm이 관리하는 **Release Revision 번호**이다.
+
+특정 Namespace에 설치된 Release를 복구하려면 다음과 같이 작성한다.
+
+```bash
+helm rollback my-release 1 \
+  --namespace wordpress-lab
+```
+
+`--namespace`는 `-n`으로 줄여 사용할 수 있다.
+
+```bash
+helm rollback my-release 1 \
+  -n wordpress-lab
+```
+
+Revision 번호를 생략하거나 `0`으로 지정하면 Helm은 이전 Release Revision을 대상으로 Rollback을 수행한다.
+
+다만 실무에서는 어떤 Revision으로 돌아갈지 명확하게 확인한 후 번호를 직접 지정하는 것이 좋다.
+
+---
+
+### Helm Upgrade와 Rollback의 차이
+
+Helm Upgrade와 Rollback은 모두 기존 Release의 Kubernetes 리소스를 변경할 수 있다.
+
+하지만 적용하는 설정의 출처가 다르다.
+
+**Upgrade는 새로운 Chart 또는 Values를 적용한다.**
+
+반면 **Rollback은 이전 Revision에 저장된 배포 구성을 다시 적용한다.**
+
+| 구분 | Helm Upgrade | Helm Rollback |
+|---|---|---|
+| 주요 목적 | 새로운 설정이나 버전 적용 | 과거 배포 구성으로 복구 |
+| 설정 출처 | Chart 및 새로운 Values | 과거 Revision에 저장된 정보 |
+| 대표 명령어 | `helm upgrade` | `helm rollback` |
+| Revision 증가 | 증가 | 증가 |
+| Chart 지정 | 일반적으로 필요 | 별도 Chart 경로 불필요 |
+| Values 파일 지정 | 가능 | 과거 Revision의 설정 사용 |
+| 주요 활용 | 기능 배포, 환경 변경 | 장애 복구, 설정 복원 |
+
+예를 들어 기존 WordPress Release를 다음과 같이 업그레이드했다고 가정하자.
+
+```bash
+helm upgrade my-release bitnami/wordpress \
+  -n wordpress-lab \
+  --set replicaCount=3
+```
+
+이때 Helm은 Chart와 변경된 Values를 이용하여 새로운 Manifest를 생성한다.
+
+반면 다음 명령어는 별도로 Chart를 지정하지 않는다.
+
+```bash
+helm rollback my-release 1 \
+  -n wordpress-lab
+```
+
+Helm이 과거 Revision에 저장된 Chart 정보와 Manifest 등을 활용할 수 있기 때문이다.
+
+이러한 구조 덕분에 기존 Chart Repository에서 더 이상 과거 Chart를 다운로드할 수 없는 상황에서도, 해당 Release의 이력이 남아 있다면 Rollback을 수행할 수 있다.
+
+물론 Rollback할 Manifest가 참조하는 컨테이너 이미지나 외부 리소스까지 모두 사용할 수 있어야 실제 애플리케이션이 정상적으로 복구된다.
+
+---
+
+### Helm Rollback과 Release Revision
+
+Helm Release는 설치와 변경 작업에 대한 이력을 Revision으로 관리한다.
+
+최초 설치 시에는 일반적으로 Revision 1이 생성된다.
+
+이후 Upgrade를 수행하면 Revision 2가 생성된다.
+
+Rollback을 수행하면 Revision 3이 생성된다.
+
+```mermaid
+flowchart LR
+    A["Revision 1"] --> B["Revision 2"]
+    B --> C["Revision 3"]
+    C --> D["Revision 4"]
+
+    A1["Install"] --- A
+    B1["Upgrade"] --- B
+    C1["Rollback to 1"] --- C
+    D1["Rollback to 2"] --- D
+```
+
+이러한 동작은 일반적인 Git의 변경 이력과 비교하면 이해하기 쉽다.
+
+기존에 적용했던 내용을 다시 사용하더라도 새로운 변경 이력으로 기록하는 것이다.
+
+따라서 Release Revision은 단순히 현재 설정의 버전을 표시하는 숫자가 아니다.
+
+**어떤 변경 작업을 어떤 순서로 수행했는지 추적할 수 있도록 관리하는 이력 번호**이다.
+
+#### Revision별 상태 예시
+
+| Revision | 수행 작업 | replicaCount | 결과 |
+|---|---|---:|---|
+| 1 | 최초 설치 | 1 | WordPress Pod 1개 |
+| 2 | Upgrade | 3 | WordPress Pod 3개 |
+| 3 | Revision 1로 Rollback | 1 | WordPress Pod 1개 |
+| 4 | Revision 2로 Rollback | 3 | WordPress Pod 3개 |
+| 5 | Revision 3으로 Rollback | 1 | WordPress Pod 1개 |
+
+이 표에서 주목할 점은 Revision 1, 3, 5가 동일한 Replica 설정을 사용할 수 있다는 것이다.
+
+하지만 서로 다른 작업을 통해 생성되었기 때문에 독립적인 Revision으로 관리된다.
+
+동일하게 Revision 2와 Revision 4도 같은 설정을 가질 수 있지만 변경 이력은 서로 다르다.
+
+---
+
+### 실습 환경 구성
+
+이번 예제에서는 WordPress가 이미 Helm으로 설치되어 있다고 가정한다.
+
+설치된 Release의 정보는 다음과 같다.
+
+| 항목 | 값 |
+|---|---|
+| Chart | WordPress |
+| Release Name | `my-release` |
+| Namespace | `wordpress-lab` |
+| 현재 Revision | 2 |
+| 기존 Replica | 1 |
+| 현재 Replica | 3 |
+
+다음과 같은 과정으로 Revision 2가 생성되었다고 가정한다.
+
+**최초 설치: Revision 1**
+
+```yaml
+replicaCount: 1
+```
+
+**Upgrade: Revision 2**
+
+```yaml
+replicaCount: 3
+```
+
+이후 Rollback을 수행하여 이전 설정으로 돌아가는 과정을 확인한다.
+
+참고로 현재 Bitnami WordPress Chart는 컨테이너 이미지 제공 정책과 접근 방식이 변경되었으므로, 기존 Release가 설치되어 있지 않다면 Chart와 이미지의 사용 가능 여부를 먼저 확인해야 한다.
+
+이번 예제에서는 새로운 WordPress Chart를 설치하지 않고 기존 Release를 대상으로 Rollback을 수행한다.
+
+---
+
+### 현재 설치된 Helm Release 확인하기
+
+먼저 현재 설치되어 있는 Release를 조회한다.
+
+```bash
+helm list -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME         NAMESPACE      REVISION   STATUS     CHART
+my-release   wordpress-lab  2          deployed   wordpress-<version>
+```
+
+여기서 확인할 수 있는 정보는 다음과 같다.
+
+| 필드 | 설명 |
+|---|---|
+| NAME | Release 이름 |
+| NAMESPACE | Release가 설치된 Namespace |
+| REVISION | 현재 Revision |
+| STATUS | Helm Release 상태 |
+| CHART | 설치에 사용된 Chart와 버전 |
+
+현재 Revision은 2이다.
+
+이는 최초 설치 이후 Upgrade가 수행되었다는 의미이다.
+
+다만 Revision 번호만으로 어떤 설정이 변경되었는지 알 수는 없다.
+
+실제로 어떤 설정이 적용되어 있는지 확인하려면 Values와 Manifest를 조회해야 한다.
+
+---
+
+### Helm History로 Release 변경 이력 확인하기
+
+Helm에서는 `helm history` 명령어를 통해 Release의 변경 이력을 확인할 수 있다.
+
+기본 문법은 다음과 같다.
+
+```bash
+helm history <RELEASE_NAME>
+```
+
+특정 Namespace의 Release를 조회하려면 다음과 같이 작성한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+REVISION   STATUS       CHART                 DESCRIPTION
+1          superseded   wordpress-<version>   Initial install
+2          deployed     wordpress-<version>   Upgrade complete
+```
+
+실제 Description과 출력 형식은 Helm 버전에 따라 달라질 수 있다.
+
+여기서 중요한 상태는 `superseded`와 `deployed`이다.
+
+#### superseded
+
+이전에 배포되었지만 현재는 새로운 Revision으로 대체된 상태를 의미한다.
+
+Revision 1은 최초 설치된 상태였지만 Revision 2가 배포되었으므로 `superseded`로 표시될 수 있다.
+
+#### deployed
+
+현재 정상적으로 배포된 Release Revision을 의미한다.
+
+여기서는 Revision 2가 현재 사용 중인 설정이다.
+
+이 상태는 Helm 관점의 배포 상태이다.
+
+따라서 Kubernetes Pod가 모두 Ready 상태인지 확인하려면 별도의 조회가 필요하다.
+
+---
+
+### Chart Version과 App Version이 동일해도 Revision이 변경되는 이유
+
+다음과 같은 Release 이력이 있다고 가정하자.
+
+```text
+REVISION   CHART                 APP VERSION
+1          wordpress-13.2.2      5.x.x
+2          wordpress-13.2.2      5.x.x
+```
+
+Chart Version과 App Version은 동일하다.
+
+그런데 Revision은 1에서 2로 증가했다.
+
+왜 그럴까?
+
+그 이유는 **동일한 Chart를 사용하더라도 Values를 변경하여 Upgrade할 수 있기 때문**이다.
+
+예를 들어 Revision 1에서는 다음 값을 사용했다.
+
+```yaml
+replicaCount: 1
+```
+
+Revision 2에서는 다음 값을 사용했다.
+
+```yaml
+replicaCount: 3
+```
+
+Chart와 애플리케이션 버전이 동일하더라도 실제 Kubernetes Manifest의 내용은 달라진다.
+
+```yaml
+spec:
+  replicas: 1
+```
+
+```yaml
+spec:
+  replicas: 3
+```
+
+따라서 Helm은 변경된 Release를 새로운 Revision으로 관리한다.
+
+이러한 차이를 구분하면 Chart Version을 변경하지 않았는데 Revision이 증가하는 상황을 이해할 수 있다.
+
+---
+
+### 현재 Kubernetes Deployment 상태 확인하기
+
+Rollback을 수행하기 전에 현재 Kubernetes 상태를 확인해보자.
+
+먼저 Deployment 목록을 조회한다.
+
+```bash
+kubectl get deployments \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME                   READY   UP-TO-DATE   AVAILABLE
+my-release-wordpress   3/3     3            3
+```
+
+여기서는 WordPress Deployment가 Replica 3개를 유지하고 있다.
+
+Pod도 확인한다.
+
+```bash
+kubectl get pods \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME                                    READY   STATUS
+my-release-wordpress-xxxxxxxxxx-aaaaa  1/1     Running
+my-release-wordpress-xxxxxxxxxx-bbbbb  1/1     Running
+my-release-wordpress-xxxxxxxxxx-ccccc  1/1     Running
+my-release-mariadb-0                    1/1     Running
+```
+
+WordPress Pod는 3개이고 MariaDB Pod는 1개이다.
+
+실제 Pod 이름은 Kubernetes가 생성한 ReplicaSet 식별자 등에 따라 달라진다.
+
+또한 Chart의 버전에 따라 리소스 이름도 달라질 수 있다.
+
+여기서는 WordPress Deployment의 Replica 수량이 3개라는 점을 확인하는 것이 중요하다.
+
+---
+
+### Revision 1로 Rollback하기
+
+이제 현재 Revision 2에서 Revision 1로 돌아가보자.
+
+기존 설정은 다음과 같다.
+
+```yaml
+replicaCount: 3
+```
+
+Rollback 이후에는 다음 값이 적용될 예정이다.
+
+```yaml
+replicaCount: 1
+```
+
+그러나 실제 Rollback을 수행하기 전에 결과를 미리 확인해보는 것이 좋다.
+
+이때 사용하는 기능이 Dry Run이다.
+
+---
+
+### Helm Rollback Dry Run
+
+Dry Run은 실제 Kubernetes 리소스를 변경하지 않고 작업을 모의 실행하는 기능이다.
+
+Rollback을 수행하기 전에 어떤 Revision으로 복구할 수 있는지 확인하는 데 사용할 수 있다.
+
+Helm 3과 Helm 4에서는 Dry Run 옵션의 표현 방식에 차이가 있다.
+
+#### Helm 3
+
+Helm 3에서는 다음과 같이 작성한다.
+
+```bash
+helm rollback my-release 1 \
+  -n wordpress-lab \
+  --dry-run
+```
+
+#### Helm 4
+
+Helm 4에서는 Dry Run의 실행 방식을 명시적으로 지정할 수 있다.
+
+```bash
+helm rollback my-release 1 \
+  -n wordpress-lab \
+  --dry-run=client
+```
+
+또는 다음과 같이 서버 측 검증을 요청할 수 있다.
+
+```bash
+helm rollback my-release 1 \
+  -n wordpress-lab \
+  --dry-run=server
+```
+
+두 방식의 차이는 다음과 같다.
+
+| 옵션 | 의미 |
+|---|---|
+| `--dry-run=client` | 클라이언트 측에서 모의 실행 |
+| `--dry-run=server` | Kubernetes 서버 측 검증을 포함한 모의 실행 |
+| `--dry-run=none` | 모의 실행 없이 실제 작업 수행 |
+
+Dry Run을 통해 Rollback 명령어의 실행 가능성을 일부 확인할 수 있다.
+
+하지만 Dry Run이 성공했다고 해서 실제 Rollback 이후 애플리케이션이 반드시 정상적으로 실행된다는 의미는 아니다.
+
+예를 들어 다음과 같은 문제는 실제 Kubernetes 리소스 변경 과정에서 발생할 수 있다.
+
+- 컨테이너 이미지 다운로드 실패
+- PVC 마운트 실패
+- Kubernetes 리소스 부족
+- Readiness Probe 실패
+- 애플리케이션 실행 오류
+- Kubernetes API 권한 문제
+
+따라서 Dry Run은 사전 검증 수단으로 활용하되 실제 배포 상태 검증과 구분해야 한다.
+
+---
+
+### 실제 Helm Rollback 실행하기
+
+이제 Revision 1로 Rollback을 수행해보자.
+
+```bash
+helm rollback my-release 1 \
+  -n wordpress-lab
+```
+
+정상적으로 수행되면 다음과 유사한 메시지가 출력될 수 있다.
+
+```text
+Rollback was a success! Happy Helming!
+```
+
+이 명령어는 다음과 같은 의미를 가진다.
+
+```text
+helm rollback my-release 1
+│    │        │        │
+│    │        │        └── 복구 대상 Revision
+│    │        │
+│    │        └── Release 이름
+│    │
+│    └── Rollback 명령어
+│
+└── Helm CLI
+```
+
+Helm은 Revision 1에 저장된 배포 구성을 사용하여 Kubernetes 리소스에 변경 사항을 적용한다.
+
+여기서 다시 강조할 점이 있다.
+
+**Rollback은 Revision 번호를 2에서 1로 감소시키는 작업이 아니다.**
+
+Rollback을 수행한 이력이 새롭게 기록되므로 Revision 3이 생성된다.
+
+---
+
+### Rollback 이후 Revision 확인하기
+
+Rollback이 완료되었다면 다음 명령어를 실행한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+REVISION   STATUS       CHART                 DESCRIPTION
+1          superseded   wordpress-<version>   Initial install
+2          superseded   wordpress-<version>   Upgrade complete
+3          deployed     wordpress-<version>   Rolled back to 1
+```
+
+현재 Revision은 3이다.
+
+Revision 3은 Revision 1의 배포 구성을 기반으로 생성되었다.
+
+따라서 다음과 같은 관계가 형성된다.
+
+```mermaid
+flowchart TD
+    A["Revision 1"] --> B["replicaCount: 1"]
+
+    C["Revision 2"] --> D["replicaCount: 3"]
+
+    E["Revision 3"] --> F["replicaCount: 1"]
+
+    C --> G["Rollback to Revision 1"]
+    A --> G
+
+    G --> E
+```
+
+여기서 Revision 1과 Revision 3의 설정은 동일할 수 있다.
+
+하지만 두 Revision이 생성된 시점과 작업 이력은 다르다.
+
+Helm은 이러한 이력을 유지하여 사용자가 어떤 작업을 수행했는지 추적할 수 있도록 한다.
+
+---
+
+### Helm 4에서 Rollback 대상 Revision 확인하기
+
+Helm 4에서는 `helm history`에 Rollback 대상 Revision을 표시하는 옵션을 사용할 수 있다.
+
+다음 명령어를 실행한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab \
+  --show-rollback-revision
+```
+
+출력 예시:
+
+```text
+REVISION   STATUS       ROLLBACK   DESCRIPTION
+1          superseded              Initial install
+2          superseded              Upgrade complete
+3          deployed     1          Rolled back to 1
+```
+
+여기서 `ROLLBACK` 컬럼은 해당 Revision을 생성한 Rollback의 대상 Revision을 나타낸다.
+
+Revision 3의 Rollback 대상은 Revision 1이다.
+
+이처럼 어떤 과거 Revision을 기반으로 새로운 Revision이 생성되었는지 확인할 수 있다.
+
+특히 여러 번 Upgrade와 Rollback을 반복한 Release에서는 변경 이력을 추적하는 데 유용하다.
+
+---
+
+### Rollback 이후 Values 확인하기
+
+Rollback을 수행했다면 실제로 어떤 Values가 적용되었는지 확인해야 한다.
+
+이때 사용하는 명령어가 `helm get values`이다.
+
+기본 문법은 다음과 같다.
+
+```bash
+helm get values <RELEASE_NAME>
+```
+
+특정 Revision의 Values를 확인하려면 `--revision` 옵션을 사용한다.
+
+먼저 Revision 1을 확인해보자.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 1 \
+  -o yaml
+```
+
+최초 설치 시 별도의 사용자 Values를 전달하지 않았다면 출력할 사용자 설정이 없을 수 있다.
+
+환경에 따라 빈 출력이나 `null`에 해당하는 결과가 나타날 수 있다.
+
+반면 최초 설치 시 Values 파일을 전달했다면 해당 파일의 사용자 설정값이 나타난다.
+
+따라서 **사용자 Values가 출력되지 않는다는 사실과 실제 설정값이 존재하지 않는다는 사실을 혼동하면 안 된다.**
+
+Chart의 기본 Values는 별도로 존재하기 때문이다.
+
+---
+
+### Revision 2의 Values 확인하기
+
+다음으로 Revision 2의 설정을 확인하자.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 2 \
+  -o yaml
+```
+
+Replica 수량만 변경했다면 다음과 같은 결과가 나타날 수 있다.
+
+```yaml
+replicaCount: 3
+```
+
+이는 Revision 2에서 사용자가 지정한 Values이다.
+
+이제 Rollback으로 생성된 Revision 3을 확인한다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 3 \
+  -o yaml
+```
+
+Revision 1에서 별도의 사용자 설정을 전달하지 않았다면 Revision 3에서도 사용자 지정 Values가 비어 있을 수 있다.
+
+반대로 Revision 1에서 사용자가 설정한 Values가 있었다면 해당 값들이 Revision 3에 다시 적용된다.
+
+즉 Rollback은 단순히 특정 Key 하나를 제거하는 기능이 아니다.
+
+**이전 Revision에서 사용하던 Chart 및 설정을 기준으로 배포 구성을 복구하는 기능**이다.
+
+---
+
+### --all 옵션으로 실제 Values 확인하기
+
+`helm get values`는 기본적으로 사용자 지정 Values를 조회한다.
+
+그렇다면 Chart의 기본값까지 포함된 설정을 확인하려면 어떻게 해야 할까?
+
+이때 `--all` 옵션을 사용한다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 1 \
+  --all \
+  -o yaml
+```
+
+이 명령어는 Revision 1에서 계산된 전체 Values를 출력한다.
+
+WordPress의 Replica 수량만 확인하려면 yq를 함께 사용할 수 있다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 1 \
+  --all \
+  -o yaml |
+  yq '.replicaCount'
+```
+
+출력:
+
+```text
+1
+```
+
+Revision 2도 확인한다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 2 \
+  --all \
+  -o yaml |
+  yq '.replicaCount'
+```
+
+출력:
+
+```text
+3
+```
+
+Rollback으로 생성된 Revision 3을 확인한다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 3 \
+  --all \
+  -o yaml |
+  yq '.replicaCount'
+```
+
+출력:
+
+```text
+1
+```
+
+이렇게 하면 Revision별 Replica 설정을 명확하게 비교할 수 있다.
+
+| Revision | replicaCount | 작업 |
+|---|---:|---|
+| 1 | 1 | 최초 설치 |
+| 2 | 3 | Upgrade |
+| 3 | 1 | Revision 1로 Rollback |
+
+`--all` 옵션은 Chart 기본값과 사용자 설정을 반영하여 계산된 Values를 조회한다.
+
+따라서 특정 설정이 사용자 지정 값인지 Chart의 기본값인지 구분해야 할 때는 `--all`을 사용한 출력과 일반 출력을 함께 확인하는 것이 좋다.
+
+---
+
+### Helm Manifest로 Rollback 결과 확인하기
+
+Values는 Helm Template에 전달되는 설정값이다.
+
+하지만 실제 Kubernetes에 적용된 리소스 구성을 확인하려면 Manifest를 살펴보는 것이 더 정확하다.
+
+Helm은 `helm get manifest` 명령어를 제공한다.
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab
+```
+
+이 명령어는 현재 Release에 저장된 Kubernetes Manifest를 출력한다.
+
+특정 Revision의 Manifest도 확인할 수 있다.
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 1
+```
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 2
+```
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 3
+```
+
+각 Revision에 저장된 Deployment의 Replica 설정은 다음과 같을 수 있다.
+
+**Revision 1**
+
+```yaml
+spec:
+  replicas: 1
+```
+
+**Revision 2**
+
+```yaml
+spec:
+  replicas: 3
+```
+
+**Revision 3**
+
+```yaml
+spec:
+  replicas: 1
+```
+
+이렇게 Values의 변경이 실제 Kubernetes Manifest에 반영되었는지 확인할 수 있다.
+
+---
+
+### yq로 Deployment의 Replica 설정만 추출하기
+
+WordPress Chart는 여러 Kubernetes 리소스를 생성할 수 있다.
+
+따라서 `helm get manifest`를 실행하면 상당히 많은 YAML이 출력될 수 있다.
+
+이때 yq를 활용하면 필요한 부분만 추출할 수 있다.
+
+예를 들어 Revision 1의 Deployment Replica 수량만 조회한다.
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 1 |
+  yq '
+    select(.kind == "Deployment")
+    | .spec.replicas
+  '
+```
+
+출력 예시:
+
+```text
+1
+```
+
+Revision 2를 확인한다.
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 2 |
+  yq '
+    select(.kind == "Deployment")
+    | .spec.replicas
+  '
+```
+
+출력 예시:
+
+```text
+3
+```
+
+Revision 3도 확인한다.
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 3 |
+  yq '
+    select(.kind == "Deployment")
+    | .spec.replicas
+  '
+```
+
+출력 예시:
+
+```text
+1
+```
+
+이 예제에서는 WordPress Deployment 하나만 조회된다고 가정한다.
+
+Chart에 여러 Deployment가 포함되어 있다면 `.metadata.name` 등을 이용해 대상 리소스를 추가로 필터링해야 한다.
+
+이러한 방법을 사용하면 Helm Revision별 Kubernetes 리소스의 차이를 구조적으로 분석할 수 있다.
+
+---
+
+### Rollback 이후 실제 Deployment 확인하기
+
+지금까지 Helm에 저장된 Values와 Manifest를 확인했다.
+
+하지만 여기서 끝내서는 안 된다.
+
+Helm이 기억하는 설정과 Kubernetes에서 실제 실행 중인 상태는 서로 다를 수 있기 때문이다.
+
+따라서 실제 Deployment를 조회해야 한다.
+
+```bash
+kubectl get deployments \
+  -n wordpress-lab
+```
+
+정상적으로 반영되었다면 다음과 같은 결과가 나타날 수 있다.
+
+```text
+NAME                   READY   UP-TO-DATE   AVAILABLE
+my-release-wordpress   1/1     1            1
+```
+
+이전에는 다음과 같았다.
+
+```text
+READY
+3/3
+```
+
+Rollback 이후에는 다음과 같이 변경되었다.
+
+```text
+READY
+1/1
+```
+
+WordPress Pod도 확인한다.
+
+```bash
+kubectl get pods \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME                                    READY   STATUS
+my-release-wordpress-xxxxxxxxxx-aaaaa  1/1     Running
+my-release-mariadb-0                    1/1     Running
+```
+
+WordPress Pod가 1개로 줄어든 것을 확인할 수 있다.
+
+여기서 Helm과 Kubernetes의 역할을 구분해야 한다.
+
+Helm은 Deployment의 `spec.replicas`를 이전 설정으로 변경한다.
+
+실제 Pod 수량을 줄이는 작업은 Kubernetes의 Deployment Controller와 ReplicaSet이 수행한다.
+
+---
+
+### Helm Rollback과 Kubernetes Controller의 관계
+
+Helm Rollback이 실행되면 Kubernetes 리소스에는 어떤 변화가 발생할까?
+
+먼저 Rollback 대상 Revision에 저장된 Kubernetes Manifest가 사용된다.
+
+이 Manifest에는 다음과 같은 설정이 포함되어 있다.
+
+```yaml
+spec:
+  replicas: 1
+```
+
+Helm은 Kubernetes API Server에 변경 요청을 전달한다.
+
+Kubernetes Deployment Controller는 원하는 Replica 수량이 1개라는 사실을 확인한다.
+
+기존 Replica가 3개라면 ReplicaSet을 통해 Pod 수량을 조정한다.
+
+```mermaid
+flowchart TD
+    A["helm rollback my-release 1"] --> B["Revision 1 Manifest 조회"]
+
+    B --> C["spec.replicas: 1"]
+
+    C --> D["Kubernetes API Server"]
+
+    D --> E["Deployment 변경"]
+
+    E --> F["Deployment Controller"]
+
+    F --> G["ReplicaSet"]
+
+    G --> H["Pod 수량 3개에서 1개로 조정"]
+```
+
+이처럼 Helm이 직접 Pod를 삭제하거나 실행하는 것은 아니다.
+
+Helm은 Kubernetes 리소스의 원하는 상태를 변경한다.
+
+Kubernetes Controller가 실제 상태를 원하는 상태에 맞춰 조정한다.
+
+이것은 Helm Upgrade와 Rollback에 공통으로 적용되는 중요한 원리이다.
+
+---
+
+### Rollback이 항상 새로운 Pod를 생성하는 것은 아니다
+
+Helm Rollback을 실행하면 모든 Pod가 새롭게 생성된다고 생각할 수 있다.
+
+하지만 실제 동작은 변경되는 Kubernetes 필드에 따라 달라진다.
+
+예를 들어 이번 예제에서는 다음 값만 변경했다.
+
+```yaml
+spec:
+  replicas: 3
+```
+
+Rollback 이후에는 다음과 같이 변경된다.
+
+```yaml
+spec:
+  replicas: 1
+```
+
+이 경우 Deployment의 Pod Template은 변경되지 않았다.
+
+따라서 기존 ReplicaSet을 그대로 사용하면서 Pod 수량만 감소할 수 있다.
+
+반면 다음과 같이 컨테이너 이미지가 변경되는 Rollback이라면,
+
+```yaml
+containers:
+  - name: wordpress
+    image: wordpress:6.8
+```
+
+이전 Revision의 이미지가 다음과 같을 수 있다.
+
+```yaml
+containers:
+  - name: wordpress
+    image: wordpress:6.7
+```
+
+이 경우 Pod Template이 달라지므로 Deployment의 Rolling Update 과정에서 기존 ReplicaSet으로 전환하거나 새로운 Pod가 생성되는 등의 작업이 발생할 수 있다.
+
+즉 Rollback의 실제 영향은 다음과 같이 구분할 수 있다.
+
+| 변경 항목 | Kubernetes에서 발생할 수 있는 동작 |
+|---|---|
+| Replica 수량 | Pod 수량 증가 또는 감소 |
+| Container Image | Pod 교체 및 Rolling Update |
+| 환경 변수 | Pod Template 변경에 따른 Pod 교체 |
+| Resource Requests | Pod Template 변경에 따른 Pod 교체 |
+| Service Type | Service 네트워크 설정 변경 |
+| ConfigMap 데이터 | ConfigMap 변경, 애플리케이션 반영 방식은 별도 |
+| PVC 설정 | 필드의 변경 가능 여부와 스토리지 정책에 따라 동작 |
+
+따라서 Rollback을 단순히 모든 Pod를 이전 버전으로 재시작하는 기능이라고 이해하면 안 된다.
+
+**Rollback은 Kubernetes 리소스의 이전 구성을 적용하는 기능이며, 실제 변경 동작은 Kubernetes 리소스의 종류와 변경된 필드에 따라 결정된다.**
+
+---
+
+### Revision 2로 다시 Rollback하기
+
+이번에는 Rollback을 한 번 더 수행해보자.
+
+현재 Release 상태는 다음과 같다.
+
+```text
+Current Revision: 3
+replicaCount: 1
+```
+
+이번에는 Revision 2의 설정으로 돌아가려고 한다.
+
+Revision 2에서는 다음 값을 사용했다.
+
+```yaml
+replicaCount: 3
+```
+
+따라서 다음 명령어를 실행한다.
+
+```bash
+helm rollback my-release 2 \
+  -n wordpress-lab
+```
+
+이 명령어는 현재 Revision 3을 Revision 2로 변경하는 것이 아니다.
+
+Revision 2에 저장된 배포 구성을 기반으로 새로운 Revision을 생성한다.
+
+따라서 새로운 Revision 번호는 4가 된다.
+
+```mermaid
+flowchart TD
+    A["Revision 1"] --> B["replicaCount: 1"]
+    C["Revision 2"] --> D["replicaCount: 3"]
+    E["Revision 3"] --> F["replicaCount: 1"]
+
+    E --> G["Rollback to Revision 2"]
+    C --> G
+
+    G --> H["Revision 4"]
+    H --> I["replicaCount: 3"]
+```
+
+이처럼 Helm은 이전에 적용했던 Revision을 다시 사용할 수 있다.
+
+단, 해당 Revision의 이력이 Release Storage에 남아 있어야 한다.
+
+---
+
+### 두 번째 Rollback 결과 확인하기
+
+Rollback 이후 Release 이력을 확인한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+REVISION   STATUS       DESCRIPTION
+1          superseded   Initial install
+2          superseded   Upgrade complete
+3          superseded   Rolled back to 1
+4          deployed     Rolled back to 2
+```
+
+이제 현재 Revision은 4이다.
+
+각 Revision의 설정은 다음과 같다.
+
+| Revision | 작업 | replicaCount |
+|---|---|---:|
+| 1 | Install | 1 |
+| 2 | Upgrade | 3 |
+| 3 | Rollback to 1 | 1 |
+| 4 | Rollback to 2 | 3 |
+
+현재 Revision 4의 Values를 확인한다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 4 \
+  --all \
+  -o yaml |
+  yq '.replicaCount'
+```
+
+출력:
+
+```text
+3
+```
+
+Kubernetes Deployment도 확인한다.
+
+```bash
+kubectl get deployments \
+  -n wordpress-lab
+```
+
+WordPress를 여러 Replica로 실행할 수 있는 스토리지와 실행 환경이 구성되어 있다면 다음과 같은 결과가 나타날 수 있다.
+
+```text
+NAME                   READY   UP-TO-DATE   AVAILABLE
+my-release-wordpress   3/3     3            3
+```
+
+이렇게 Revision 2의 설정으로 다시 돌아갈 수 있다.
+
+---
+
+### Rollback을 여러 번 수행하면 어떻게 될까?
+
+이번에는 현재 Revision 4에서 Revision 3으로 돌아간다고 가정하자.
+
+```bash
+helm rollback my-release 3 \
+  -n wordpress-lab
+```
+
+Revision 3은 Replica 수량 1개를 사용했다.
+
+따라서 새로운 Revision 5는 해당 배포 구성을 기반으로 생성된다.
+
+```text
+Revision 1: replicaCount = 1
+Revision 2: replicaCount = 3
+Revision 3: replicaCount = 1
+Revision 4: replicaCount = 3
+Revision 5: replicaCount = 1
+```
+
+이를 그래프로 표현하면 다음과 같다.
+
+```mermaid
+flowchart LR
+    A["R1: 1 Pod"] --> B["R2: 3 Pods"]
+    B --> C["R3: 1 Pod"]
+    C --> D["R4: 3 Pods"]
+    D --> E["R5: 1 Pod"]
+```
+
+여기서 중요한 점은 Revision 번호와 Replica 수량이 서로 다른 개념이라는 것이다.
+
+Revision은 작업 이력이다.
+
+Replica 수량은 Kubernetes Deployment의 설정이다.
+
+따라서 Revision이 증가한다고 해서 Replica 수량도 반드시 증가하는 것은 아니다.
+
+또한 Rollback이 항상 직전 Revision으로만 돌아가는 기능도 아니다.
+
+과거에 저장된 특정 Revision을 지정하여 복구할 수 있다.
+
+---
+
+### Helm Release 정보를 Kubernetes Secret으로 관리하는 원리
+
+Helm이 과거 Revision을 복구할 수 있는 이유는 Release의 변경 이력을 저장하고 있기 때문이다.
+
+Helm 3 이후에는 기본적으로 Kubernetes Secret을 Release Storage로 사용한다.
+
+Release Secret에는 일반적으로 다음과 같은 정보가 포함된다.
+
+- Release 이름
+- Namespace
+- Revision
+- Chart 정보
+- Values
+- 렌더링된 Kubernetes Manifest
+- Release 상태
+- Hook 정보
+- 배포 관련 메타데이터
+
+Release Revision이 증가할 때마다 새로운 Release 정보가 저장된다.
+
+예를 들어 Revision 4까지 생성되었다면 다음과 같은 Secret이 존재할 수 있다.
+
+```text
+wordpress-lab Namespace
+│
+├── sh.helm.release.v1.my-release.v1
+│   └── Revision 1
+│
+├── sh.helm.release.v1.my-release.v2
+│   └── Revision 2
+│
+├── sh.helm.release.v1.my-release.v3
+│   └── Revision 3
+│
+└── sh.helm.release.v1.my-release.v4
+    └── Revision 4
+```
+
+여기서 마지막 `v1`, `v2`, `v3`, `v4`는 Revision 번호를 의미한다.
+
+Helm은 이러한 데이터를 기반으로 과거 Revision의 배포 구성을 확인할 수 있다.
+
+---
+
+### Kubernetes에서 Helm Release Secret 확인하기
+
+실제로 Release Secret을 확인해보자.
+
+```bash
+kubectl get secrets \
+  -n wordpress-lab \
+  -l owner=helm,name=my-release
+```
+
+출력 예시:
+
+```text
+NAME                                TYPE
+sh.helm.release.v1.my-release.v1    helm.sh/release.v1
+sh.helm.release.v1.my-release.v2    helm.sh/release.v1
+sh.helm.release.v1.my-release.v3    helm.sh/release.v1
+sh.helm.release.v1.my-release.v4    helm.sh/release.v1
+```
+
+이러한 결과를 통해 Helm이 Revision별 이력을 저장한다는 것을 확인할 수 있다.
+
+각 Secret의 상태를 확인할 수도 있다.
+
+```bash
+kubectl get secrets \
+  -n wordpress-lab \
+  -l owner=helm,name=my-release \
+  -o yaml
+```
+
+각 Secret에는 다음과 같은 Label이 포함될 수 있다.
+
+```yaml
+metadata:
+  labels:
+    name: my-release
+    owner: helm
+    status: deployed
+    version: "4"
+```
+
+여기서 `version: "4"`는 Helm Release Revision이다.
+
+Chart Version이나 애플리케이션 버전이 아니다.
+
+다만 저장된 Revision 이력은 보존 개수 설정에 따라 정리될 수 있다.
+
+따라서 Helm Secret이 모든 과거 Revision을 영구적으로 보관하는 것으로 이해해서는 안 된다.
+
+---
+
+### Rollback은 과거 Secret을 현재 Secret으로 교체하는 작업일까?
+
+Rollback의 동작을 이해할 때 자주 혼동하는 부분이 있다.
+
+예를 들어 현재 Revision 2에서 Revision 1로 Rollback한다고 가정하자.
+
+이때 Helm이 Revision 2의 Secret을 삭제하고 Revision 1의 Secret을 다시 현재 상태로 사용하는 것은 아니다.
+
+일반적인 Rollback 과정은 다음과 같이 이해할 수 있다.
+
+```mermaid
+flowchart TD
+    A["현재 Release Revision 2"] --> B["helm rollback my-release 1"]
+
+    B --> C["Revision 1 정보 조회"]
+
+    C --> D["이전 Manifest 및 설정 복원"]
+
+    D --> E["Kubernetes 리소스 변경"]
+
+    E --> F["새로운 Release Revision 3"]
+
+    F --> G["Release Storage에 Revision 3 기록"]
+```
+
+즉 Helm은 과거 Revision의 정보를 참조하여 새로운 Release 상태를 생성한다.
+
+이렇게 하는 이유는 Rollback 작업 자체를 변경 이력으로 관리하기 위해서이다.
+
+만약 Rollback할 때마다 Revision 번호를 과거로 되돌린다면 어떤 시점에 어떤 작업을 수행했는지 추적하기 어려워진다.
+
+따라서 Helm은 Rollback도 새로운 변경 이력으로 기록한다.
+
+---
+
+### Helm Rollback에 사용할 수 있는 주요 옵션
+
+Helm Rollback은 단순히 이전 Revision을 지정하는 것 외에도 다양한 옵션을 제공한다.
+
+전체 옵션은 다음 명령어로 확인할 수 있다.
+
+```bash
+helm rollback --help
+```
+
+대표적인 옵션은 다음과 같다.
+
+| 옵션 | 주요 기능 |
+|---|---|
+| `-n`, `--namespace` | 대상 Namespace 지정 |
+| `--dry-run` | Rollback 모의 실행 |
+| `--wait` | Kubernetes 리소스의 준비 상태 확인 |
+| `--timeout` | Kubernetes 작업에 대한 제한 시간 설정 |
+| `--wait-for-jobs` | Job 완료까지 대기 |
+| `--cleanup-on-fail` | Rollback 실패 시 새롭게 생성한 일부 리소스 정리 |
+| `--no-hooks` | Rollback Hook 실행 생략 |
+| `--history-max` | 저장할 Release Revision 이력 개수 제한 |
+| `--description` | Rollback 설명 지정 |
+
+Helm 4에서는 `--dry-run=client`, `--dry-run=server`처럼 Dry Run 유형을 지정할 수 있다.
+
+또한 `--wait`는 `watcher`, `legacy`, `hookOnly` 등의 전략을 지원한다.
+
+Helm 3에서는 일부 옵션의 이름이나 동작이 다르므로 실제 사용하는 버전의 `--help`를 확인하는 것이 좋다.
+
+---
+
+### --wait 옵션을 이용한 Rollback
+
+Rollback 명령어가 성공했다고 해서 모든 Pod가 즉시 Ready 상태가 되는 것은 아니다.
+
+예를 들어 Revision 2에서 Revision 1로 Rollback한다고 가정하자.
+
+Helm은 Deployment의 Replica 수량을 변경한다.
+
+하지만 Kubernetes가 실제 Pod 수량을 조정하는 데는 시간이 필요할 수 있다.
+
+이러한 상황에서 `--wait` 옵션을 사용할 수 있다.
+
+```bash
+helm rollback my-release 1 \
+  -n wordpress-lab \
+  --wait \
+  --timeout 5m
+```
+
+이 명령어는 Rollback을 수행한 후 관련 리소스의 준비 상태를 확인한다.
+
+`--timeout 5m`은 Kubernetes 작업에 대한 제한 시간을 지정한다.
+
+다만 `--wait`가 성공하더라도 애플리케이션의 모든 기능이 정상적으로 동작한다고 보장되는 것은 아니다.
+
+예를 들어 Spring Boot 애플리케이션의 Pod가 Ready 상태이더라도 실제 결제 API가 외부 시스템과 정상적으로 통신하지 못할 수 있다.
+
+따라서 실무에서는 Kubernetes 리소스의 준비 상태와 애플리케이션의 기능적 정상 상태를 구분해야 한다.
+
+---
+
+### Helm Rollback 실패 시 확인할 사항
+
+Rollback은 이전에 정상적으로 동작하던 설정을 다시 적용하는 기능이지만 항상 성공하는 것은 아니다.
+
+대표적인 실패 원인은 다음과 같다.
+
+#### 1. Rollback 대상 Revision이 존재하지 않는 경우
+
+예를 들어 다음 명령어를 실행했다고 가정하자.
+
+```bash
+helm rollback my-release 100 \
+  -n wordpress-lab
+```
+
+그런데 Revision 100이 존재하지 않는다면 Rollback을 수행할 수 없다.
+
+따라서 먼저 다음 명령어로 이력을 확인해야 한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+저장된 Revision을 확인한 후 적절한 번호를 선택해야 한다.
+
+#### 2. 이전 컨테이너 이미지를 사용할 수 없는 경우
+
+Rollback 대상 Revision에서 과거의 컨테이너 이미지를 사용하고 있을 수 있다.
+
+예를 들어 다음 이미지가 있다고 가정하자.
+
+```yaml
+image: example/payment-service:1.0.0
+```
+
+하지만 해당 이미지가 Container Registry에서 삭제되었다면 Kubernetes가 이미지를 다운로드하지 못할 수 있다.
+
+이 경우 Pod는 `ImagePullBackOff` 상태가 될 수 있다.
+
+따라서 Rollback을 안정적으로 수행하려면 과거에 사용한 컨테이너 이미지도 일정 기간 보존하는 정책이 필요하다.
+
+#### 3. Kubernetes API에서 변경을 허용하지 않는 경우
+
+Kubernetes의 모든 리소스 필드가 자유롭게 변경되는 것은 아니다.
+
+일부 필드는 생성 후 변경할 수 없도록 제한된다.
+
+따라서 Rollback 대상 Manifest가 현재 Kubernetes 리소스와 호환되지 않으면 변경 요청이 거부될 수 있다.
+
+이러한 상황에서는 어떤 필드가 변경되었는지 확인하고, 별도의 마이그레이션이나 리소스 교체 전략을 검토해야 한다.
+
+#### 4. PVC와 스토리지 문제가 발생하는 경우
+
+Rollback 대상 Revision의 스토리지 설정이 현재 환경과 맞지 않을 수 있다.
+
+예를 들어 이전 Revision에서 사용하던 PVC가 이미 삭제되었거나 StorageClass가 변경되었다면 Rollback 이후 Pod가 정상적으로 실행되지 않을 수 있다.
+
+특히 데이터베이스처럼 영속적인 데이터를 저장하는 시스템에서는 주의해야 한다.
+
+#### 5. Kubernetes 리소스가 부족한 경우
+
+Rollback 대상 Revision에서 더 많은 Replica를 사용한다면 클러스터의 CPU와 Memory가 부족할 수 있다.
+
+예를 들어 현재 Replica 1개에서 과거 Replica 5개로 복구하는 상황이다.
+
+이 경우 Scheduler가 필요한 Pod를 배치하지 못할 수 있다.
+
+---
+
+### Helm Rollback은 데이터베이스도 이전 상태로 되돌릴까?
+
+Helm Rollback을 사용할 때 가장 중요한 주의사항 중 하나이다.
+
+**Helm Rollback은 Kubernetes 리소스의 배포 구성을 복구하는 기능이지 애플리케이션의 모든 데이터를 과거 시점으로 되돌리는 기능이 아니다.**
+
+예를 들어 Spring Boot 애플리케이션에서 데이터베이스 스키마를 변경했다고 가정하자.
+
+Revision 1에서는 다음과 같은 테이블 구조를 사용했다.
+
+```sql
+CREATE TABLE payments (
+    id BIGINT PRIMARY KEY,
+    amount DECIMAL(15, 2)
+);
+```
+
+이후 Revision 2를 배포하면서 컬럼을 추가했다.
+
+```sql
+ALTER TABLE payments
+ADD COLUMN payment_status VARCHAR(30);
+```
+
+그런데 Revision 2에서 애플리케이션 오류가 발생하여 Revision 1로 Rollback한다고 가정하자.
+
+```bash
+helm rollback payment-service 1
+```
+
+이 명령어는 Helm에서 관리하는 Kubernetes 리소스의 구성을 이전 Revision으로 되돌릴 수 있다.
+
+하지만 다음 SQL을 자동으로 실행하지는 않는다.
+
+```sql
+ALTER TABLE payments
+DROP COLUMN payment_status;
+```
+
+즉 Kubernetes 애플리케이션은 이전 버전으로 돌아갔지만 데이터베이스는 새로운 스키마를 유지할 수 있다.
+
+```mermaid
+flowchart TD
+    A["Revision 2 배포"] --> B["애플리케이션 버전 변경"]
+    A --> C["DB 스키마 변경"]
+
+    B --> D["애플리케이션 오류"]
+    D --> E["Helm Rollback"]
+
+    E --> F["애플리케이션 배포 구성 복구"]
+
+    C --> G["DB 스키마는 그대로 유지"]
+
+    F --> H["이전 애플리케이션 + 변경된 DB 스키마"]
+    G --> H
+```
+
+이러한 문제를 방지하려면 데이터베이스 스키마 변경을 이전 애플리케이션과 호환되도록 설계하는 것이 중요하다.
+
+대표적으로 Expand-Contract 방식의 마이그레이션 전략을 고려할 수 있다.
+
+예를 들어 새로운 컬럼을 추가하더라도 기존 애플리케이션이 정상적으로 동작하도록 유지한다.
+
+이후 모든 애플리케이션이 새로운 스키마를 사용하도록 전환한 후 불필요한 컬럼을 제거하는 방식이다.
+
+이러한 전략은 Helm Rollback이 발생하더라도 애플리케이션과 데이터베이스 사이의 호환성 문제를 줄이는 데 도움이 된다.
+
+---
+
+### WordPress Rollback에서 주의해야 할 스토리지 문제
+
+WordPress는 단순한 Stateless 애플리케이션이 아니다.
+
+게시글과 사용자 정보는 데이터베이스에 저장되며, 업로드 파일이나 플러그인 등의 데이터는 파일 시스템에 저장될 수 있다.
+
+따라서 WordPress의 Replica를 1개에서 3개로 증가시키는 경우 스토리지 구성을 함께 고려해야 한다.
+
+특히 Bitnami WordPress Chart에서는 여러 Replica를 사용하는 경우 `ReadWriteMany`를 지원하는 스토리지 구성이 필요하다고 안내한다.
+
+예를 들어 다음과 같은 설정을 사용할 수 있다.
+
+```yaml
+replicaCount: 3
+
+persistence:
+  enabled: true
+  accessModes:
+    - ReadWriteMany
+```
+
+이 설정은 실제 스토리지가 `ReadWriteMany`를 지원할 때 사용할 수 있다.
+
+기존 PVC가 `ReadWriteOnce`로 생성되어 있다면 단순히 Values만 변경한다고 PVC의 접근 모드가 자유롭게 변경되는 것은 아니다.
+
+따라서 기존 PVC와 스토리지 정책을 확인해야 한다.
+
+특히 Rollback을 통해 Replica를 다시 3개로 증가시키는 경우 이러한 문제가 재발할 수 있다.
+
+즉 Rollback으로 과거의 설정을 복구할 수 있다고 해서 그 설정이 현재 클러스터 환경에서도 정상적으로 동작한다고 보장되지는 않는다.
+
+---
+
+### Rollback 이전에 변경 사항 비교하기
+
+실무에서는 Rollback 대상 Revision의 설정을 확인한 후 작업을 수행하는 것이 좋다.
+
+예를 들어 현재 Revision이 4이고 Revision 1로 돌아간다고 가정하자.
+
+먼저 현재 Manifest를 저장한다.
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 4 \
+  > revision-4.yaml
+```
+
+이전 Revision의 Manifest도 저장한다.
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 1 \
+  > revision-1.yaml
+```
+
+이제 두 파일을 비교한다.
+
+```bash
+diff -u revision-4.yaml revision-1.yaml
+```
+
+출력 예시:
+
+```diff
+ spec:
+-  replicas: 3
++  replicas: 1
+```
+
+이렇게 하면 Rollback 이후 어떤 Kubernetes 설정이 변경될지 예상할 수 있다.
+
+단, Manifest에는 Secret 데이터가 포함될 수 있으므로 결과 파일을 보관하거나 공유할 때 주의해야 한다.
+
+실제 배포된 Kubernetes 리소스에는 Helm 외부에서 직접 수정한 설정이 존재할 수도 있다.
+
+따라서 중요한 Rollback에서는 Helm Manifest뿐 아니라 현재 클러스터의 실제 리소스 상태도 함께 확인해야 한다.
+
+---
+
+### Helm Diff로 Revision 비교하기
+
+Helm Diff 플러그인을 설치했다면 더 간단하게 Revision의 차이를 확인할 수 있다.
+
+예를 들어 Revision 1과 Revision 2를 비교한다.
+
+```bash
+helm diff revision my-release 1 2 \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```diff
+ spec:
+-  replicas: 1
++  replicas: 3
+```
+
+이번에는 Revision 2와 Revision 3을 비교한다.
+
+```bash
+helm diff revision my-release 2 3 \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```diff
+ spec:
+-  replicas: 3
++  replicas: 1
+```
+
+이렇게 하면 Upgrade와 Rollback 과정에서 변경된 Kubernetes Manifest를 비교할 수 있다.
+
+다만 Helm Diff는 별도 플러그인이므로 사전에 설치되어 있어야 한다.
+
+설치된 플러그인은 다음 명령어로 확인한다.
+
+```bash
+helm plugin list
+```
+
+또한 Helm Diff가 보여주는 것은 주로 Release에 저장된 Manifest의 차이이다.
+
+실제 클러스터에서 Helm 외부의 변경 작업이 발생했는지까지 모든 상황을 자동으로 판단하는 것은 아니다.
+
+---
+
+### Helm History는 모든 Revision을 영구적으로 저장할까?
+
+Helm은 Release Revision을 기록하지만 모든 이력을 영구적으로 저장한다고 보장하지 않는다.
+
+Helm에는 저장할 Release Revision의 개수를 제한하는 설정이 존재한다.
+
+대표적으로 Rollback 명령어에서는 `--history-max` 옵션을 사용할 수 있다.
+
+```bash
+helm rollback my-release 1 \
+  -n wordpress-lab \
+  --history-max 20
+```
+
+이 옵션은 해당 Rollback 작업에서 보존할 Release 이력 개수의 제한을 지정한다.
+
+Helm Rollback의 일반적인 기본 보존 제한은 10개이며, `0`을 지정하면 해당 옵션의 이력 개수 제한을 두지 않는다.
+
+반면 다음 명령어의 `--max`는 이미 저장된 이력을 화면에 최대 몇 개까지 출력할지 결정하는 옵션이다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab \
+  --max 20
+```
+
+이 두 옵션은 서로 다르다.
+
+| 옵션 | 역할 |
+|---|---|
+| `helm history --max` | 조회할 Revision 목록의 최대 개수 |
+| `helm rollback --history-max` | 작업 시 보존할 Release 이력의 최대 개수 |
+
+따라서 과거 Revision으로 Rollback하려면 먼저 해당 Revision이 Release Storage에 실제로 남아 있는지 확인해야 한다.
+
+---
+
+### Helm Rollback 이후 반드시 확인해야 할 사항
+
+Rollback 명령어가 성공했다면 다음 항목을 순서대로 확인하는 것이 좋다.
+
+#### 1. Release Revision 확인
+
+```bash
+helm list -n wordpress-lab
+```
+
+현재 Revision이 증가했는지 확인한다.
+
+#### 2. Release History 확인
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+Rollback 대상 Revision과 새롭게 생성된 Revision을 확인한다.
+
+#### 3. Values 확인
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --all \
+  -o yaml
+```
+
+현재 적용된 Values를 확인한다.
+
+#### 4. Manifest 확인
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab
+```
+
+이전 Revision의 Kubernetes Manifest가 적용되었는지 확인한다.
+
+#### 5. Deployment 상태 확인
+
+```bash
+kubectl get deployments \
+  -n wordpress-lab
+```
+
+원하는 Replica 수량이 적용되었는지 확인한다.
+
+#### 6. Pod 상태 확인
+
+```bash
+kubectl get pods \
+  -n wordpress-lab
+```
+
+Pod가 정상적으로 실행되고 Ready 상태인지 확인한다.
+
+#### 7. Pod 이벤트 확인
+
+```bash
+kubectl get events \
+  -n wordpress-lab \
+  --sort-by=.metadata.creationTimestamp
+```
+
+Pod 생성, 이미지 다운로드, 스토리지 마운트 등의 오류가 발생했는지 확인한다.
+
+#### 8. 애플리케이션 로그 확인
+
+```bash
+kubectl logs deployment/my-release-wordpress \
+  -n wordpress-lab \
+  --tail=100
+```
+
+애플리케이션 실행 과정에서 오류가 발생했는지 확인한다.
+
+실제 Deployment 이름은 Chart에 따라 달라질 수 있다.
+
+#### 9. Service 접근 확인
+
+```bash
+kubectl get services \
+  -n wordpress-lab
+```
+
+서비스의 네트워크 설정이 정상적으로 유지되고 있는지 확인한다.
+
+#### 10. 애플리케이션 기능 확인
+
+마지막으로 실제 HTTP 요청을 통해 애플리케이션이 정상적으로 동작하는지 확인해야 한다.
+
+이는 Helm이나 Kubernetes의 배포 상태만으로는 확인할 수 없는 영역이다.
+
+---
+
+### 실무에서 Helm Rollback을 활용하는 10가지 상황
+
+Helm Rollback은 다양한 운영 상황에서 활용할 수 있다.
+
+| 상황 | Rollback 활용 방법 | 추가 확인 사항 |
+|---|---|---|
+| 1. 신규 배포 후 API 오류 | 이전 애플리케이션 버전으로 복구 | API 호환성, DB 스키마 |
+| 2. Replica 증가 후 장애 | 이전 Replica 설정으로 복구 | CPU, Memory, 스토리지 |
+| 3. 환경 변수 설정 오류 | 이전 Values로 복구 | Secret, ConfigMap |
+| 4. 컨테이너 이미지 문제 | 기존 이미지 설정으로 복구 | 이미지 보존 여부 |
+| 5. Resource Limits 오류 | 이전 Resource 설정으로 복구 | OOMKilled, CPU Throttling |
+| 6. Service 설정 오류 | 이전 Service 구성으로 복구 | 네트워크 연결 |
+| 7. Ingress 변경 장애 | 이전 라우팅 설정으로 복구 | DNS, TLS, Ingress Controller |
+| 8. Chart Version 변경 문제 | 이전 Chart 구성으로 복구 | Kubernetes API 호환성 |
+| 9. 배포 정책 변경 오류 | 이전 Deployment 설정으로 복구 | Rolling Update, Probe |
+| 10. 설정 변경 범위가 예상보다 큰 경우 | 검증된 Revision으로 복구 | Manifest Diff 및 배포 이력 |
+
+이러한 상황에서 Rollback은 빠른 복구를 위한 중요한 수단이다.
+
+하지만 Rollback 가능 여부를 배포 당시에 처음 확인하는 것은 적절하지 않다.
+
+실제 운영 환경에서는 사전에 다음 사항을 준비하는 것이 좋다.
+
+**첫째, 과거 컨테이너 이미지를 일정 기간 보존해야 한다.**
+
+과거 Chart와 Manifest가 저장되어 있어도 이미지가 삭제되었다면 정상적인 복구가 어려울 수 있다.
+
+**둘째, 데이터베이스 스키마의 하위 호환성을 고려해야 한다.**
+
+이전 애플리케이션이 새로운 데이터베이스 스키마에서도 동작할 수 있도록 설계하는 것이 중요하다.
+
+**셋째, Release Revision의 보존 정책을 관리해야 한다.**
+
+필요한 이전 Revision이 이미 삭제되었다면 Helm Rollback을 사용할 수 없다.
+
+**넷째, Kubernetes 리소스의 상태와 실제 애플리케이션의 정상 동작을 구분해야 한다.**
+
+Pod가 Ready 상태여도 외부 API 연결이나 데이터 처리에서 문제가 발생할 수 있다.
+
+**다섯째, Helm에서 관리하지 않는 외부 리소스의 변경은 별도 복구 절차를 준비해야 한다.**
+
+예를 들어 데이터베이스, 메시지 큐, 외부 스토리지 등의 데이터는 Helm Rollback만으로 복구되지 않는다.
+
+이러한 사항을 사전에 준비하면 장애 발생 시 Rollback의 성공 가능성을 높일 수 있다.
+
+---
+
+### Helm Upgrade와 Rollback을 함께 사용하는 운영 전략
+
+Helm을 실무에서 사용할 때는 Upgrade와 Rollback을 독립적인 기능으로만 생각하지 않는 것이 좋다.
+
+두 기능은 하나의 배포 관리 흐름 안에서 연결된다.
+
+예를 들어 다음과 같은 배포 전략을 사용할 수 있다.
+
+```mermaid
+flowchart TD
+    A["현재 안정적인 Release"] --> B["새로운 Chart 및 Values 준비"]
+
+    B --> C["Manifest 검증"]
+    C --> D["Helm Diff 확인"]
+
+    D --> E["Helm Upgrade"]
+
+    E --> F["Kubernetes 상태 확인"]
+
+    F --> G{"애플리케이션 정상?"}
+
+    G -->|"Yes"| H["새 Revision 유지"]
+
+    G -->|"No"| I["이전 Revision 확인"]
+
+    I --> J["Helm Rollback"]
+
+    J --> K["Kubernetes 리소스 복구"]
+
+    K --> L["애플리케이션 정상 여부 재검증"]
+```
+
+이러한 방식은 단순한 명령어 실행보다 더 안정적인 배포 절차를 구성하는 데 도움이 된다.
+
+대표적인 배포 절차는 다음과 같다.
+
+| 단계 | 작업 |
+|---|---|
+| 1 | 현재 Release Revision 확인 |
+| 2 | 신규 Chart 및 Values 준비 |
+| 3 | Template Rendering 검증 |
+| 4 | Helm Diff로 변경 사항 확인 |
+| 5 | Helm Upgrade 수행 |
+| 6 | Kubernetes 리소스 상태 확인 |
+| 7 | 애플리케이션 기능 검증 |
+| 8 | 장애 발생 시 이전 Revision 확인 |
+| 9 | Helm Rollback 수행 |
+| 10 | 복구된 애플리케이션 정상 여부 검증 |
+
+특히 CI/CD 환경에서는 이러한 흐름을 자동화할 수 있다.
+
+다만 장애를 자동으로 탐지하여 Rollback하는 시스템을 구성하려면 단순히 Helm 명령어만 연결하는 것으로는 부족하다.
+
+애플리케이션의 Health Check, 오류율, 응답 시간, 외부 의존성 상태 등을 함께 고려해야 한다.
+
+예를 들어 Spring Boot 기반 결제 서비스라면 Pod가 정상적으로 실행된다는 이유만으로 배포 성공을 판단해서는 안 된다.
+
+실제 결제 요청, 구독 상태 변경, Webhook 처리 등 핵심 비즈니스 흐름이 정상적으로 동작하는지를 검증해야 한다.
+
+이러한 검증을 통과하지 못하면 이전 Release로 되돌리는 방식을 고려할 수 있다.
+
+---
+
+### Helm Rollback 전체 실습 명령어 정리
+
+지금까지의 내용을 하나의 흐름으로 정리해보자.
+
+먼저 현재 Release를 확인한다.
+
+```bash
+helm list -n wordpress-lab
+```
+
+Release 변경 이력을 확인한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+현재 Deployment의 Replica 수량을 확인한다.
+
+```bash
+kubectl get deployments \
+  -n wordpress-lab
+```
+
+Helm 4를 사용하는 경우 Revision 1로 Rollback하기 전에 Dry Run을 수행한다.
+
+```bash
+helm rollback my-release 1 \
+  -n wordpress-lab \
+  --dry-run=client
+```
+
+실제 Rollback을 실행한다.
+
+```bash
+helm rollback my-release 1 \
+  -n wordpress-lab \
+  --wait \
+  --timeout 5m
+```
+
+Rollback 이후 새로운 Revision을 확인한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+Revision 3의 Replica 설정을 확인한다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 3 \
+  --all \
+  -o yaml |
+  yq '.replicaCount'
+```
+
+출력:
+
+```text
+1
+```
+
+실제 Deployment 상태를 확인한다.
+
+```bash
+kubectl get deployments \
+  -n wordpress-lab
+```
+
+이제 다시 Revision 2로 Rollback한다.
+
+```bash
+helm rollback my-release 2 \
+  -n wordpress-lab
+```
+
+새로운 Revision을 확인한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+Revision 4의 Replica 설정을 확인한다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 4 \
+  --all \
+  -o yaml |
+  yq '.replicaCount'
+```
+
+출력:
+
+```text
+3
+```
+
+필요하다면 Revision별 Manifest를 비교한다.
+
+```bash
+helm diff revision my-release 3 4 \
+  -n wordpress-lab
+```
+
+최종적으로 Kubernetes Pod 상태를 확인한다.
+
+```bash
+kubectl get pods \
+  -n wordpress-lab
+```
+
+이렇게 하면 Install, Upgrade, Rollback을 통해 Release Revision이 어떻게 변경되는지 확인할 수 있다.
+
+---
+
+### 정리
+
+Helm Rollback은 이미 설치된 Release를 이전 Revision의 배포 구성으로 되돌리기 위한 기능이다.
+
+Helm은 Install과 Upgrade를 수행하면서 Release Revision을 관리한다.
+
+각 Revision에는 배포에 사용한 Chart, Values, Manifest 등의 정보가 저장된다.
+
+이러한 정보를 이용하여 Helm은 특정 Revision의 Kubernetes 리소스 구성을 복구할 수 있다.
+
+기본적인 Rollback 명령어는 다음과 같다.
+
+```bash
+helm rollback <RELEASE_NAME> <REVISION>
+```
+
+예를 들어 `my-release`를 Revision 1로 되돌리려면 다음과 같이 작성한다.
+
+```bash
+helm rollback my-release 1 \
+  -n wordpress-lab
+```
+
+여기서 중요한 점은 Rollback을 수행하더라도 Revision 번호가 이전 값으로 감소하지 않는다는 것이다.
+
+예를 들어 다음과 같은 변경 이력이 있다고 가정하자.
+
+| Revision | 작업 | Replica |
+|---|---|---:|
+| 1 | Install | 1 |
+| 2 | Upgrade | 3 |
+| 3 | Rollback to 1 | 1 |
+| 4 | Rollback to 2 | 3 |
+
+Revision 3은 Revision 1의 배포 구성을 기반으로 생성된다.
+
+Revision 4는 Revision 2의 배포 구성을 기반으로 생성된다.
+
+하지만 각 Revision은 새로운 변경 이력으로 관리된다.
+
+이러한 방식으로 Helm은 배포 변경 이력을 유지하면서 과거 설정을 재사용할 수 있다.
+
+Helm의 Release 정보는 기본적으로 Kubernetes Secret에 저장된다.
+
+일반적인 Secret 이름은 다음과 같은 형태이다.
+
+```text
+sh.helm.release.v1.<release-name>.v<revision>
+```
+
+이러한 Release Storage를 기반으로 과거 Revision의 정보를 확인할 수 있다.
+
+다음 명령어는 Release의 변경 이력을 조회한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+특정 Revision의 Values를 확인하려면 다음 명령어를 사용한다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 1 \
+  --all
+```
+
+특정 Revision의 Manifest는 다음 명령어로 확인할 수 있다.
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab \
+  --revision 1
+```
+
+이러한 명령어를 조합하면 Rollback이 어떤 설정을 복구했는지 분석할 수 있다.
+
+이번에 사용한 주요 명령어를 다시 정리하면 다음과 같다.
+
+| 명령어 | 역할 |
+|---|---|
+| `helm rollback` | 특정 Revision으로 Rollback |
+| `helm rollback --dry-run` | Rollback 모의 실행 |
+| `helm rollback --wait` | 리소스 준비 상태 확인 |
+| `helm rollback --timeout` | 작업 제한 시간 설정 |
+| `helm history` | Release Revision 이력 조회 |
+| `helm history --show-rollback-revision` | Rollback 대상 Revision 확인 |
+| `helm list` | 설치된 Release 조회 |
+| `helm get values` | Release 사용자 설정 조회 |
+| `helm get values --all` | 기본값을 포함한 Values 조회 |
+| `helm get values --revision` | 특정 Revision의 Values 조회 |
+| `helm get manifest` | Release Manifest 조회 |
+| `helm diff revision` | 두 Revision의 Manifest 비교 |
+| `kubectl get deployments` | Deployment 상태 확인 |
+| `kubectl get pods` | Pod 상태 확인 |
+| `kubectl get secrets` | Release Storage 확인 |
+
+다만 Rollback이 항상 모든 환경에서 성공하는 것은 아니다.
+
+과거 Revision에 사용된 컨테이너 이미지가 삭제되었거나, 스토리지 설정이 변경되었거나, Kubernetes API에서 변경을 허용하지 않는 필드가 존재한다면 Rollback이 실패할 수 있다.
+
+또한 데이터베이스의 스키마나 외부 시스템에 저장된 데이터는 Helm Rollback만으로 복구되지 않는다.
+
+따라서 운영 환경에서는 과거 이미지 보존 정책, Release Revision 보존 정책, 데이터베이스 마이그레이션 전략, 애플리케이션 검증 절차를 함께 구성하는 것이 중요하다.
+
+결국 Helm Rollback의 가장 중요한 가치는 단순히 이전 설정으로 돌아갈 수 있다는 사실만이 아니다.
+
+**변경된 배포 설정을 Revision 단위로 추적하고, 문제가 발생했을 때 검증된 이전 구성을 다시 적용할 수 있도록 지원한다는 점**이다.
+
+이를 통해 Kubernetes 애플리케이션의 배포 이력을 체계적으로 관리하고 장애 발생 시 복구 절차를 더욱 일관되게 수행할 수 있다.
+
+#### 한 줄 요약
+
+> Helm Rollback은 이전 Release Revision에 저장된 Chart와 Kubernetes 리소스 구성을 다시 적용하는 기능이다. Rollback을 실행하면 과거 Revision의 설정을 기반으로 새로운 Revision이 생성되며, Helm은 이 변경 이력을 기본적으로 Kubernetes Secret에 저장하여 추적하고 관리한다.
