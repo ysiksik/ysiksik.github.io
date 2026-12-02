@@ -6206,3 +6206,8408 @@ FixedLengthTokenizer는 토큰화된 데이터를 FieldSet으로 반환합니다
 #### 한 줄 요약
 
 **FixedLengthTokenizer는 Range에 정의된 고정된 문자 위치를 기준으로 문자열을 분리하여 FieldSet으로 변환하며, FlatFileItemReaderBuilder와 FieldSetMapper를 이용하여 고정 길이 파일을 Java 객체로 매핑할 수 있도록 지원하는 Spring Batch의 핵심 Tokenizer 구현체입니다.**
+
+## FlatFlieItemReader - Exception Handling
+
+
+### Spring Batch LineTokenizer의 예외 처리와 strict 설정의 동작 원리
+
+Spring Batch는 CSV, TXT와 같은 파일을 읽고 Java 객체로 변환하기 위해 `FlatFileItemReader`를 제공합니다.
+
+FlatFileItemReader는 파일에서 읽은 문자열을 `LineMapper`에 전달하고, LineMapper는 `LineTokenizer`와 `FieldSetMapper`를 이용하여 문자열을 Java 객체로 변환합니다.
+
+이 과정에서 중요한 것은 **입력 파일의 데이터가 항상 올바른 형식으로 전달된다고 보장할 수 없다는 점**입니다.
+
+예를 들어 CSV 파일에서 세 개의 컬럼을 예상했지만 실제로는 두 개의 컬럼만 존재할 수 있습니다.
+
+```csv
+name,age,year
+user1,30,2001
+user2,29
+user3,28,2003
+```
+
+또는 고정 길이 파일에서 각 필드의 길이를 합산하면 11자여야 하지만 실제 데이터는 12자로 전달될 수 있습니다.
+
+```text
+정상 데이터: user1197448
+잘못된 데이터: user1197448X
+```
+
+이러한 데이터가 전달되면 Spring Batch는 입력 문자열이 정의된 형식과 일치하는지 검증합니다.
+
+그리고 검증에 실패하면 해당 오류에 맞는 예외를 발생시킵니다.
+
+대표적인 예외는 다음과 같습니다.
+
+- `IncorrectTokenCountException`
+- `IncorrectLineLengthException`
+- `FlatFileFormatException`
+- `FlatFileParseException`
+
+Spring Batch는 이러한 예외를 이용하여 어느 단계에서 어떤 오류가 발생했는지 구분할 수 있도록 지원합니다.
+
+또한 `LineTokenizer`의 `strict` 속성을 이용하면 일부 형식 검증을 완화할 수 있습니다.
+
+하지만 여기서 주의할 점이 있습니다.
+
+**`strict(false)`를 설정하는 것은 잘못된 데이터를 건너뛰거나 모든 파싱 오류를 무시한다는 의미가 아닙니다.**
+
+검증을 완화한 결과 일부 데이터가 잘리거나 비어 있는 상태로 다음 단계에 전달될 수 있기 때문입니다.
+
+이번에는 LineTokenizer의 예외 계층부터 각 예외의 발생 조건, strict 설정에 따른 실제 동작, FlatFileItemReader의 예외 전달 구조, 실무에서의 예외 처리 전략까지 자세히 살펴보겠습니다.
+
+---
+
+### 개념
+
+#### LineTokenizer란?
+
+`LineTokenizer`는 하나의 문자열을 일정한 규칙에 따라 분리하여 `FieldSet`으로 변환하는 인터페이스입니다.
+
+Spring Batch에서는 대표적으로 두 가지 Tokenizer를 사용합니다.
+
+| 구현체 | 처리 기준 | 대표적인 파일 형식 |
+|---|---|---|
+| `DelimitedLineTokenizer` | 구분자 | CSV, TSV |
+| `FixedLengthTokenizer` | 고정 길이 | 고정 길이 TXT, 금융 전문 |
+
+예를 들어 DelimitedLineTokenizer는 다음 데이터를 쉼표 기준으로 분리합니다.
+
+```text
+user1,30,2001
+```
+
+```text
+원본 문자열
+
+"user1,30,2001"
+       │
+       ▼
+DelimitedLineTokenizer
+       │
+       ▼
+FieldSet
+
+[0] = "user1"
+[1] = "30"
+[2] = "2001"
+```
+
+반면 FixedLengthTokenizer는 다음 데이터를 미리 정의한 문자 위치를 기준으로 분리합니다.
+
+```text
+user1197448
+```
+
+```text
+원본 문자열
+
+"user1197448"
+       │
+       ▼
+FixedLengthTokenizer
+       │
+       ▼
+FieldSet
+
+[0] = "user1"
+[1] = "1974"
+[2] = "48"
+```
+
+두 Tokenizer는 데이터를 분리하는 방법은 다르지만 최종적으로 FieldSet을 반환한다는 공통점을 가집니다.
+
+그러나 입력 문자열이 예상한 규칙과 다르다면 문제가 발생할 수 있습니다.
+
+이러한 상황을 처리하기 위해 Spring Batch는 예외 계층과 strict 설정을 제공합니다.
+
+---
+
+### 왜 LineTokenizer의 예외 처리가 필요한가?
+
+#### 1. 잘못된 데이터가 객체로 변환되는 것을 방지하기 위해
+
+다음 CSV 데이터를 살펴보겠습니다.
+
+```csv
+user1,30,2001
+```
+
+각 필드는 다음과 같은 의미를 가집니다.
+
+| 컬럼 | 값 |
+|---|---|
+| name | user1 |
+| age | 30 |
+| year | 2001 |
+
+그런데 다음과 같은 데이터가 들어왔다고 가정하겠습니다.
+
+```csv
+user1,30
+```
+
+year 컬럼이 누락되었습니다.
+
+만약 이러한 데이터가 검증 없이 처리된다면 year 필드는 비어 있는 상태로 Java 객체에 매핑될 수 있습니다.
+
+이후 비즈니스 로직에서 year가 존재한다고 가정하고 처리하면 오류가 발생할 수 있습니다.
+
+따라서 객체를 생성하기 전에 파일 형식을 검증하는 것이 중요합니다.
+
+#### 2. 오류 원인을 구체적으로 구분하기 위해
+
+파일 처리 중 오류가 발생했다고 해서 모든 오류의 원인이 동일한 것은 아닙니다.
+
+예를 들어 다음과 같은 상황이 존재합니다.
+
+| 오류 상황 | 주요 원인 |
+|---|---|
+| CSV 컬럼 개수 불일치 | 구분자 기반 파일 형식 오류 |
+| 고정 길이 데이터의 길이 불일치 | 고정 길이 파일 형식 오류 |
+| 숫자 컬럼에 문자열 입력 | 데이터 타입 변환 오류 |
+| 파일 자체가 존재하지 않음 | 파일 리소스 오류 |
+| 필수 필드가 비어 있음 | 데이터 유효성 오류 |
+
+각 오류는 발생 위치와 처리 방법이 다릅니다.
+
+따라서 오류를 구분할 수 있는 예외 계층이 필요합니다.
+
+#### 3. 예외 발생 시 처리 정책을 선택하기 위해
+
+실무에서는 잘못된 데이터가 발생했을 때 반드시 전체 배치를 중단해야 하는 것은 아닙니다.
+
+업무 성격에 따라 다음과 같은 처리 정책을 선택할 수 있습니다.
+
+| 처리 정책 | 설명 |
+|---|---|
+| Fail | 예외를 발생시키고 Step을 실패 처리 |
+| Skip | 잘못된 레코드만 제외하고 나머지 처리 |
+| Retry | 일시적인 오류라면 재시도 |
+| Validation | 허용 가능한 데이터인지 별도로 검증 |
+| Reject | 잘못된 데이터를 별도 저장소에 기록 |
+
+예를 들어 단순 통계 파일이라면 일부 잘못된 데이터를 Skip할 수 있습니다.
+
+하지만 결제 정산 파일에서 거래 금액이 누락되었다면 전체 파일을 실패 처리하는 것이 적절할 수 있습니다.
+
+따라서 파일 형식 오류를 어떻게 처리할 것인지 명확한 정책이 필요합니다.
+
+---
+
+### Spring Batch의 파일 처리 예외 계층
+
+Spring Batch는 파일 읽기와 토큰화 과정에서 발생하는 오류를 표현하기 위해 여러 예외를 제공합니다.
+
+여기서 중요한 것은 **FlatFileParseException과 FlatFileFormatException이 직접적인 상속 관계가 아니라는 점**입니다.
+
+두 예외는 서로 다른 역할을 담당합니다.
+
+#### 예외 계층 구조
+
+```mermaid
+classDiagram
+    class RuntimeException
+
+    class ItemReaderException
+    class ParseException
+    class FlatFileParseException
+
+    class FlatFileFormatException
+    class IncorrectTokenCountException
+    class IncorrectLineLengthException
+
+    RuntimeException <|-- ItemReaderException
+    ItemReaderException <|-- ParseException
+    ParseException <|-- FlatFileParseException
+
+    RuntimeException <|-- FlatFileFormatException
+    FlatFileFormatException <|-- IncorrectTokenCountException
+    FlatFileFormatException <|-- IncorrectLineLengthException
+```
+
+예외 계층은 크게 두 부분으로 구분됩니다.
+
+첫 번째는 파일을 읽고 객체로 변환하는 과정에서 발생하는 오류를 표현하는 예외입니다.
+
+```text
+RuntimeException
+       │
+       ▼
+ItemReaderException
+       │
+       ▼
+ParseException
+       │
+       ▼
+FlatFileParseException
+```
+
+두 번째는 Tokenizer의 문자열 분석 과정에서 발생하는 오류를 표현하는 예외입니다.
+
+```text
+RuntimeException
+       │
+       ▼
+FlatFileFormatException
+       │
+       ├── IncorrectTokenCountException
+       │
+       └── IncorrectLineLengthException
+```
+
+이렇게 두 예외 계층은 서로 다른 역할을 담당합니다.
+
+#### 예외별 역할
+
+| 예외 | 역할 |
+|---|---|
+| `ItemReaderException` | ItemReader 처리 과정에서 발생하는 예외의 상위 유형 |
+| `ParseException` | 입력 데이터를 해석하는 과정의 오류 |
+| `FlatFileParseException` | FlatFileItemReader의 레코드 매핑 오류 |
+| `FlatFileFormatException` | 문자열 토큰화 과정의 형식 오류 |
+| `IncorrectTokenCountException` | 예상 토큰 개수와 실제 토큰 개수 불일치 |
+| `IncorrectLineLengthException` | 예상 문자열 길이와 실제 길이 불일치 |
+
+각 예외를 자세히 살펴보겠습니다.
+
+---
+
+### ItemReaderException
+
+`ItemReaderException`은 ItemReader 처리 과정에서 발생하는 오류를 표현하는 상위 예외입니다.
+
+ItemReader는 파일, 데이터베이스 등 다양한 데이터 소스에서 데이터를 읽습니다.
+
+따라서 데이터를 읽는 과정에서는 여러 오류가 발생할 수 있습니다.
+
+예를 들어 다음과 같은 상황입니다.
+
+```text
+ItemReader
+    │
+    ├── 파일 읽기 오류
+    │
+    ├── 데이터 파싱 오류
+    │
+    └── 리소스 접근 오류
+```
+
+다만 모든 오류가 반드시 ItemReaderException 계열로 변환되는 것은 아닙니다.
+
+어떤 예외가 외부로 전달되는지는 해당 ItemReader 구현체와 예외가 발생한 위치에 따라 달라집니다.
+
+FlatFileItemReader에서는 파싱 오류를 표현하기 위해 `FlatFileParseException`을 사용합니다.
+
+---
+
+### FlatFileParseException
+
+#### 기본 개념
+
+`FlatFileParseException`은 FlatFileItemReader가 파일의 레코드를 Java 객체로 매핑하는 과정에서 발생한 오류를 표현하는 예외입니다.
+
+예를 들어 다음 CSV 파일이 있다고 가정하겠습니다.
+
+```csv
+name,age,year
+user1,30,2001
+user2,ABC,2002
+```
+
+age 필드는 정수여야 하지만 `ABC`라는 문자열이 존재합니다.
+
+FieldSetMapper에서 다음 코드를 실행하면 예외가 발생할 수 있습니다.
+
+```java
+int age = fieldSet.readInt("age");
+```
+
+이러한 매핑 오류가 FlatFileItemReader까지 전달되면 해당 Reader는 원본 레코드와 줄 번호를 포함하는 `FlatFileParseException`으로 감싸서 전달할 수 있습니다.
+
+#### FlatFileParseException의 주요 특징
+
+FlatFileParseException은 다음 정보를 제공합니다.
+
+| 메서드 | 설명 |
+|---|---|
+| `getInput()` | 오류가 발생한 원본 입력 문자열 |
+| `getLineNumber()` | 오류가 발생한 파일의 줄 번호 |
+| `getCause()` | 오류의 원인이 된 예외 |
+
+예를 들어 다음과 같이 처리할 수 있습니다.
+
+```java
+try {
+    reader.read();
+} catch (FlatFileParseException e) {
+
+    System.out.println(
+            "오류 라인: " + e.getLineNumber()
+    );
+
+    System.out.println(
+            "원본 데이터: " + e.getInput()
+    );
+
+    System.out.println(
+            "원인: " + e.getCause()
+    );
+}
+```
+
+이렇게 하면 파일의 어느 위치에서 어떤 오류가 발생했는지 확인할 수 있습니다.
+
+단, 실제 운영 환경에서는 개인정보나 금융 정보가 포함된 원본 데이터를 로그에 그대로 출력하지 않도록 주의해야 합니다.
+
+---
+
+### FlatFileFormatException
+
+#### 기본 개념
+
+`FlatFileFormatException`은 문자열을 토큰화하는 과정에서 형식 오류가 발생했음을 나타내는 예외입니다.
+
+주로 LineTokenizer의 하위 구현체에서 사용됩니다.
+
+대표적인 하위 예외는 다음과 같습니다.
+
+```text
+FlatFileFormatException
+       │
+       ├── IncorrectTokenCountException
+       │
+       └── IncorrectLineLengthException
+```
+
+두 예외는 각각 다른 형식 오류를 표현합니다.
+
+IncorrectTokenCountException은 토큰의 개수가 예상과 다른 경우 발생합니다.
+
+IncorrectLineLengthException은 고정 길이 파일의 문자열 길이가 예상과 다른 경우 발생합니다.
+
+중요한 점은 두 예외 모두 Tokenizer에서 직접 발생할 수 있다는 것입니다.
+
+하지만 FlatFileItemReader를 통해 파일을 읽는 경우에는 이러한 예외가 `FlatFileParseException`의 원인 예외로 포함될 수 있습니다.
+
+따라서 예외를 처리할 때는 직접 Tokenizer를 호출한 상황과 FlatFileItemReader를 통해 호출한 상황을 구분해야 합니다.
+
+---
+
+### IncorrectTokenCountException
+
+#### 기본 개념
+
+`IncorrectTokenCountException`은 DelimitedLineTokenizer에서 설정한 필드 개수와 실제 토큰화한 필드 개수가 일치하지 않을 때 발생하는 예외입니다.
+
+예를 들어 다음과 같은 Tokenizer를 설정했다고 가정하겠습니다.
+
+```java
+DelimitedLineTokenizer tokenizer =
+        new DelimitedLineTokenizer();
+
+tokenizer.setNames(
+        "name",
+        "age",
+        "year",
+        "gender"
+);
+```
+
+여기서는 총 네 개의 필드를 예상하고 있습니다.
+
+```text
+예상 필드
+
+name
+age
+year
+gender
+
+총 4개
+```
+
+그런데 실제 입력 데이터는 다음과 같습니다.
+
+```text
+user1,30,2001
+```
+
+쉼표를 기준으로 분리하면 총 세 개의 토큰이 생성됩니다.
+
+```text
+실제 토큰
+
+[0] = "user1"
+[1] = "30"
+[2] = "2001"
+
+총 3개
+```
+
+따라서 예상 토큰 개수와 실제 토큰 개수가 일치하지 않습니다.
+
+```text
+예상 토큰 개수: 4
+
+실제 토큰 개수: 3
+
+        │
+        ▼
+IncorrectTokenCountException
+```
+
+#### 예제 코드
+
+```java
+import org.springframework.batch.infrastructure.item.file.transform.DelimitedLineTokenizer;
+import org.springframework.batch.infrastructure.item.file.transform.IncorrectTokenCountException;
+
+public class DelimitedTokenizerExample {
+
+    public static void main(String[] args) {
+
+        DelimitedLineTokenizer tokenizer =
+                new DelimitedLineTokenizer();
+
+        tokenizer.setNames(
+                "name",
+                "age",
+                "year",
+                "gender"
+        );
+
+        try {
+
+            tokenizer.tokenize(
+                    "user1,30,2001"
+            );
+
+        } catch (IncorrectTokenCountException e) {
+
+            System.out.println(
+                    "예상 토큰 개수: " + e.getExpectedCount()
+            );
+
+            System.out.println(
+                    "실제 토큰 개수: " + e.getActualCount()
+            );
+        }
+    }
+}
+```
+
+#### 실행 결과
+
+```text
+예상 토큰 개수: 4
+
+실제 토큰 개수: 3
+```
+
+이처럼 IncorrectTokenCountException을 이용하면 어떤 컬럼 개수 불일치가 발생했는지 구체적으로 확인할 수 있습니다.
+
+#### 예상보다 토큰이 많은 경우
+
+반대로 다음과 같은 입력이 들어올 수도 있습니다.
+
+```text
+user1,30,2001,M,EXTRA
+```
+
+예상 토큰 개수는 4개이지만 실제 토큰 개수는 5개입니다.
+
+이러한 경우에도 strict가 true라면 IncorrectTokenCountException이 발생할 수 있습니다.
+
+즉, 예상보다 토큰이 적거나 많은 경우 모두 검증 대상입니다.
+
+---
+
+### IncorrectLineLengthException
+
+#### 기본 개념
+
+`IncorrectLineLengthException`은 FixedLengthTokenizer에서 설정한 문자열 길이와 실제 입력 문자열의 길이가 일치하지 않을 때 발생하는 예외입니다.
+
+예를 들어 다음과 같이 Range를 설정했다고 가정하겠습니다.
+
+```java
+FixedLengthTokenizer tokenizer =
+        new FixedLengthTokenizer();
+
+tokenizer.setColumns(
+        new Range(1, 5),
+        new Range(6, 10),
+        new Range(11, 15)
+);
+```
+
+각 Range의 길이는 다음과 같습니다.
+
+| Range | 길이 |
+|---|---:|
+| 1~5 | 5 |
+| 6~10 | 5 |
+| 11~15 | 5 |
+| 전체 | 15 |
+
+따라서 일반적인 고정 종료 범위에서는 전체 문자열 길이가 15자여야 합니다.
+
+하지만 다음과 같은 입력이 전달되었다고 가정하겠습니다.
+
+```text
+12345
+```
+
+실제 문자열 길이는 5자입니다.
+
+```text
+예상 길이: 15
+
+실제 길이: 5
+
+        │
+        ▼
+IncorrectLineLengthException
+```
+
+#### 예제 코드
+
+```java
+import org.springframework.batch.infrastructure.item.file.transform.FixedLengthTokenizer;
+import org.springframework.batch.infrastructure.item.file.transform.IncorrectLineLengthException;
+import org.springframework.batch.infrastructure.item.file.transform.Range;
+
+public class FixedLengthTokenizerExample {
+
+    public static void main(String[] args) {
+
+        FixedLengthTokenizer tokenizer =
+                new FixedLengthTokenizer();
+
+        tokenizer.setColumns(
+                new Range(1, 5),
+                new Range(6, 10),
+                new Range(11, 15)
+        );
+
+        try {
+
+            tokenizer.tokenize("12345");
+
+        } catch (IncorrectLineLengthException e) {
+
+            System.out.println(
+                    "예상 길이: " + e.getExpectedLength()
+            );
+
+            System.out.println(
+                    "실제 길이: " + e.getActualLength()
+            );
+        }
+    }
+}
+```
+
+#### 실행 결과
+
+```text
+예상 길이: 15
+
+실제 길이: 5
+```
+
+IncorrectLineLengthException은 실제 데이터가 예상보다 짧은 경우뿐 아니라 더 긴 경우에도 발생할 수 있습니다.
+
+예를 들어 예상 길이가 11자인데 실제 문자열 길이가 12자라면 길이 불일치 예외가 발생할 수 있습니다.
+
+---
+
+### strict 설정의 개념
+
+#### strict란?
+
+`strict`는 LineTokenizer가 입력 데이터의 형식 검증을 엄격하게 수행할지 결정하는 속성입니다.
+
+기본값은 `true`입니다.
+
+```java
+tokenizer.setStrict(true);
+```
+
+strict가 true라면 예상한 형식과 다른 데이터가 전달되었을 때 예외를 발생시킬 수 있습니다.
+
+반면 false로 설정하면 일부 형식 불일치를 허용합니다.
+
+```java
+tokenizer.setStrict(false);
+```
+
+여기서 중요한 점은 다음과 같습니다.
+
+**strict가 false라고 해서 모든 오류를 무시하는 것은 아닙니다.**
+
+Tokenizer가 수행하는 형식 검증만 완화하는 것이며, 이후 FieldSetMapper에서 발생하는 타입 변환 오류나 비즈니스 검증 오류까지 자동으로 무시하지는 않습니다.
+
+#### strict 설정 비교
+
+| 구분 | strict(true) | strict(false) |
+|---|---|---|
+| 기본값 | 기본 설정 | 직접 지정 |
+| 토큰 개수 검증 | 엄격하게 수행 | 일부 불일치 허용 |
+| 문자열 길이 검증 | 엄격하게 수행 | 일부 불일치 허용 |
+| 부족한 필드 | 예외 발생 가능 | 빈 값으로 보완 가능 |
+| 초과한 필드 | 예외 발생 가능 | 초과 데이터 제외 가능 |
+| 타입 변환 오류 | 발생 가능 | 발생 가능 |
+| 데이터 정합성 | 형식 오류를 조기에 발견 | 추가 검증 필요 |
+
+이 차이를 실제 예제로 확인하겠습니다.
+
+---
+
+### 예제 1. FixedLengthTokenizer의 strict(true)
+
+먼저 엄격한 검증을 적용하겠습니다.
+
+#### 입력 데이터
+
+```text
+ABCDE
+```
+
+#### 예상 범위
+
+```java
+new Range(1, 5);
+
+new Range(6, 10);
+```
+
+예상 문자열 길이는 10자입니다.
+
+하지만 실제 입력은 5자입니다.
+
+#### 테스트 코드
+
+```java
+import org.junit.jupiter.api.Test;
+
+import org.springframework.batch.infrastructure.item.file.transform.FixedLengthTokenizer;
+import org.springframework.batch.infrastructure.item.file.transform.IncorrectLineLengthException;
+import org.springframework.batch.infrastructure.item.file.transform.Range;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+class FixedLengthTokenizerStrictTest {
+
+    @Test
+    void strict가_true이면_길이_불일치_예외가_발생한다() {
+
+        FixedLengthTokenizer tokenizer =
+                new FixedLengthTokenizer();
+
+        tokenizer.setColumns(
+                new Range(1, 5),
+                new Range(6, 10)
+        );
+
+        tokenizer.setStrict(true);
+
+        IncorrectLineLengthException exception =
+                assertThrows(
+                        IncorrectLineLengthException.class,
+                        () -> tokenizer.tokenize("ABCDE")
+                );
+
+        assertEquals(
+                10,
+                exception.getExpectedLength()
+        );
+
+        assertEquals(
+                5,
+                exception.getActualLength()
+        );
+    }
+}
+```
+
+이 테스트는 예상 길이와 실제 길이가 일치하지 않을 때 IncorrectLineLengthException이 발생하는지 확인합니다.
+
+strict가 true이므로 길이 검증이 수행됩니다.
+
+```text
+입력 데이터: ABCDE
+
+설정된 Range:
+1~5
+6~10
+
+예상 길이: 10
+실제 길이: 5
+
+        │
+        ▼
+IncorrectLineLengthException
+```
+
+이처럼 strict가 true라면 잘못된 길이의 레코드를 조기에 발견할 수 있습니다.
+
+---
+
+### 예제 2. FixedLengthTokenizer의 strict(false)
+
+이번에는 동일한 조건에서 strict를 false로 설정하겠습니다.
+
+#### 테스트 코드
+
+```java
+import org.junit.jupiter.api.Test;
+
+import org.springframework.batch.infrastructure.item.file.transform.FieldSet;
+import org.springframework.batch.infrastructure.item.file.transform.FixedLengthTokenizer;
+import org.springframework.batch.infrastructure.item.file.transform.Range;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class FixedLengthTokenizerNonStrictTest {
+
+    @Test
+    void strict가_false이면_부족한_필드를_빈_문자열로_처리한다() {
+
+        FixedLengthTokenizer tokenizer =
+                new FixedLengthTokenizer();
+
+        tokenizer.setColumns(
+                new Range(1, 5),
+                new Range(6, 10)
+        );
+
+        tokenizer.setNames(
+                "first",
+                "second"
+        );
+
+        tokenizer.setStrict(false);
+
+        FieldSet fieldSet =
+                tokenizer.tokenize("ABCDE");
+
+        assertEquals(
+                "ABCDE",
+                fieldSet.readString("first")
+        );
+
+        assertEquals(
+                "",
+                fieldSet.readString("second")
+        );
+    }
+}
+```
+
+#### 처리 결과
+
+```text
+입력 데이터
+
+ABCDE
+
+       │
+       ▼
+FixedLengthTokenizer
+
+strict(false)
+
+       │
+       ▼
+FieldSet
+
+first  = "ABCDE"
+
+second = ""
+```
+
+입력 데이터는 5자뿐입니다.
+
+첫 번째 Range는 1~5이므로 정상적으로 데이터를 추출합니다.
+
+하지만 두 번째 Range는 6~10이므로 해당 위치에 데이터가 존재하지 않습니다.
+
+strict가 false이므로 길이 불일치 예외를 발생시키지 않고 두 번째 필드를 빈 문자열로 처리할 수 있습니다.
+
+여기서 중요한 것은 **빈 필드가 Java의 null로 반환되는 것이 아니라 빈 문자열로 표현될 수 있다는 점**입니다.
+
+따라서 이후 매핑 로직에서 해당 필드를 어떻게 처리할 것인지 별도로 정의해야 합니다.
+
+---
+
+### 예제 3. 예상보다 긴 문자열이 전달된 경우
+
+이번에는 예상한 문자열 길이보다 실제 문자열이 긴 상황을 살펴보겠습니다.
+
+#### 예상 범위
+
+```java
+new Range(1, 5);
+
+new Range(6, 10);
+```
+
+전체 예상 길이는 10자입니다.
+
+하지만 입력 데이터는 다음과 같습니다.
+
+```text
+ABCDE12345XYZ
+```
+
+문자열 길이는 13자입니다.
+
+#### strict(true)
+
+strict가 true라면 길이 불일치 예외가 발생할 수 있습니다.
+
+```text
+예상 길이: 10
+
+실제 길이: 13
+
+        │
+        ▼
+IncorrectLineLengthException
+```
+
+#### strict(false)
+
+strict를 false로 설정하면 초과한 문자열을 무시하고 설정된 범위만 읽을 수 있습니다.
+
+```java
+FixedLengthTokenizer tokenizer =
+        new FixedLengthTokenizer();
+
+tokenizer.setColumns(
+        new Range(1, 5),
+        new Range(6, 10)
+);
+
+tokenizer.setNames(
+        "first",
+        "second"
+);
+
+tokenizer.setStrict(false);
+
+FieldSet fieldSet =
+        tokenizer.tokenize("ABCDE12345XYZ");
+```
+
+결과는 다음과 같습니다.
+
+```text
+first  = "ABCDE"
+
+second = "12345"
+```
+
+마지막의 `XYZ`는 지정된 Range에 포함되지 않으므로 추출되지 않습니다.
+
+즉, **strict(false)는 데이터가 올바른 형식인지 보장하는 설정이 아니라 형식 불일치를 허용하는 설정**입니다.
+
+예상하지 못한 데이터가 잘려 나갈 수 있으므로 중요한 업무에서는 주의해야 합니다.
+
+---
+
+### 예제 4. DelimitedLineTokenizer의 strict(false)
+
+지금까지는 FixedLengthTokenizer를 중심으로 살펴보았습니다.
+
+하지만 DelimitedLineTokenizer도 strict 설정을 지원합니다.
+
+DelimitedLineTokenizer에서는 주로 토큰 개수 불일치를 처리하는 데 사용합니다.
+
+#### 예상 컬럼
+
+```java
+tokenizer.setNames(
+        "name",
+        "age",
+        "year"
+);
+```
+
+예상 컬럼 개수는 3개입니다.
+
+#### 실제 입력
+
+```text
+user1,30
+```
+
+실제 토큰 개수는 2개입니다.
+
+strict가 true라면 IncorrectTokenCountException이 발생할 수 있습니다.
+
+반면 strict가 false라면 부족한 필드를 빈 문자열로 보완할 수 있습니다.
+
+#### 테스트 코드
+
+```java
+import org.junit.jupiter.api.Test;
+
+import org.springframework.batch.infrastructure.item.file.transform.DelimitedLineTokenizer;
+import org.springframework.batch.infrastructure.item.file.transform.FieldSet;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class DelimitedTokenizerStrictTest {
+
+    @Test
+    void strict가_false이면_부족한_컬럼을_허용한다() {
+
+        DelimitedLineTokenizer tokenizer =
+                new DelimitedLineTokenizer();
+
+        tokenizer.setNames(
+                "name",
+                "age",
+                "year"
+        );
+
+        tokenizer.setStrict(false);
+
+        FieldSet fieldSet =
+                tokenizer.tokenize("user1,30");
+
+        assertEquals(
+                "user1",
+                fieldSet.readString("name")
+        );
+
+        assertEquals(
+                30,
+                fieldSet.readInt("age")
+        );
+
+        assertEquals(
+                "",
+                fieldSet.readString("year")
+        );
+    }
+}
+```
+
+#### 실행 결과
+
+```text
+name = "user1"
+
+age  = 30
+
+year = ""
+```
+
+이처럼 부족한 컬럼이 빈 문자열로 채워질 수 있습니다.
+
+반대로 예상보다 컬럼이 많은 경우에는 초과한 토큰이 제외될 수 있습니다.
+
+예를 들어 다음과 같은 입력입니다.
+
+```text
+user1,30,2001,EXTRA
+```
+
+strict가 false라면 설정한 세 개의 필드만 사용하고 초과한 값은 제외할 수 있습니다.
+
+하지만 이런 상황에서는 중요한 데이터가 누락될 가능성이 있으므로 추가적인 검증이 필요합니다.
+
+---
+
+### strict(false)로 해결할 수 없는 오류
+
+strict를 false로 설정하면 일부 토큰화 형식 오류를 허용할 수 있습니다.
+
+그러나 모든 오류가 해결되는 것은 아닙니다.
+
+#### 1. 타입 변환 오류
+
+다음과 같은 CSV 데이터가 있다고 가정하겠습니다.
+
+```csv
+user1,ABC,2001
+```
+
+세 개의 컬럼이 존재하므로 토큰 개수 자체에는 문제가 없습니다.
+
+따라서 DelimitedLineTokenizer의 검증을 통과할 수 있습니다.
+
+하지만 FieldSetMapper에서 다음 코드를 실행하면 오류가 발생할 수 있습니다.
+
+```java
+int age = fieldSet.readInt("age");
+```
+
+age 필드에는 `ABC`라는 문자열이 존재하기 때문입니다.
+
+Tokenizer의 strict가 false이더라도 이 문자열을 정수로 변환할 수는 없습니다.
+
+#### 2. 필수 필드 누락
+
+다음과 같은 데이터가 있다고 가정하겠습니다.
+
+```csv
+user1,30,
+```
+
+컬럼 개수는 세 개입니다.
+
+따라서 Tokenizer의 형식 검증을 통과할 수 있습니다.
+
+하지만 year가 반드시 존재해야 하는 필드라면 비즈니스 요구사항에 맞지 않는 데이터입니다.
+
+이러한 검증은 FieldSetMapper나 ItemProcessor 등 적절한 단계에서 별도로 처리해야 합니다.
+
+#### 3. 비즈니스 유효성 오류
+
+다음 데이터도 마찬가지입니다.
+
+```csv
+user1,-10,2001
+```
+
+age는 정수로 정상 변환할 수 있습니다.
+
+하지만 나이가 음수인 것이 허용되는지는 별개의 문제입니다.
+
+따라서 Tokenizer는 문자열의 구조를 검증하고, 이후 단계에서 데이터의 의미와 유효성을 검증해야 합니다.
+
+---
+
+### FlatFileItemReader의 예외 전달 구조
+
+지금까지 살펴본 예제는 Tokenizer를 직접 호출하는 방식이었습니다.
+
+하지만 실제 배치에서는 FlatFileItemReader를 통해 Tokenizer가 실행됩니다.
+
+따라서 예외가 외부로 전달되는 과정이 달라질 수 있습니다.
+
+#### 전체 호출 구조
+
+```mermaid
+sequenceDiagram
+    participant Step
+    participant Reader as FlatFileItemReader
+    participant Mapper as DefaultLineMapper
+    participant Tokenizer as FixedLengthTokenizer
+
+    Step->>Reader: read()
+
+    Reader->>Mapper: mapLine(line, lineNumber)
+
+    Mapper->>Tokenizer: tokenize(line)
+
+    Tokenizer--xMapper: IncorrectLineLengthException
+
+    Mapper--xReader: 예외 전달
+
+    Reader--xStep: FlatFileParseException
+```
+
+예를 들어 FixedLengthTokenizer에서 IncorrectLineLengthException이 발생했다고 가정하겠습니다.
+
+해당 예외는 DefaultLineMapper를 거쳐 FlatFileItemReader에 전달됩니다.
+
+FlatFileItemReader는 오류가 발생한 원본 문자열과 줄 번호를 추가하여 FlatFileParseException으로 감쌀 수 있습니다.
+
+따라서 최종적인 예외 구조는 다음과 같을 수 있습니다.
+
+```text
+FlatFileParseException
+        │
+        └── cause
+               │
+               ▼
+       IncorrectLineLengthException
+```
+
+이러한 구조는 예외 처리 시 매우 중요합니다.
+
+Tokenizer를 직접 호출했다면 IncorrectLineLengthException을 잡을 수 있습니다.
+
+반면 FlatFileItemReader를 통해 읽은 경우에는 FlatFileParseException을 잡고 내부 원인을 확인하는 방식이 필요할 수 있습니다.
+
+---
+
+### 예제 5. FlatFileItemReader에서 발생한 예외 확인
+
+이번에는 실제 FlatFileItemReader를 이용하여 오류가 발생한 레코드의 정보를 확인하겠습니다.
+
+예제는 Spring Batch 6.x의 패키지 구조를 사용합니다.
+
+#### 입력 데이터
+
+```csv
+name,age,year
+user1,30,2001
+user2,29
+```
+
+첫 번째 줄은 헤더입니다.
+
+두 번째 줄은 정상적인 데이터입니다.
+
+세 번째 줄은 year 컬럼이 누락된 잘못된 데이터입니다.
+
+#### 테스트 코드
+
+```java
+import java.nio.charset.StandardCharsets;
+
+import org.junit.jupiter.api.Test;
+
+import org.springframework.batch.infrastructure.item.ExecutionContext;
+
+import org.springframework.batch.infrastructure.item.file.FlatFileItemReader;
+import org.springframework.batch.infrastructure.item.file.FlatFileParseException;
+import org.springframework.batch.infrastructure.item.file.builder.FlatFileItemReaderBuilder;
+
+import org.springframework.batch.infrastructure.item.file.transform.FieldSet;
+import org.springframework.batch.infrastructure.item.file.transform.IncorrectTokenCountException;
+
+import org.springframework.core.io.ByteArrayResource;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+class FlatFileItemReaderExceptionTest {
+
+    @Test
+    void 파일_파싱_오류의_라인과_원본을_확인한다()
+            throws Exception {
+
+        String csv = """
+                name,age,year
+                user1,30,2001
+                user2,29
+                """;
+
+        FlatFileItemReader<FieldSet> reader =
+                new FlatFileItemReaderBuilder<FieldSet>()
+                        .name("customerReader")
+                        .resource(
+                                new ByteArrayResource(
+                                        csv.getBytes(
+                                                StandardCharsets.UTF_8
+                                        )
+                                )
+                        )
+                        .linesToSkip(1)
+                        .delimited()
+                        .names(
+                                "name",
+                                "age",
+                                "year"
+                        )
+                        .fieldSetMapper(fieldSet -> fieldSet)
+                        .build();
+
+        reader.open(new ExecutionContext());
+
+        try {
+
+            // 두 번째 줄: 정상 데이터
+            reader.read();
+
+            // 세 번째 줄: 컬럼 수 불일치
+            FlatFileParseException exception =
+                    assertThrows(
+                            FlatFileParseException.class,
+                            reader::read
+                    );
+
+            assertEquals(
+                    3,
+                    exception.getLineNumber()
+            );
+
+            assertEquals(
+                    "user2,29",
+                    exception.getInput()
+            );
+
+            assertInstanceOf(
+                    IncorrectTokenCountException.class,
+                    exception.getCause()
+            );
+
+        } finally {
+
+            reader.close();
+        }
+    }
+}
+```
+
+#### 예제 분석
+
+먼저 정상적인 데이터가 읽힙니다.
+
+```text
+user1,30,2001
+```
+
+다음 `read()`에서는 잘못된 데이터가 전달됩니다.
+
+```text
+user2,29
+```
+
+DelimitedLineTokenizer는 세 개의 컬럼을 예상하지만 실제로는 두 개만 존재합니다.
+
+따라서 IncorrectTokenCountException이 발생합니다.
+
+이후 FlatFileItemReader는 해당 예외를 FlatFileParseException으로 감싸서 전달합니다.
+
+최종적으로 다음 정보를 확인할 수 있습니다.
+
+```text
+FlatFileParseException
+
+lineNumber = 3
+
+input = "user2,29"
+
+cause = IncorrectTokenCountException
+```
+
+이처럼 FlatFileParseException은 오류가 발생한 레코드의 원본 문자열과 줄 번호를 확인하는 데 유용합니다.
+
+---
+
+### FlatFileItemReader.strict와 LineTokenizer.strict의 차이
+
+Spring Batch에서는 `strict`라는 이름의 설정이 서로 다른 위치에 존재합니다.
+
+따라서 어떤 strict를 설정하는지 명확하게 구분해야 합니다.
+
+#### FlatFileItemReader의 strict
+
+```java
+reader.setStrict(false);
+```
+
+이 설정은 입력 파일 리소스가 존재하는지 검사하는 정책과 관련됩니다.
+
+예를 들어 지정한 파일이 존재하지 않을 때 예외를 발생시킬지 결정합니다.
+
+#### LineTokenizer의 strict
+
+```java
+tokenizer.setStrict(false);
+```
+
+이 설정은 토큰 개수나 고정 길이와 같은 문자열 형식 검증에 사용됩니다.
+
+#### 두 설정 비교
+
+| 구분 | FlatFileItemReader.strict | LineTokenizer.strict |
+|---|---|---|
+| 적용 대상 | 입력 파일 | 입력 레코드 |
+| 주요 목적 | 리소스 존재 여부 검증 | 토큰 개수 및 길이 검증 |
+| 기본값 | true | true |
+| false 설정 | 파일 부재 허용 | 일부 형식 불일치 허용 |
+| 컬럼 개수 오류 처리 | 직접적인 영향 없음 | 영향 있음 |
+| 고정 길이 오류 처리 | 직접적인 영향 없음 | 영향 있음 |
+
+따라서 CSV 컬럼 개수나 고정 길이의 오류를 완화하려면 Reader의 strict가 아니라 Tokenizer의 strict를 설정해야 합니다.
+
+---
+
+### FlatFileItemReaderBuilder에서 strict 설정하기
+
+실제 배치에서는 FlatFileItemReaderBuilder를 이용하여 Reader를 구성하는 경우가 많습니다.
+
+이때 Builder API를 통해 Tokenizer의 strict 설정을 지정할 수 있습니다.
+
+#### FixedLengthTokenizer 설정
+
+```java
+@Bean
+@StepScope
+public FlatFileItemReader<Customer> customerReader() {
+
+    return new FlatFileItemReaderBuilder<Customer>()
+            .name("customerReader")
+            .resource(
+                    new FileSystemResource(
+                            "data/customers.txt"
+                    )
+            )
+            .linesToSkip(1)
+            .fixedLength()
+            .addColumns(new Range(1, 5))
+            .addColumns(new Range(6, 9))
+            .addColumns(new Range(10, 11))
+            .strict(false)
+            .names(
+                    "name",
+                    "year",
+                    "age"
+            )
+            .targetType(Customer.class)
+            .build();
+}
+```
+
+여기서는 다음 부분이 중요합니다.
+
+```java
+.fixedLength()
+.addColumns(new Range(1, 5))
+.addColumns(new Range(6, 9))
+.addColumns(new Range(10, 11))
+.strict(false)
+```
+
+`fixedLength()` 이후의 `strict(false)`는 FixedLengthTokenizer의 형식 검증을 완화하는 설정입니다.
+
+반면 다음과 같이 Reader Builder 단계에서 설정하는 strict는 파일 리소스 검사와 관련됩니다.
+
+```java
+new FlatFileItemReaderBuilder<Customer>()
+        .name("customerReader")
+        .resource(resource)
+        .strict(false);
+```
+
+동일한 메서드 이름이지만 적용되는 대상이 다릅니다.
+
+이 차이를 이해하지 못하면 의도한 예외 처리 설정이 적용되지 않을 수 있습니다.
+
+---
+
+### strict(false)와 Skip의 차이
+
+이제 실무에서 중요한 개념을 살펴보겠습니다.
+
+바로 `strict(false)`와 `Skip`의 차이입니다.
+
+두 기능은 모두 잘못된 데이터를 처리하는 상황에서 사용될 수 있지만 목적이 완전히 다릅니다.
+
+#### strict(false)
+
+strict(false)는 일부 형식 검증을 완화합니다.
+
+예를 들어 다음 데이터가 있다고 가정하겠습니다.
+
+```text
+ABCDE
+```
+
+예상 길이는 10자이지만 실제 길이는 5자입니다.
+
+strict(false)를 사용하면 다음과 같이 처리할 수 있습니다.
+
+```text
+first = "ABCDE"
+
+second = ""
+```
+
+즉, 데이터를 버리는 것이 아니라 부족한 값을 보완하여 FieldSet을 생성할 수 있습니다.
+
+#### Skip
+
+Skip은 처리 중 특정 예외가 발생했을 때 해당 레코드를 제외하고 다음 레코드를 처리하도록 하는 정책입니다.
+
+예를 들어 다음과 같은 파일이 있다고 가정하겠습니다.
+
+```csv
+user1,30,2001
+user2,INVALID,2002
+user3,28,2003
+```
+
+두 번째 데이터에서 오류가 발생했다고 가정하겠습니다.
+
+Skip 정책이 해당 예외를 허용한다면 다음과 같이 처리할 수 있습니다.
+
+```text
+user1 → 정상 처리
+
+user2 → 오류 발생 → Skip
+
+user3 → 정상 처리
+```
+
+이처럼 Skip은 잘못된 레코드를 처리 대상에서 제외하는 역할을 합니다.
+
+#### 비교
+
+| 구분 | strict(false) | Skip |
+|---|---|---|
+| 목적 | 토큰화 형식 검증 완화 | 오류가 발생한 Item 제외 |
+| 예외 발생 | 일부 형식 예외 방지 | 예외 발생 후 정책 판단 |
+| 데이터 처리 | 변환을 계속 시도 | 해당 Item 제외 가능 |
+| 누락 필드 | 빈 값으로 처리 가능 | 레코드 자체 제외 가능 |
+| 실행 통계 | 일반 읽기 처리로 집계될 수 있음 | Skip Count 증가 |
+| 주요 사용처 | 가변적인 입력 형식 허용 | 허용 가능한 오류 레코드 제외 |
+
+따라서 strict(false)를 설정하는 것과 Skip 정책을 적용하는 것은 서로 다른 문제입니다.
+
+실무에서는 데이터를 어떻게 처리할 것인지에 따라 두 기능을 구분하여 사용해야 합니다.
+
+---
+
+### 예외 처리와 Chunk 트랜잭션의 관계
+
+FlatFileItemReader에서 파싱 오류가 발생하면 해당 오류는 Chunk 처리 과정에 영향을 미칩니다.
+
+예를 들어 Chunk Size가 5이고 다음과 같은 데이터가 있다고 가정하겠습니다.
+
+```text
+1번 데이터: 정상
+
+2번 데이터: 정상
+
+3번 데이터: 정상
+
+4번 데이터: 형식 오류
+
+5번 데이터: 정상
+```
+
+기본적인 Chunk 처리에서는 Reader가 데이터를 읽는 도중 오류가 발생할 수 있습니다.
+
+이때 허용 가능한 Skip이나 Retry 정책이 없다면 예외가 전파되어 해당 Chunk의 트랜잭션이 롤백되고 Step이 실패할 수 있습니다.
+
+```text
+BEGIN TRANSACTION
+        │
+        ▼
+READ 1 → 정상
+        │
+        ▼
+READ 2 → 정상
+        │
+        ▼
+READ 3 → 정상
+        │
+        ▼
+READ 4 → 오류
+        │
+        ▼
+ROLLBACK
+        │
+        ▼
+STEP FAILED
+```
+
+반면 Skip 정책을 설정했다면 오류가 발생한 레코드를 제외하고 나머지 데이터를 처리할 수 있습니다.
+
+다만 이러한 동작은 설정한 Skip Policy와 사용 중인 Spring Batch 버전, 예외 발생 위치에 따라 달라집니다.
+
+특히 Spring Batch 6.x에서는 새로운 ChunkOrientedStep 기반 처리 구조가 도입되었으므로 기존 버전의 Fault-Tolerant 설정과 API가 다를 수 있습니다.
+
+따라서 예외 처리는 단순히 strict 설정만 변경하는 것이 아니라 Step 수준에서 정책을 정의해야 합니다.
+
+---
+
+### 실무에서의 활용
+
+LineTokenizer의 예외 처리 구조를 이해하면 실제 운영 환경에서 발생하는 파일 파싱 오류를 더 정확하게 분석할 수 있습니다.
+
+또한 데이터를 무조건 허용하거나 제외하는 대신 업무 요구사항에 맞는 처리 정책을 설계할 수 있습니다.
+
+#### 1. 파일 형식 오류와 비즈니스 오류 구분
+
+외부 시스템에서 전달하는 파일의 오류는 크게 두 가지로 구분할 수 있습니다.
+
+첫 번째는 파일 형식 자체가 잘못된 경우입니다.
+
+예를 들어 CSV 컬럼 개수가 맞지 않거나 고정 길이 파일의 레코드 길이가 잘못된 상황입니다.
+
+두 번째는 파일 형식은 정상이지만 데이터의 의미가 잘못된 경우입니다.
+
+예를 들어 정산 금액이 음수이거나 거래 상태 코드가 허용되지 않은 값인 경우입니다.
+
+이 두 오류는 서로 다른 단계에서 검증하는 것이 좋습니다.
+
+```text
+외부 파일
+    │
+    ▼
+FlatFileItemReader
+    │
+    │ 파일 형식 검증
+    ▼
+ItemProcessor
+    │
+    │ 비즈니스 규칙 검증
+    ▼
+ItemWriter
+    │
+    │ 데이터 저장
+    ▼
+Database
+```
+
+이러한 구조를 사용하면 어떤 단계에서 오류가 발생했는지 구분하기 쉬워집니다.
+
+#### 2. 정산 파일에서는 엄격한 검증 유지
+
+결제나 정산 시스템에서는 입력 데이터의 정합성이 중요합니다.
+
+예를 들어 거래 금액이 10자리로 정의되어 있는데 실제 데이터가 9자리만 전달되었다고 가정하겠습니다.
+
+이때 strict(false)를 사용하여 부족한 필드를 허용하면 잘못된 금액이 처리될 가능성이 있습니다.
+
+따라서 정산 파일처럼 필드의 길이와 개수가 명확하게 정의된 경우에는 strict(true)를 유지하는 것이 적절합니다.
+
+#### 3. 잘못된 데이터의 원본과 오류 위치 관리
+
+파일 처리 중 오류가 발생했다면 어떤 레코드에서 문제가 발생했는지 확인할 수 있어야 합니다.
+
+예를 들어 다음과 같은 정보를 기록할 수 있습니다.
+
+```text
+파일명: settlement_20261201.txt
+
+오류 라인: 152
+
+오류 유형: IncorrectLineLengthException
+
+예상 길이: 100
+
+실제 길이: 98
+
+처리 상태: REJECTED
+```
+
+이러한 정보를 별도의 오류 이력 테이블에 저장하면 외부 시스템과 데이터 오류를 확인하거나 재처리할 때 유용합니다.
+
+단, 원본 전문에 개인정보나 결제 정보가 포함되어 있다면 원본 전체를 로그에 남기지 않도록 주의해야 합니다.
+
+#### 4. 잘못된 데이터의 비율을 모니터링
+
+외부 파일에서 일부 오류가 발생하는 것은 일시적인 현상일 수 있습니다.
+
+하지만 오류 비율이 갑자기 증가했다면 외부 시스템의 파일 형식이 변경되었을 가능성이 있습니다.
+
+예를 들어 다음과 같은 지표를 관리할 수 있습니다.
+
+```text
+전체 레코드: 100,000
+
+정상 처리: 99,800
+
+오류 레코드: 200
+
+오류 비율: 0.2%
+```
+
+이러한 수치를 지속적으로 모니터링하면 외부 파일 생성 시스템의 변경이나 장애를 조기에 발견하는 데 도움이 됩니다.
+
+#### 5. strict(false) 사용 시 데이터 손실 가능성 확인
+
+strict(false)는 형식 검증을 완화하기 때문에 일부 입력 데이터가 잘리거나 빈 문자열로 처리될 수 있습니다.
+
+예를 들어 예상 길이가 10자인데 12자의 데이터가 들어왔다면 마지막 2자가 제외될 수 있습니다.
+
+이러한 상황에서 오류가 발생하지 않는다고 해서 정상적인 데이터라는 의미는 아닙니다.
+
+따라서 strict(false)를 사용하는 경우에는 원본 데이터와 변환 결과를 비교하는 검증이 필요할 수 있습니다.
+
+#### 6. 재처리 가능한 오류와 재처리해도 해결되지 않는 오류 구분
+
+모든 오류에 Retry를 적용하는 것은 비효율적입니다.
+
+예를 들어 네트워크 연결 오류는 시간이 지나면 해결될 수 있습니다.
+
+하지만 CSV 컬럼 개수가 잘못된 문제는 동일한 데이터를 반복해서 읽어도 해결되지 않습니다.
+
+따라서 다음과 같이 오류의 성격을 구분하는 것이 좋습니다.
+
+| 오류 유형 | Retry 적합성 |
+|---|---|
+| 일시적인 네트워크 오류 | 상황에 따라 적합 |
+| 데이터베이스 Deadlock | 상황에 따라 적합 |
+| IncorrectTokenCountException | 일반적으로 부적합 |
+| IncorrectLineLengthException | 일반적으로 부적합 |
+| 데이터 타입 변환 오류 | 일반적으로 부적합 |
+
+형식이 잘못된 데이터는 재시도보다는 입력 데이터 수정이나 Skip, Reject 처리 등이 적절할 수 있습니다.
+
+#### 7. 입력 파일의 버전 관리
+
+외부 시스템에서 전달하는 파일 형식은 변경될 수 있습니다.
+
+예를 들어 기존에는 10개의 컬럼을 사용했지만 신규 버전에서 12개의 컬럼을 사용하는 경우입니다.
+
+이때 기존 Tokenizer의 설정을 그대로 사용하면 IncorrectTokenCountException이 발생할 수 있습니다.
+
+따라서 외부 파일의 버전을 관리하고, 버전에 따라 적절한 Tokenizer를 선택하는 구조를 고려할 수 있습니다.
+
+#### 8. 오류가 발생한 레코드의 재처리 구조 설계
+
+일부 데이터가 잘못되어 Skip이나 Reject 처리했다면 이후에 수정된 데이터를 재처리할 수 있어야 합니다.
+
+예를 들어 다음과 같은 구조를 사용할 수 있습니다.
+
+```text
+입력 파일
+    │
+    ▼
+FlatFileItemReader
+    │
+    ▼
+데이터 검증
+    │
+    ├── 정상 데이터
+    │       │
+    │       ▼
+    │   데이터베이스 저장
+    │
+    └── 오류 데이터
+            │
+            ▼
+        Reject 저장소
+            │
+            ▼
+        데이터 수정
+            │
+            ▼
+        재처리
+```
+
+이러한 구조를 사용하면 전체 파일을 다시 처리하지 않고 오류 데이터만 재처리하는 기능을 구현할 수 있습니다.
+
+다만 재처리 과정에서 동일한 데이터가 중복 저장되지 않도록 멱등성 있는 저장 구조가 필요합니다.
+
+#### 9. 원본 데이터의 민감 정보 보호
+
+FlatFileParseException은 오류가 발생한 원본 문자열을 제공할 수 있습니다.
+
+이는 오류 분석에 유용하지만 원본 데이터에 민감한 정보가 포함된 경우 위험할 수 있습니다.
+
+예를 들어 결제 전문이나 개인정보 파일이라면 카드 관련 식별 정보, 고객 식별 정보 등이 포함될 수 있습니다.
+
+따라서 실제 운영 환경에서는 오류 라인과 오류 유형은 기록하되 민감한 데이터는 마스킹하거나 별도의 접근 제어가 적용된 저장소에 보관하는 것이 적절합니다.
+
+#### 10. Tokenizer 설정에 대한 단위 테스트 작성
+
+외부 파일의 형식이 정해져 있다면 Tokenizer 설정 자체를 테스트하는 것이 좋습니다.
+
+예를 들어 다음과 같은 테스트를 구성할 수 있습니다.
+
+```text
+정상 길이 데이터 → 성공
+
+예상보다 짧은 데이터 → 예외
+
+예상보다 긴 데이터 → 예외
+
+strict(false) → 부족한 필드 허용
+
+잘못된 숫자 데이터 → 변환 오류
+```
+
+이러한 테스트를 작성하면 외부 파일 형식이 변경되거나 Tokenizer 설정을 수정했을 때 의도하지 않은 동작이 발생하는 것을 방지할 수 있습니다.
+
+특히 고정 길이 파일은 Range 설정이 잘못되더라도 예외 없이 잘못된 데이터가 매핑될 수 있으므로 테스트의 중요성이 높습니다.
+
+---
+
+### LineTokenizer 예외 처리 구조 정리
+
+지금까지 살펴본 내용을 전체 구조로 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["FlatFileItemReader"] --> B["LineMapper"]
+    B --> C{"LineTokenizer 종류"}
+
+    C --> D["DelimitedLineTokenizer"]
+    C --> E["FixedLengthTokenizer"]
+
+    D --> F{"토큰 개수 일치?"}
+    E --> G{"문자열 길이 일치?"}
+
+    F -->|"일치"| H["FieldSet 생성"]
+    G -->|"일치"| H
+
+    F -->|"불일치 + strict true"| I["IncorrectTokenCountException"]
+    G -->|"불일치 + strict true"| J["IncorrectLineLengthException"]
+
+    F -->|"불일치 + strict false"| K["부족한 토큰 보완 / 초과 토큰 제외"]
+    G -->|"불일치 + strict false"| K
+
+    K --> H
+
+    I --> L["FlatFileParseException으로 감싸서 전달 가능"]
+    J --> L
+
+    H --> M["FieldSetMapper"]
+    M --> N["Java 객체"]
+```
+
+이 구조에서 중요한 점은 세 가지입니다.
+
+첫 번째로 DelimitedLineTokenizer와 FixedLengthTokenizer는 서로 다른 형식 오류를 검증합니다.
+
+두 번째로 strict 설정을 false로 변경하면 일부 형식 오류를 허용할 수 있지만 모든 오류를 방지하는 것은 아닙니다.
+
+세 번째로 실제 FlatFileItemReader를 통해 파일을 읽을 때는 Tokenizer의 예외가 FlatFileParseException으로 감싸져 전달될 수 있습니다.
+
+따라서 파일 파싱 오류를 분석할 때는 예외의 발생 위치와 원인 예외를 함께 확인해야 합니다.
+
+---
+
+### 정리
+
+Spring Batch는 파일을 읽고 문자열을 토큰화하는 과정에서 발생하는 오류를 구분하기 위해 여러 예외를 제공합니다.
+
+`IncorrectTokenCountException`은 DelimitedLineTokenizer에서 예상한 토큰 개수와 실제 토큰 개수가 다를 때 발생합니다.
+
+`IncorrectLineLengthException`은 FixedLengthTokenizer에서 설정한 문자열 길이와 실제 입력 문자열의 길이가 다를 때 발생합니다.
+
+두 예외는 모두 `FlatFileFormatException`을 상속합니다.
+
+반면 `FlatFileParseException`은 FlatFileItemReader의 레코드 매핑 과정에서 발생한 오류를 표현하며, ItemReaderException 계층에 속합니다.
+
+따라서 Tokenizer에서 발생한 예외가 FlatFileItemReader를 거쳐 전달될 때는 FlatFileParseException으로 감싸질 수 있습니다.
+
+또한 LineTokenizer는 strict 설정을 제공합니다.
+
+strict의 기본값은 true이며, 설정한 데이터 형식에 맞지 않는 입력이 들어오면 예외를 발생시킬 수 있습니다.
+
+반면 strict를 false로 설정하면 일부 형식 불일치를 허용할 수 있습니다.
+
+하지만 strict(false)는 잘못된 데이터를 건너뛰는 기능이 아니며, 모든 파싱 오류를 방지하는 설정도 아닙니다.
+
+부족한 필드가 빈 문자열로 처리되거나 초과 데이터가 제외될 수 있으므로 데이터 정합성이 중요한 업무에서는 주의해야 합니다.
+
+특히 결제, 정산, 금융 데이터처럼 입력 형식이 명확하게 정의된 경우에는 엄격한 검증을 유지하고, 오류가 발생한 레코드를 별도로 관리하는 것이 적절합니다.
+
+결국 LineTokenizer의 예외 처리를 이해한다는 것은 단순히 예외 클래스의 이름을 아는 것이 아닙니다.
+
+**어떤 단계에서 어떤 오류가 발생하며, 해당 오류를 실패 처리할지, 허용할지, 제외할지 결정하는 정책까지 이해하는 것**입니다.
+
+이러한 구조를 바탕으로 파일 기반 배치 시스템의 안정성과 데이터 정합성을 높일 수 있습니다.
+
+#### 한 줄 요약
+
+**Spring Batch의 LineTokenizer는 토큰 개수와 문자열 길이 불일치를 각각 IncorrectTokenCountException과 IncorrectLineLengthException으로 구분하며, strict 설정으로 일부 형식 검증을 완화할 수 있지만 안전한 오류 처리와 데이터 정합성 확보를 위해서는 FlatFileParseException의 원인 분석과 별도의 검증·Skip 정책이 필요합니다.**
+
+## XML StaxEventItemReader - 개념 및 API 소개
+
+### Spring Batch StaxEventItemReader의 개념과 XML 파싱 아키텍처 및 Spring OXM 동작 원리
+
+Spring Batch는 다양한 데이터 소스에서 데이터를 읽어 처리할 수 있도록 여러 ItemReader 구현체를 제공합니다.
+
+대표적으로 다음과 같은 구현체가 있습니다.
+
+| 데이터 형식 | ItemReader |
+|---|---|
+| CSV, TXT | FlatFileItemReader |
+| XML | StaxEventItemReader |
+| JSON | JsonItemReader |
+| JDBC | JdbcCursorItemReader, JdbcPagingItemReader |
+| JPA | JpaCursorItemReader, JpaPagingItemReader |
+
+이 중 `StaxEventItemReader`는 XML 문서에서 데이터를 읽어 Java 객체로 변환하는 ItemReader입니다.
+
+XML은 JSON이나 CSV와 달리 태그를 이용하여 데이터의 구조와 계층 관계를 표현합니다.
+
+예를 들어 다음과 같은 XML 문서가 있다고 가정하겠습니다.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<trades>
+    <trade>
+        <isin>KR000001</isin>
+        <quantity>10</quantity>
+        <price>15000.50</price>
+        <customer>Customer1</customer>
+    </trade>
+
+    <trade>
+        <isin>KR000002</isin>
+        <quantity>20</quantity>
+        <price>25000.00</price>
+        <customer>Customer2</customer>
+    </trade>
+</trades>
+```
+
+이 문서에는 `trades`라는 최상위 요소가 존재합니다.
+
+그리고 그 안에 두 개의 `trade` 요소가 포함되어 있습니다.
+
+각 trade 요소는 하나의 거래 데이터를 표현합니다.
+
+일반적인 Java 애플리케이션에서 이러한 XML 데이터를 처리하려면 다음 과정이 필요합니다.
+
+1. XML 파일을 읽습니다.
+2. XML 문서의 구조를 분석합니다.
+3. 필요한 XML 요소를 추출합니다.
+4. 추출한 요소의 데이터를 Java 객체에 매핑합니다.
+5. 생성된 객체를 비즈니스 로직으로 전달합니다.
+
+Spring Batch는 이러한 작업을 위해 `StaxEventItemReader`를 제공합니다.
+
+StaxEventItemReader는 XML 문서 전체를 한 번에 Java 객체 목록으로 변환하지 않습니다.
+
+대신 XML 문서에서 설정된 요소를 하나씩 찾아 **Fragment 단위로 읽고, 해당 Fragment를 하나의 Java 객체로 변환합니다.**
+
+예를 들어 위의 XML에서는 다음과 같은 결과를 반환할 수 있습니다.
+
+```text
+첫 번째 read()
+
+Trade {
+    isin = "KR000001"
+    quantity = 10
+    price = 15000.50
+    customer = "Customer1"
+}
+
+두 번째 read()
+
+Trade {
+    isin = "KR000002"
+    quantity = 20
+    price = 25000.00
+    customer = "Customer2"
+}
+
+세 번째 read()
+
+null
+```
+
+이렇게 생성한 Trade 객체는 Spring Batch의 Chunk 처리 구조로 전달됩니다.
+
+이번에는 XML 파싱의 기본 개념부터 Java의 XML API, StAX의 내부 동작, Spring OXM, Fragment 기반 처리, StaxEventItemReader의 아키텍처와 실제 설정 방법까지 자세히 살펴보겠습니다.
+
+---
+
+### XML 처리의 기본 개념
+
+#### XML이란?
+
+XML은 eXtensible Markup Language의 약자로, 데이터를 구조화하여 표현하기 위한 마크업 언어입니다.
+
+XML은 태그를 이용하여 데이터의 의미와 계층 구조를 표현합니다.
+
+예를 들어 다음과 같습니다.
+
+```xml
+<customer>
+    <name>user1</name>
+    <age>30</age>
+    <address>
+        <city>Seoul</city>
+        <zipcode>12345</zipcode>
+    </address>
+</customer>
+```
+
+여기서 `customer`는 최상위 요소입니다.
+
+그 아래에는 name, age, address라는 하위 요소가 존재합니다.
+
+address는 다시 city와 zipcode라는 하위 요소를 가지고 있습니다.
+
+따라서 XML은 다음과 같은 트리 형태로 표현할 수 있습니다.
+
+```mermaid
+flowchart TD
+    A["customer"] --> B["name"]
+    A --> C["age"]
+    A --> D["address"]
+
+    B --> E["user1"]
+    C --> F["30"]
+
+    D --> G["city"]
+    D --> H["zipcode"]
+
+    G --> I["Seoul"]
+    H --> J["12345"]
+```
+
+이러한 구조를 분석하기 위해 Java는 여러 XML 파싱 API를 제공합니다.
+
+대표적인 방식은 다음 세 가지입니다.
+
+- DOM
+- SAX
+- StAX
+
+각 방식은 XML 데이터를 처리하는 방법과 메모리 사용 구조에 차이가 있습니다.
+
+---
+
+### Java에서 제공하는 XML 파싱 방식
+
+### DOM(Document Object Model)
+
+#### DOM이란?
+
+DOM은 XML 문서 전체를 메모리에 로드한 뒤, 문서의 각 요소를 트리 형태의 객체로 구성하여 처리하는 방식입니다.
+
+예를 들어 다음과 같은 XML 문서가 있다고 가정하겠습니다.
+
+```xml
+<customers>
+    <customer>
+        <name>user1</name>
+        <age>30</age>
+    </customer>
+
+    <customer>
+        <name>user2</name>
+        <age>29</age>
+    </customer>
+</customers>
+```
+
+DOM 파서는 이 XML 문서를 읽고 다음과 같은 트리 구조를 생성합니다.
+
+```mermaid
+flowchart TD
+    A["customers"] --> B["customer"]
+    A --> C["customer"]
+
+    B --> D["name: user1"]
+    B --> E["age: 30"]
+
+    C --> F["name: user2"]
+    C --> G["age: 29"]
+```
+
+이렇게 생성한 DOM 트리는 메모리에 유지됩니다.
+
+애플리케이션은 이 트리를 탐색하여 원하는 데이터를 조회하거나 수정할 수 있습니다.
+
+#### DOM 처리 과정
+
+```text
+XML 파일
+   │
+   ▼
+XML 문서 전체 읽기
+   │
+   ▼
+DOM Parser
+   │
+   ▼
+Document 객체 생성
+   │
+   ▼
+Node Tree 생성
+   │
+   ▼
+원하는 Node 탐색
+   │
+   ▼
+데이터 처리
+```
+
+#### DOM의 장점
+
+DOM의 가장 큰 장점은 XML 문서의 구조를 유연하게 탐색할 수 있다는 것입니다.
+
+문서 전체가 메모리에 존재하기 때문에 특정 요소에 접근하거나 부모·자식 노드 사이를 이동하기 쉽습니다.
+
+또한 XML 문서의 구조를 변경하거나 특정 요소를 추가하고 삭제하는 작업도 수행할 수 있습니다.
+
+#### DOM의 단점
+
+DOM은 XML 문서 전체를 메모리에 로드합니다.
+
+따라서 XML 문서가 커질수록 메모리 사용량이 증가합니다.
+
+예를 들어 수백 MB 또는 수 GB에 달하는 XML 파일을 DOM 방식으로 처리한다면 상당한 메모리가 필요할 수 있습니다.
+
+또한 문서 전체를 파싱하고 객체 트리를 구성해야 하므로 첫 번째 데이터에 접근하기 전에 초기 처리 비용이 발생합니다.
+
+#### DOM의 주요 특징
+
+| 구분 | 설명 |
+|---|---|
+| 처리 방식 | 문서 전체를 트리로 구성 |
+| 메모리 사용 | 상대적으로 많음 |
+| 데이터 접근 | 임의 접근 및 탐색 가능 |
+| 부모·자식 노드 이동 | 용이 |
+| 문서 수정 | 지원 |
+| 대용량 파일 처리 | 메모리 부담 발생 가능 |
+
+DOM은 XML 문서 전체를 분석하거나 수정해야 하는 작업에 적합합니다.
+
+반면 단순히 XML 레코드를 순차적으로 읽어 처리하는 대용량 배치에서는 상대적으로 비효율적일 수 있습니다.
+
+---
+
+### SAX(Simple API for XML)
+
+#### SAX란?
+
+SAX는 XML 문서를 순차적으로 읽으면서 요소가 등장할 때마다 이벤트를 발생시키는 방식입니다.
+
+DOM처럼 문서 전체를 메모리에 로드하여 트리를 구성하지 않습니다.
+
+대신 XML 문서를 읽는 과정에서 이벤트를 애플리케이션에 전달합니다.
+
+예를 들어 다음과 같은 XML이 있다고 가정하겠습니다.
+
+```xml
+<customer>
+    <name>user1</name>
+    <age>30</age>
+</customer>
+```
+
+SAX 파서는 문서를 읽으면서 다음과 같은 이벤트를 발생시킵니다.
+
+```text
+startElement("customer")
+
+startElement("name")
+
+characters("user1")
+
+endElement("name")
+
+startElement("age")
+
+characters("30")
+
+endElement("age")
+
+endElement("customer")
+```
+
+애플리케이션은 미리 등록한 이벤트 핸들러를 통해 이러한 이벤트를 처리합니다.
+
+#### SAX의 Push 방식
+
+SAX는 일반적으로 Push 기반 파싱 방식으로 분류됩니다.
+
+여기서 Push란 파서가 XML 문서를 읽으면서 이벤트를 애플리케이션에 전달한다는 의미입니다.
+
+```mermaid
+flowchart TD
+    A["XML 파일"] --> B["SAX Parser"]
+
+    B --> C["startElement 이벤트"]
+    B --> D["characters 이벤트"]
+    B --> E["endElement 이벤트"]
+
+    C --> F["Application Handler"]
+    D --> F
+    E --> F
+```
+
+애플리케이션은 이벤트 핸들러를 등록합니다.
+
+이후 XML 파서가 문서를 읽으면서 발생시키는 이벤트를 전달받습니다.
+
+#### SAX의 장점
+
+SAX는 문서 전체를 메모리에 로드하지 않습니다.
+
+따라서 큰 XML 파일을 처리할 때 메모리 사용량을 줄일 수 있습니다.
+
+또한 문서를 순차적으로 읽으면서 필요한 데이터를 처리할 수 있습니다.
+
+#### SAX의 단점
+
+SAX에서는 파서가 이벤트를 발생시키는 순서에 따라 데이터가 전달됩니다.
+
+애플리케이션이 다음 데이터를 원하는 시점에 하나씩 요청하는 구조가 아닙니다.
+
+또한 이전에 읽었던 요소로 다시 이동하거나 특정 위치를 임의로 탐색하는 작업이 어렵습니다.
+
+필요한 데이터를 조합하려면 이벤트 사이의 상태를 직접 관리해야 하는 경우도 많습니다.
+
+#### SAX의 주요 특징
+
+| 구분 | 설명 |
+|---|---|
+| 처리 방식 | 이벤트 기반 |
+| 이벤트 전달 | Push |
+| 메모리 사용 | 상대적으로 적음 |
+| 데이터 접근 | 순차 접근 |
+| 이전 요소로 이동 | 어려움 |
+| 이벤트 처리 | Handler 사용 |
+| 대용량 파일 처리 | 적합 |
+
+이러한 특징 때문에 SAX는 대용량 XML을 순차적으로 처리할 때 유리합니다.
+
+하지만 애플리케이션이 XML 파싱 과정을 세밀하게 제어하기에는 불편한 부분이 있습니다.
+
+---
+
+### StAX(Streaming API for XML)
+
+#### StAX란?
+
+StAX는 XML 문서를 스트리밍 방식으로 처리하기 위한 Java API입니다.
+
+StAX 역시 DOM처럼 XML 문서 전체를 메모리에 로드하지 않습니다.
+
+하지만 SAX와 달리 애플리케이션이 직접 다음 XML 이벤트를 요청합니다.
+
+따라서 StAX는 **Pull 기반 XML 파싱 API**입니다.
+
+이 차이가 매우 중요합니다.
+
+SAX에서는 파서가 이벤트를 애플리케이션에 전달합니다.
+
+반면 StAX에서는 애플리케이션이 파서에 다음 이벤트를 요청합니다.
+
+```text
+SAX
+
+XML Parser
+    │
+    │ 이벤트 전달
+    ▼
+Application
+```
+
+```text
+StAX
+
+Application
+    │
+    │ 다음 이벤트 요청
+    ▼
+XML Parser
+    │
+    │ 이벤트 반환
+    ▼
+Application
+```
+
+즉, StAX에서는 애플리케이션이 데이터 처리 흐름을 직접 제어할 수 있습니다.
+
+#### StAX의 동작 방식
+
+다음과 같은 XML 문서가 있다고 가정하겠습니다.
+
+```xml
+<customers>
+    <customer>
+        <name>user1</name>
+    </customer>
+
+    <customer>
+        <name>user2</name>
+    </customer>
+</customers>
+```
+
+StAX는 XML 문서를 순차적으로 읽습니다.
+
+애플리케이션이 다음 이벤트를 요청하면 XML 파서는 현재 위치에서 다음 이벤트를 반환합니다.
+
+```text
+Application
+    │
+    ▼
+nextEvent()
+    │
+    ▼
+<customers>
+    │
+    ▼
+nextEvent()
+    │
+    ▼
+<customer>
+    │
+    ▼
+nextEvent()
+    │
+    ▼
+<name>
+    │
+    ▼
+nextEvent()
+    │
+    ▼
+user1
+```
+
+이러한 방식으로 필요한 데이터를 순차적으로 처리합니다.
+
+#### StAX의 장점
+
+StAX는 스트리밍 방식으로 XML 문서를 처리하기 때문에 메모리 사용량을 줄일 수 있습니다.
+
+또한 애플리케이션에서 다음 이벤트를 요청하는 시점을 제어할 수 있습니다.
+
+따라서 XML 데이터를 한 건씩 읽어 처리하는 배치 시스템과 잘 맞습니다.
+
+#### StAX의 한계
+
+StAX는 순차적인 XML 파싱 방식입니다.
+
+따라서 DOM처럼 전체 문서를 자유롭게 탐색하거나 임의 위치로 이동하는 기능을 기본적으로 제공하지 않습니다.
+
+또한 XML 구조가 복잡하다면 이벤트를 분석하고 필요한 데이터를 조합하는 별도의 로직이 필요할 수 있습니다.
+
+이러한 객체 변환 작업을 단순화하기 위해 Spring Batch는 Spring OXM과 연동합니다.
+
+---
+
+### DOM, SAX, StAX 비교
+
+세 가지 XML 파싱 방식을 비교하면 다음과 같습니다.
+
+| 구분 | DOM | SAX | StAX |
+|---|---|---|---|
+| 처리 모델 | 문서 트리 | 이벤트 기반 | 스트리밍 기반 |
+| 데이터 제어 | 트리 탐색 | Push | Pull |
+| 문서 전체 메모리 로드 | 일반적으로 수행 | 불필요 | 불필요 |
+| 메모리 사용 | 상대적으로 많음 | 상대적으로 적음 | 상대적으로 적음 |
+| 임의 접근 | 가능 | 어려움 | 어려움 |
+| 순차 처리 | 가능 | 가능 | 가능 |
+| 이벤트 제어 | 해당 없음 | 파서 중심 | 애플리케이션 중심 |
+| 대용량 XML | 메모리 부담 가능 | 적합 | 적합 |
+| 배치 처리 | 상황에 따라 사용 | 직접 구현 가능 | Spring Batch에서 활용 |
+
+여기서 DOM을 엄밀하게 SAX나 StAX와 같은 Pull·Push 이벤트 파서로 구분하는 것은 적절하지 않습니다.
+
+DOM은 문서를 트리 형태로 메모리에 구성하고 탐색하는 모델입니다.
+
+SAX는 Push 방식의 이벤트 파서이고, StAX는 Pull 방식의 스트리밍 파서입니다.
+
+따라서 세 기술은 XML을 처리하는 접근 방식 자체가 다릅니다.
+
+---
+
+### StAX의 두 가지 API
+
+StAX는 XML을 읽기 위한 두 가지 대표적인 API를 제공합니다.
+
+- Iterator API
+- Cursor API
+
+두 API 모두 Pull 기반이지만 데이터를 접근하는 방법에 차이가 있습니다.
+
+---
+
+### Iterator API
+
+#### 기본 개념
+
+Iterator API는 XML 이벤트를 객체 형태로 반환하는 방식입니다.
+
+대표적인 인터페이스는 `XMLEventReader`입니다.
+
+`XMLEventReader`는 다음과 같은 메서드를 제공합니다.
+
+```java
+XMLEvent nextEvent();
+```
+
+애플리케이션이 `nextEvent()`를 호출하면 XML 파서는 다음 이벤트를 반환합니다.
+
+#### XMLEventReader의 동작
+
+```java
+while (eventReader.hasNext()) {
+
+    XMLEvent event = eventReader.nextEvent();
+
+    if (event.isStartElement()) {
+        System.out.println("Start Element");
+    }
+
+    if (event.isEndElement()) {
+        System.out.println("End Element");
+    }
+}
+```
+
+위 코드는 XML 이벤트를 순차적으로 읽습니다.
+
+`XMLEvent`는 XML 문서의 다양한 정보를 표현합니다.
+
+대표적으로 다음과 같은 이벤트가 있습니다.
+
+| 이벤트 | 의미 |
+|---|---|
+| StartDocument | XML 문서 시작 |
+| EndDocument | XML 문서 종료 |
+| StartElement | 요소 시작 |
+| EndElement | 요소 종료 |
+| Characters | 문자 데이터 |
+| Comment | XML 주석 |
+| ProcessingInstruction | 처리 명령 |
+
+예를 들어 다음 XML을 읽는다고 가정하겠습니다.
+
+```xml
+<name>user1</name>
+```
+
+다음과 같은 이벤트를 얻을 수 있습니다.
+
+```text
+StartElement(name)
+
+Characters(user1)
+
+EndElement(name)
+```
+
+#### Iterator API의 특징
+
+Iterator API는 XML 이벤트를 객체 형태로 반환하므로 이벤트에 대한 정보를 명확하게 다룰 수 있습니다.
+
+또한 이벤트 객체를 전달하거나 보관할 수 있습니다.
+
+다만 이벤트 객체를 생성하기 때문에 Cursor API보다 객체 할당 비용이 발생할 수 있습니다.
+
+---
+
+### Cursor API
+
+#### 기본 개념
+
+Cursor API는 XML 문서의 현재 위치를 커서로 관리하는 방식입니다.
+
+대표적인 인터페이스는 `XMLStreamReader`입니다.
+
+이 방식은 JDBC의 ResultSet과 유사한 형태로 이해할 수 있습니다.
+
+XMLStreamReader는 다음과 같은 메서드를 제공합니다.
+
+```java
+int next();
+```
+
+`next()`를 호출하면 다음 XML 이벤트 위치로 이동합니다.
+
+현재 위치의 데이터는 별도의 메서드를 통해 조회합니다.
+
+#### XMLStreamReader 예제
+
+```java
+while (xmlStreamReader.hasNext()) {
+
+    int eventType = xmlStreamReader.next();
+
+    if (eventType == XMLStreamConstants.START_ELEMENT) {
+
+        String elementName =
+                xmlStreamReader.getLocalName();
+
+        System.out.println(elementName);
+    }
+}
+```
+
+여기서는 `next()`를 호출하여 다음 이벤트 위치로 이동합니다.
+
+그리고 `getLocalName()`을 사용하여 현재 요소의 이름을 조회합니다.
+
+#### Cursor API의 특징
+
+Cursor API는 현재 커서가 가리키는 이벤트의 정보를 직접 조회합니다.
+
+Iterator API처럼 모든 이벤트를 별도의 이벤트 객체로 반환할 필요가 없기 때문에 객체 생성 부담을 줄일 수 있는 경우가 있습니다.
+
+하지만 이벤트 정보를 다음 단계로 전달하거나 보관해야 한다면 별도의 데이터를 추출하여 저장해야 합니다.
+
+---
+
+### Iterator API와 Cursor API 비교
+
+| 구분 | Iterator API | Cursor API |
+|---|---|---|
+| 대표 인터페이스 | XMLEventReader | XMLStreamReader |
+| 이동 메서드 | nextEvent() | next() |
+| 반환값 | XMLEvent 객체 | 이벤트 타입 |
+| 이벤트 접근 | 이벤트 객체 사용 | 현재 커서의 메서드 사용 |
+| 객체 생성 | 이벤트 객체 생성 | 상대적으로 적음 |
+| 상태 관리 | 이벤트 객체 중심 | 커서 위치 중심 |
+| 처리 모델 | Pull | Pull |
+
+Spring Batch의 `StaxEventItemReader`는 이름에서도 알 수 있듯이 StAX의 Event 기반 API를 활용합니다.
+
+이후 XML Fragment를 추출하고 Spring OXM을 통해 Java 객체로 변환합니다.
+
+---
+
+### Spring OXM이란?
+
+#### 기본 개념
+
+Spring OXM은 Object/XML Mapping의 약자입니다.
+
+Java 객체와 XML 문서 사이의 변환 작업을 추상화한 기술입니다.
+
+Spring OXM은 XML 데이터를 Java 객체로 변환하거나, Java 객체를 XML로 변환하는 기능을 제공합니다.
+
+```mermaid
+flowchart LR
+    A["Java Object"] --> B["Marshaller"]
+    B --> C["XML"]
+
+    C --> D["Unmarshaller"]
+    D --> A
+```
+
+Spring OXM의 핵심 인터페이스는 다음 두 가지입니다.
+
+- `Marshaller`
+- `Unmarshaller`
+
+이 두 인터페이스는 서로 반대 방향의 변환 작업을 담당합니다.
+
+---
+
+### Marshaller
+
+#### Marshaller란?
+
+Marshaller는 Java 객체를 XML로 변환하는 역할을 담당합니다.
+
+이를 Marshalling이라고 합니다.
+
+예를 들어 다음과 같은 Java 객체가 있다고 가정하겠습니다.
+
+```java
+Trade trade = new Trade();
+
+trade.setIsin("KR000001");
+trade.setQuantity(new BigDecimal("10"));
+trade.setPrice(new BigDecimal("15000.50"));
+trade.setCustomer("Customer1");
+```
+
+Marshaller는 해당 객체를 XML로 변환할 수 있습니다.
+
+```xml
+<trade>
+    <isin>KR000001</isin>
+    <quantity>10</quantity>
+    <price>15000.50</price>
+    <customer>Customer1</customer>
+</trade>
+```
+
+변환 방향은 다음과 같습니다.
+
+```text
+Java Object
+     │
+     ▼
+Marshaller
+     │
+     ▼
+XML
+```
+
+Spring Batch에서 Java 객체를 XML 파일로 저장할 때는 `StaxEventItemWriter`와 Marshaller를 함께 사용할 수 있습니다.
+
+---
+
+### Unmarshaller
+
+#### Unmarshaller란?
+
+Unmarshaller는 XML 데이터를 Java 객체로 변환하는 역할을 담당합니다.
+
+이를 Unmarshalling이라고 합니다.
+
+예를 들어 다음과 같은 XML 데이터가 있다고 가정하겠습니다.
+
+```xml
+<trade>
+    <isin>KR000001</isin>
+    <quantity>10</quantity>
+    <price>15000.50</price>
+    <customer>Customer1</customer>
+</trade>
+```
+
+Unmarshaller는 해당 XML을 다음과 같은 Java 객체로 변환합니다.
+
+```text
+Trade {
+    isin = "KR000001"
+    quantity = 10
+    price = 15000.50
+    customer = "Customer1"
+}
+```
+
+변환 방향은 다음과 같습니다.
+
+```text
+XML
+  │
+  ▼
+Unmarshaller
+  │
+  ▼
+Java Object
+```
+
+Spring Batch의 `StaxEventItemReader`는 이 Unmarshaller를 사용합니다.
+
+여기서 중요한 점은 **StaxEventItemReader가 XML의 각 필드를 직접 Java 객체에 매핑하는 것이 아니라, XML 객체 변환 작업을 Unmarshaller에 위임한다는 사실**입니다.
+
+---
+
+### Spring OXM의 주요 인터페이스
+
+Spring OXM은 다음과 같은 인터페이스를 제공합니다.
+
+#### Marshaller 인터페이스
+
+```java
+public interface Marshaller {
+
+    boolean supports(Class<?> clazz);
+
+    void marshal(
+            Object graph,
+            Result result
+    ) throws XmlMappingException, IOException;
+}
+```
+
+Marshaller는 Java 객체와 XML 출력 대상을 전달받아 XML로 변환합니다.
+
+#### Unmarshaller 인터페이스
+
+```java
+public interface Unmarshaller {
+
+    boolean supports(Class<?> clazz);
+
+    Object unmarshal(Source source)
+            throws XmlMappingException, IOException;
+}
+```
+
+Unmarshaller는 XML 입력을 전달받아 Java 객체로 변환합니다.
+
+이러한 인터페이스를 사용하면 Spring Batch가 특정 XML 바인딩 기술의 구현 방식에 직접 의존하지 않아도 됩니다.
+
+---
+
+### Spring OXM의 구현체
+
+Spring OXM은 여러 XML 바인딩 기술과 연동할 수 있도록 추상화 계층을 제공합니다.
+
+대표적으로 다음과 같은 구현체와 기술이 있습니다.
+
+| 기술 | 특징 |
+|---|---|
+| JAXB | XML과 Java 객체를 매핑하는 표준적인 바인딩 방식 |
+| XStream | Java 객체와 XML의 직렬화·역직렬화 지원 |
+| Jackson XML | Jackson 기반 XML 데이터 바인딩 |
+| XMLBeans | XML Schema 기반 객체 처리 |
+| Castor | 과거 XML 객체 매핑에 사용된 기술 |
+
+여기서 중요한 점은 Spring Batch가 특정 XML 바인딩 라이브러리를 강제하지 않는다는 것입니다.
+
+StaxEventItemReader는 Spring OXM의 `Unmarshaller` 인터페이스를 사용합니다.
+
+따라서 필요한 XML 바인딩 전략을 선택하여 사용할 수 있습니다.
+
+다만 최신 Spring Framework에서 실제 지원하는 구현체와 필요한 의존성은 버전별로 확인해야 합니다.
+
+또한 오래된 XML 바인딩 라이브러리는 유지보수 상태와 보안성을 검토해야 합니다.
+
+---
+
+### Spring Batch에서 XML을 처리하는 구조
+
+이제 StAX와 Spring OXM이 어떻게 연결되는지 살펴보겠습니다.
+
+Spring Batch의 StaxEventItemReader는 크게 두 가지 역할을 수행합니다.
+
+첫 번째는 XML 문서에서 처리할 데이터를 Fragment 단위로 추출하는 작업입니다.
+
+두 번째는 추출한 Fragment를 Unmarshaller에 전달하여 Java 객체로 변환하는 작업입니다.
+
+전체 구조는 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["XML 파일"] --> B["Resource"]
+    B --> C["StaxEventItemReader"]
+
+    C --> D["XMLEventReader"]
+    D --> E["Fragment 검색"]
+
+    E --> F["XML Fragment 추출"]
+    F --> G["Spring OXM"]
+
+    G --> H["Unmarshaller"]
+    H --> I["Java Object"]
+
+    I --> J["Input Chunk"]
+    J --> K["ItemProcessor"]
+    K --> L["ItemWriter"]
+```
+
+여기서 FlatFileItemReader와 비교하면 다음과 같은 차이가 있습니다.
+
+| 구분 | FlatFileItemReader | StaxEventItemReader |
+|---|---|---|
+| 입력 형식 | CSV, TXT | XML |
+| 기본 처리 단위 | 논리적 레코드 | XML Fragment |
+| 데이터 분석 | LineTokenizer | StAX |
+| 객체 변환 | FieldSetMapper | Unmarshaller |
+| 변환 추상화 | LineMapper | Spring OXM 등 |
+| 최종 반환값 | Java 객체 | Java 객체 |
+| Chunk 처리 | 지원 | 지원 |
+
+두 Reader는 입력 데이터를 분석하는 방식이 다릅니다.
+
+하지만 최종적으로 Java 객체를 반환한다는 점에서는 동일합니다.
+
+따라서 이후 ItemProcessor와 ItemWriter의 처리 구조를 재사용할 수 있습니다.
+
+---
+
+### XML Fragment란?
+
+#### Fragment의 개념
+
+Fragment는 XML 문서 전체가 아니라 특정 요소를 기준으로 구분한 논리적인 XML 조각입니다.
+
+예를 들어 다음 XML 문서가 있다고 가정하겠습니다.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<trades>
+    <trade>
+        <isin>KR000001</isin>
+        <quantity>10</quantity>
+        <price>15000.50</price>
+        <customer>Customer1</customer>
+    </trade>
+
+    <trade>
+        <isin>KR000002</isin>
+        <quantity>20</quantity>
+        <price>25000.00</price>
+        <customer>Customer2</customer>
+    </trade>
+
+    <trade>
+        <isin>KR000003</isin>
+        <quantity>30</quantity>
+        <price>35000.00</price>
+        <customer>Customer3</customer>
+    </trade>
+</trades>
+```
+
+이 문서의 최상위 요소는 `trades`입니다.
+
+하지만 실제로 처리하려는 데이터는 각각의 `trade` 요소입니다.
+
+따라서 StaxEventItemReader에서 Fragment Root Element를 `trade`로 설정할 수 있습니다.
+
+그러면 다음과 같이 세 개의 Fragment로 구분합니다.
+
+```text
+XML Document
+    │
+    ├── Fragment 1
+    │     <trade>...</trade>
+    │
+    ├── Fragment 2
+    │     <trade>...</trade>
+    │
+    └── Fragment 3
+          <trade>...</trade>
+```
+
+각 Fragment는 하나의 독립적인 데이터 처리 단위가 됩니다.
+
+#### Fragment Root Element
+
+Fragment Root Element는 하나의 Fragment를 구분하기 위한 기준 요소입니다.
+
+예를 들어 다음과 같은 설정을 사용합니다.
+
+```java
+.addFragmentRootElements("trade")
+```
+
+이는 XML 문서에서 `trade` 요소를 찾아 해당 요소 전체를 하나의 Fragment로 처리하겠다는 의미입니다.
+
+```xml
+<trade>
+    <isin>KR000001</isin>
+    <quantity>10</quantity>
+    <price>15000.50</price>
+    <customer>Customer1</customer>
+</trade>
+```
+
+이 Fragment에는 trade 요소의 시작 태그, 하위 요소, 텍스트 데이터, 종료 태그가 포함됩니다.
+
+따라서 `trade` 요소 하나가 Java의 Trade 객체 하나로 변환될 수 있습니다.
+
+---
+
+### Fragment 단위 처리가 중요한 이유
+
+XML 파일에 수십만 개의 trade 요소가 있다고 가정하겠습니다.
+
+DOM을 이용해 문서 전체를 메모리에 로드한다면 상당한 메모리가 필요할 수 있습니다.
+
+반면 StaxEventItemReader는 XML 문서에서 필요한 Fragment를 순차적으로 추출합니다.
+
+```text
+trades.xml
+    │
+    ▼
+Fragment 1 읽기
+    │
+    ▼
+Trade 객체 반환
+    │
+    ▼
+Fragment 2 읽기
+    │
+    ▼
+Trade 객체 반환
+    │
+    ▼
+Fragment 3 읽기
+    │
+    ▼
+Trade 객체 반환
+```
+
+이 방식에서는 XML 문서 전체를 하나의 DOM 트리로 만들 필요가 없습니다.
+
+따라서 큰 XML 파일을 처리할 때 메모리 사용량을 줄이는 데 도움이 됩니다.
+
+다만 Fragment 내부의 XML을 객체로 변환하는 과정에서 메모리가 사용됩니다.
+
+즉, **StaxEventItemReader가 XML 문서 전체를 메모리에 로드하지 않는다고 해서 메모리 사용량이 항상 일정하거나 무제한 크기의 Fragment를 안전하게 처리할 수 있다는 의미는 아닙니다.**
+
+특히 하나의 Fragment 자체가 매우 크거나 복잡하다면 Unmarshaller의 구현 방식에 따라 상당한 메모리가 필요할 수 있습니다.
+
+---
+
+### StaxEventItemReader의 내부 처리 과정
+
+StaxEventItemReader는 XML Fragment를 Java 객체로 변환하기 위해 다음과 같은 과정을 수행합니다.
+
+```mermaid
+sequenceDiagram
+    participant Step
+    participant Reader as StaxEventItemReader
+    participant EventReader as XMLEventReader
+    participant FragmentReader as FragmentEventReader
+    participant OXM as Spring OXM
+    participant Unmarshaller
+
+    Step->>Reader: read()
+
+    Reader->>EventReader: 다음 XML 이벤트 탐색
+
+    EventReader-->>Reader: trade 시작 요소 발견
+
+    Reader->>FragmentReader: Fragment 시작 위치 지정
+
+    FragmentReader->>FragmentReader: trade 요소 범위 읽기
+
+    FragmentReader-->>Reader: XML Fragment
+
+    Reader->>OXM: Fragment 전달
+
+    OXM->>Unmarshaller: unmarshal(Fragment)
+
+    Unmarshaller-->>OXM: Trade 객체
+
+    OXM-->>Reader: Trade 객체
+
+    Reader-->>Step: Trade 객체 반환
+```
+
+구체적인 실행 과정을 살펴보겠습니다.
+
+#### 1. XML 파일 열기
+
+StaxEventItemReader는 Resource를 이용하여 XML 파일에 접근합니다.
+
+```java
+.resource(
+        new ClassPathResource("trades.xml")
+)
+```
+
+파일이 열리면 StAX 기반 XML 이벤트 판독기를 생성합니다.
+
+#### 2. Fragment Root Element 검색
+
+설정된 Fragment Root Element를 찾습니다.
+
+```java
+.addFragmentRootElements("trade")
+```
+
+XML 문서에서 다음 요소를 찾습니다.
+
+```xml
+<trade>
+```
+
+#### 3. Fragment 추출
+
+trade 요소의 시작부터 종료까지를 하나의 Fragment로 처리합니다.
+
+```xml
+<trade>
+    <isin>KR000001</isin>
+    <quantity>10</quantity>
+    <price>15000.50</price>
+    <customer>Customer1</customer>
+</trade>
+```
+
+#### 4. Unmarshaller 호출
+
+추출된 Fragment를 Unmarshaller에 전달합니다.
+
+```text
+XML Fragment
+     │
+     ▼
+Unmarshaller
+```
+
+Unmarshaller는 XML과 Java 객체 사이의 매핑 규칙에 따라 객체를 생성합니다.
+
+#### 5. Java 객체 반환
+
+최종적으로 다음과 같은 Trade 객체가 생성됩니다.
+
+```text
+Trade {
+    isin = "KR000001"
+    quantity = 10
+    price = 15000.50
+    customer = "Customer1"
+}
+```
+
+StaxEventItemReader는 해당 객체를 하나의 Item으로 반환합니다.
+
+#### 6. 다음 Fragment 처리
+
+다음 `read()` 호출에서는 이어지는 Fragment를 찾아 동일한 과정을 반복합니다.
+
+더 이상 처리할 Fragment가 없다면 `null`을 반환합니다.
+
+---
+
+### FragmentEventReader의 역할
+
+StaxEventItemReader의 내부 구조에는 `FragmentEventReader`라는 구성 요소가 있습니다.
+
+FragmentEventReader는 XML Fragment를 독립적인 XML 문서처럼 처리할 수 있도록 지원합니다.
+
+XML 문서는 일반적으로 하나의 최상위 요소를 가져야 합니다.
+
+하지만 StaxEventItemReader가 읽는 데이터는 원본 XML 문서의 일부입니다.
+
+예를 들어 다음과 같습니다.
+
+```xml
+<trades>
+    <trade>
+        <isin>KR000001</isin>
+    </trade>
+</trades>
+```
+
+전체 XML의 최상위 요소는 trades입니다.
+
+하지만 실제로 객체로 변환하려는 대상은 trade입니다.
+
+이때 FragmentEventReader는 trade 요소를 독립적인 XML 문서처럼 취급할 수 있도록 필요한 이벤트를 구성합니다.
+
+개념적으로 다음과 같습니다.
+
+```text
+원본 XML 문서
+
+<trades>
+    <trade>
+        <isin>KR000001</isin>
+    </trade>
+</trades>
+```
+
+```text
+추출된 Fragment
+
+<trade>
+    <isin>KR000001</isin>
+</trade>
+```
+
+```text
+독립적인 XML 문서처럼 처리
+
+StartDocument
+    │
+    ▼
+<trade>
+    │
+    ▼
+<isin>KR000001</isin>
+    │
+    ▼
+</trade>
+    │
+    ▼
+EndDocument
+```
+
+이렇게 하면 Unmarshaller는 하나의 Fragment를 독립적인 XML 입력으로 처리할 수 있습니다.
+
+여기서 모든 Fragment가 반드시 DOM 트리로 생성된다는 의미는 아닙니다.
+
+FragmentEventReader는 XML 이벤트 스트림을 다루며, 실제 객체 변환 과정은 사용한 Unmarshaller 구현체에 따라 달라집니다.
+
+---
+
+### StaxEventItemReader의 주요 구성 요소
+
+StaxEventItemReader는 다음과 같은 구성 요소를 사용합니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| Resource | XML 파일을 표현 |
+| XMLEventReader | XML 이벤트를 순차적으로 읽음 |
+| FragmentEventReader | XML Fragment를 독립적인 문서처럼 처리 |
+| Unmarshaller | XML Fragment를 Java 객체로 변환 |
+| Fragment Root Elements | Fragment를 구분할 요소 이름 |
+| ExecutionContext | 재시작에 필요한 상태 정보 저장 |
+
+이러한 구조는 FlatFileItemReader와 비교하면 이해하기 쉽습니다.
+
+```text
+FlatFileItemReader
+
+Resource
+    │
+    ▼
+한 줄 읽기
+    │
+    ▼
+LineMapper
+    │
+    ▼
+Java Object
+```
+
+```text
+StaxEventItemReader
+
+Resource
+    │
+    ▼
+XML Fragment 읽기
+    │
+    ▼
+Unmarshaller
+    │
+    ▼
+Java Object
+```
+
+두 Reader는 입력 데이터의 표현 방식이 다르지만 결과적으로 Java 객체를 반환합니다.
+
+따라서 Spring Batch의 Chunk 처리 구조에서는 동일한 ItemReader 인터페이스를 기반으로 사용할 수 있습니다.
+
+---
+
+### StaxEventItemReaderBuilder
+
+Spring Batch는 StaxEventItemReader를 간단하게 생성할 수 있도록 `StaxEventItemReaderBuilder`를 제공합니다.
+
+대표적인 설정은 다음과 같습니다.
+
+```java
+return new StaxEventItemReaderBuilder<Trade>()
+        .name("tradeXmlReader")
+        .resource(
+                new ClassPathResource("trades.xml")
+        )
+        .addFragmentRootElements("trade")
+        .unmarshaller(tradeUnmarshaller)
+        .saveState(true)
+        .build();
+```
+
+이 코드에서는 StaxEventItemReader를 생성하기 위한 주요 설정을 지정합니다.
+
+각 API의 역할을 살펴보겠습니다.
+
+#### name()
+
+```java
+.name("tradeXmlReader")
+```
+
+Reader의 이름을 지정합니다.
+
+이 이름은 ExecutionContext에 저장되는 상태 정보를 구분하는 데 사용됩니다.
+
+특히 재시작 가능한 배치에서는 Reader의 상태 정보를 명확하게 관리하는 것이 중요합니다.
+
+#### resource()
+
+```java
+.resource(
+        new ClassPathResource("trades.xml")
+)
+```
+
+읽어야 할 XML 파일을 지정합니다.
+
+CSV 파일을 읽을 때와 마찬가지로 Spring의 Resource 인터페이스를 사용합니다.
+
+따라서 ClassPathResource, FileSystemResource 등 다양한 구현체를 사용할 수 있습니다.
+
+#### addFragmentRootElements()
+
+```java
+.addFragmentRootElements("trade")
+```
+
+Fragment의 기준이 되는 XML 요소를 지정합니다.
+
+예를 들어 XML 문서에 여러 trade 요소가 있다면 각 trade 요소가 하나의 Fragment로 처리됩니다.
+
+여러 종류의 Fragment를 처리해야 한다면 여러 요소 이름을 등록할 수도 있습니다.
+
+다만 실제 반환되는 객체의 타입과 Unmarshaller의 매핑 규칙이 일치해야 합니다.
+
+#### unmarshaller()
+
+```java
+.unmarshaller(tradeUnmarshaller)
+```
+
+XML Fragment를 Java 객체로 변환할 Unmarshaller를 등록합니다.
+
+이 설정이 객체 매핑 과정의 핵심입니다.
+
+StaxEventItemReader는 XML을 직접 Java 객체에 매핑하지 않고 등록한 Unmarshaller에 변환을 위임합니다.
+
+#### saveState()
+
+```java
+.saveState(true)
+```
+
+Reader의 상태 정보를 ExecutionContext에 저장할지 지정합니다.
+
+기본적으로 재시작 가능한 배치에서는 상태 저장을 활성화하는 것이 유용합니다.
+
+다만 상태 정보가 저장되더라도 입력 XML 파일이 변경되지 않아야 안전하게 재시작할 수 있습니다.
+
+#### 주요 API 정리
+
+| API | 역할 |
+|---|---|
+| `name()` | Reader 이름 지정 |
+| `resource()` | XML 파일 지정 |
+| `addFragmentRootElements()` | Fragment 기준 요소 지정 |
+| `unmarshaller()` | XML을 객체로 변환할 구현체 등록 |
+| `saveState()` | 재시작 상태 저장 여부 |
+| `strict()` | 입력 리소스 존재 여부 검사 정책 |
+| `xmlInputFactory()` | StAX XML 파서 팩토리 설정 |
+| `build()` | StaxEventItemReader 생성 |
+
+이 중 가장 중요한 설정은 `resource()`, `addFragmentRootElements()`, `unmarshaller()`입니다.
+
+이 세 가지를 통해 어떤 XML 파일에서 어떤 요소를 읽고, 어떤 방식으로 Java 객체로 변환할지 결정합니다.
+
+---
+
+### 예제: StaxEventItemReader로 XML 파일 읽기
+
+이번에는 실제 XML 파일을 읽어 Trade 객체로 변환하는 예제를 살펴보겠습니다.
+
+Spring Batch 6.x의 패키지 구조를 기준으로 작성합니다.
+
+XML과 객체 사이의 변환에는 JAXB 기반 `Jaxb2Marshaller`를 사용하겠습니다.
+
+기존 XML 바인딩 기술로는 XStream도 사용할 수 있지만, 외부 XML을 처리하는 운영 환경에서는 보안과 유지보수성을 고려하여 바인딩 전략을 선택하는 것이 중요합니다.
+
+#### 프로젝트 구조
+
+```text
+src
+ └── main
+     ├── java
+     │   └── com/example/batch
+     │       ├── Trade.java
+     │       └── TradeBatchConfig.java
+     │
+     └── resources
+         └── trades.xml
+```
+
+#### 필요한 의존성
+
+Spring Batch와 Spring OXM을 사용하려면 관련 의존성이 필요합니다.
+
+Spring Boot에서 버전을 관리하는 Gradle 프로젝트라면 다음과 같이 구성할 수 있습니다.
+
+```gradle
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-batch'
+
+    implementation 'org.springframework:spring-oxm'
+
+    implementation 'org.glassfish.jaxb:jaxb-runtime'
+}
+```
+
+JAXB API와 구현체의 버전은 사용하는 Spring Boot 및 Spring Framework 버전과 호환되어야 합니다.
+
+또한 Jakarta 기반의 최신 환경에서는 `jakarta.xml.bind` 패키지를 사용합니다.
+
+---
+
+#### 1. XML 파일 생성
+
+`src/main/resources/trades.xml` 파일을 생성합니다.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<trades>
+    <trade>
+        <isin>KR000001</isin>
+        <quantity>10</quantity>
+        <price>15000.50</price>
+        <customer>Customer1</customer>
+    </trade>
+
+    <trade>
+        <isin>KR000002</isin>
+        <quantity>20</quantity>
+        <price>25000.00</price>
+        <customer>Customer2</customer>
+    </trade>
+
+    <trade>
+        <isin>KR000003</isin>
+        <quantity>30</quantity>
+        <price>35000.00</price>
+        <customer>Customer3</customer>
+    </trade>
+</trades>
+```
+
+여기에는 세 개의 trade 요소가 존재합니다.
+
+따라서 Fragment Root Element를 trade로 설정하면 세 개의 Trade 객체를 읽을 수 있습니다.
+
+---
+
+#### 2. Trade 객체 생성
+
+XML 데이터를 매핑할 Trade 클래스를 생성합니다.
+
+```java
+package com.example.batch;
+
+import java.math.BigDecimal;
+
+import jakarta.xml.bind.annotation.XmlAccessType;
+import jakarta.xml.bind.annotation.XmlAccessorType;
+import jakarta.xml.bind.annotation.XmlElement;
+import jakarta.xml.bind.annotation.XmlRootElement;
+
+@XmlRootElement(name = "trade")
+@XmlAccessorType(XmlAccessType.FIELD)
+public class Trade {
+
+    @XmlElement
+    private String isin;
+
+    @XmlElement
+    private BigDecimal quantity;
+
+    @XmlElement
+    private BigDecimal price;
+
+    @XmlElement
+    private String customer;
+
+    public Trade() {
+    }
+
+    public String getIsin() {
+        return isin;
+    }
+
+    public void setIsin(String isin) {
+        this.isin = isin;
+    }
+
+    public BigDecimal getQuantity() {
+        return quantity;
+    }
+
+    public void setQuantity(BigDecimal quantity) {
+        this.quantity = quantity;
+    }
+
+    public BigDecimal getPrice() {
+        return price;
+    }
+
+    public void setPrice(BigDecimal price) {
+        this.price = price;
+    }
+
+    public String getCustomer() {
+        return customer;
+    }
+
+    public void setCustomer(String customer) {
+        this.customer = customer;
+    }
+
+    @Override
+    public String toString() {
+        return "Trade{" +
+                "isin='" + isin + '\'' +
+                ", quantity=" + quantity +
+                ", price=" + price +
+                ", customer='" + customer + '\'' +
+                '}';
+    }
+}
+```
+
+여기서 중요한 부분은 JAXB 어노테이션입니다.
+
+```java
+@XmlRootElement(name = "trade")
+```
+
+이 설정은 Trade 클래스가 XML의 trade 요소와 매핑되도록 지정합니다.
+
+```java
+@XmlAccessorType(XmlAccessType.FIELD)
+```
+
+이 설정은 JAXB가 필드에 직접 접근하여 데이터를 바인딩하도록 지정합니다.
+
+```java
+@XmlElement
+private String isin;
+```
+
+각 XML 요소와 객체의 필드를 연결합니다.
+
+XML의 다음 요소는 다음과 같습니다.
+
+```xml
+<isin>KR000001</isin>
+```
+
+Trade 객체의 다음 필드에 매핑됩니다.
+
+```java
+private String isin;
+```
+
+이렇게 XML 요소와 Java 객체의 속성을 연결할 수 있습니다.
+
+---
+
+#### 3. Jaxb2Marshaller 생성
+
+이번에는 XML Fragment를 Trade 객체로 변환하는 Unmarshaller를 구성합니다.
+
+```java
+@Bean
+public Jaxb2Marshaller tradeMarshaller() {
+
+    Jaxb2Marshaller marshaller =
+            new Jaxb2Marshaller();
+
+    marshaller.setClassesToBeBound(
+            Trade.class
+    );
+
+    return marshaller;
+}
+```
+
+Jaxb2Marshaller는 Spring OXM에서 제공하는 JAXB 기반 구현체입니다.
+
+이 클래스는 Marshaller와 Unmarshaller 역할을 모두 수행할 수 있습니다.
+
+`setClassesToBeBound()`는 바인딩할 Java 클래스를 지정합니다.
+
+```java
+marshaller.setClassesToBeBound(
+        Trade.class
+);
+```
+
+이렇게 설정하면 XML Fragment의 내용을 Trade 객체로 변환하는 데 사용할 수 있습니다.
+
+---
+
+#### 4. StaxEventItemReader 생성
+
+이제 Reader를 생성합니다.
+
+```java
+@Bean
+@StepScope
+public StaxEventItemReader<Trade> tradeReader(
+        Jaxb2Marshaller tradeMarshaller
+) {
+
+    return new StaxEventItemReaderBuilder<Trade>()
+            .name("tradeXmlReader")
+            .resource(
+                    new ClassPathResource("trades.xml")
+            )
+            .addFragmentRootElements("trade")
+            .unmarshaller(tradeMarshaller)
+            .saveState(true)
+            .build();
+}
+```
+
+각 설정의 의미는 다음과 같습니다.
+
+```java
+.name("tradeXmlReader")
+```
+
+Reader의 이름을 지정합니다.
+
+```java
+.resource(
+        new ClassPathResource("trades.xml")
+)
+```
+
+읽을 XML 파일을 지정합니다.
+
+```java
+.addFragmentRootElements("trade")
+```
+
+trade 요소를 하나의 Fragment로 처리합니다.
+
+```java
+.unmarshaller(tradeMarshaller)
+```
+
+XML Fragment를 Trade 객체로 변환할 Unmarshaller를 지정합니다.
+
+```java
+.saveState(true)
+```
+
+배치 재시작에 필요한 Reader 상태 저장을 활성화합니다.
+
+---
+
+#### 5. Job과 Step 구성
+
+이제 XML 파일을 읽고 Chunk 단위로 처리하는 Step을 구성하겠습니다.
+
+```java
+package com.example.batch;
+
+import org.springframework.batch.core.configuration.annotation.StepScope;
+
+import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.builder.JobBuilder;
+
+import org.springframework.batch.core.repository.JobRepository;
+
+import org.springframework.batch.core.step.Step;
+import org.springframework.batch.core.step.builder.StepBuilder;
+
+import org.springframework.batch.infrastructure.item.ItemWriter;
+
+import org.springframework.batch.infrastructure.item.xml.StaxEventItemReader;
+
+import org.springframework.batch.infrastructure.item.xml.builder.StaxEventItemReaderBuilder;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import org.springframework.core.io.ClassPathResource;
+
+import org.springframework.oxm.jaxb.Jaxb2Marshaller;
+
+import org.springframework.transaction.PlatformTransactionManager;
+
+@Configuration
+public class TradeBatchConfig {
+
+    @Bean
+    public Job tradeJob(
+            JobRepository jobRepository,
+            Step tradeStep
+    ) {
+
+        return new JobBuilder("tradeJob", jobRepository)
+                .start(tradeStep)
+                .build();
+    }
+
+    @Bean
+    public Step tradeStep(
+            JobRepository jobRepository,
+            PlatformTransactionManager transactionManager,
+            StaxEventItemReader<Trade> tradeReader,
+            ItemWriter<Trade> tradeWriter
+    ) {
+
+        return new StepBuilder("tradeStep", jobRepository)
+                .<Trade, Trade>chunk(2)
+                .transactionManager(transactionManager)
+                .reader(tradeReader)
+                .writer(tradeWriter)
+                .build();
+    }
+
+    @Bean
+    public Jaxb2Marshaller tradeMarshaller() {
+
+        Jaxb2Marshaller marshaller =
+                new Jaxb2Marshaller();
+
+        marshaller.setClassesToBeBound(
+                Trade.class
+        );
+
+        return marshaller;
+    }
+
+    @Bean
+    @StepScope
+    public StaxEventItemReader<Trade> tradeReader(
+            Jaxb2Marshaller tradeMarshaller
+    ) {
+
+        return new StaxEventItemReaderBuilder<Trade>()
+                .name("tradeXmlReader")
+                .resource(
+                        new ClassPathResource("trades.xml")
+                )
+                .addFragmentRootElements("trade")
+                .unmarshaller(tradeMarshaller)
+                .saveState(true)
+                .build();
+    }
+
+    @Bean
+    public ItemWriter<Trade> tradeWriter() {
+
+        return chunk -> {
+
+            System.out.println(
+                    "WRITE CHUNK SIZE: " + chunk.size()
+            );
+
+            for (Trade trade : chunk) {
+
+                System.out.println(
+                        "WRITE: " + trade
+                );
+            }
+        };
+    }
+}
+```
+
+위 설정은 JobRepository와 PlatformTransactionManager가 구성된 Spring Batch 환경을 전제로 합니다.
+
+또한 실제 데이터베이스에 저장하는 대신 로그를 통해 처리 결과를 확인하도록 구성했습니다.
+
+운영 환경에서는 저장 목적에 맞는 ItemWriter를 사용해야 합니다.
+
+---
+
+### XML 파일 처리 결과
+
+현재 XML 파일에는 세 개의 trade 요소가 존재합니다.
+
+그리고 Chunk Size는 2입니다.
+
+따라서 실제 데이터를 포함하는 Chunk는 두 개입니다.
+
+#### 첫 번째 Chunk
+
+첫 번째 `read()`에서 다음 객체가 반환됩니다.
+
+```text
+Trade {
+    isin = "KR000001"
+    quantity = 10
+    price = 15000.50
+    customer = "Customer1"
+}
+```
+
+두 번째 `read()`에서 다음 객체가 반환됩니다.
+
+```text
+Trade {
+    isin = "KR000002"
+    quantity = 20
+    price = 25000.00
+    customer = "Customer2"
+}
+```
+
+Chunk Size에 도달하면 ItemWriter가 호출됩니다.
+
+```text
+WRITE CHUNK SIZE: 2
+
+WRITE: Trade{isin='KR000001', quantity=10, price=15000.50, customer='Customer1'}
+
+WRITE: Trade{isin='KR000002', quantity=20, price=25000.00, customer='Customer2'}
+```
+
+#### 두 번째 Chunk
+
+세 번째 `read()`에서 다음 객체가 반환됩니다.
+
+```text
+Trade {
+    isin = "KR000003"
+    quantity = 30
+    price = 35000.00
+    customer = "Customer3"
+}
+```
+
+이후 더 이상 trade 요소가 없으면 StaxEventItemReader가 `null`을 반환합니다.
+
+마지막 Chunk에는 하나의 Trade 객체만 존재합니다.
+
+```text
+WRITE CHUNK SIZE: 1
+
+WRITE: Trade{isin='KR000003', quantity=30, price=35000.00, customer='Customer3'}
+```
+
+이후 Step이 종료됩니다.
+
+#### 처리 결과 정리
+
+| Chunk | Fragment | 반환 객체 수 | Writer 처리 건수 |
+|---|---|---:|---:|
+| Chunk 1 | trade 1, trade 2 | 2 | 2 |
+| Chunk 2 | trade 3 | 1 | 1 |
+| 합계 | 3개 Fragment | 3 | 3 |
+
+여기서 중요한 점은 **XML의 Fragment 하나가 ItemReader에서 반환하는 Item 하나에 대응한다는 것**입니다.
+
+따라서 Chunk Size는 XML 태그의 개수가 아니라 Java 객체의 개수를 기준으로 적용됩니다.
+
+---
+
+### XStreamMarshaller를 이용하는 방식
+
+Spring OXM의 다른 구현체로 XStreamMarshaller를 사용할 수도 있습니다.
+
+XStream은 Java 객체와 XML 사이의 직렬화·역직렬화를 지원하는 라이브러리입니다.
+
+XStreamMarshaller는 XStream을 Spring OXM 인터페이스와 연결하는 구현체입니다.
+
+#### XStream의 Alias
+
+XStream에서는 XML 요소 이름과 Java 클래스의 관계를 Alias로 지정할 수 있습니다.
+
+예를 들어 다음 XML 요소가 있다고 가정하겠습니다.
+
+```xml
+<trade>
+    <isin>KR000001</isin>
+    <quantity>10</quantity>
+    <price>15000.50</price>
+    <customer>Customer1</customer>
+</trade>
+```
+
+여기서 XML의 `trade` 요소를 Java의 Trade 클래스와 연결할 수 있습니다.
+
+```text
+XML Element
+
+<trade>
+    ...
+</trade>
+
+       │
+       ▼
+
+Alias Mapping
+
+"trade" → Trade.class
+
+       │
+       ▼
+
+Trade Object
+```
+
+Spring OXM에서는 이러한 Alias 설정을 활용하는 XStreamMarshaller를 구성할 수 있습니다.
+
+예를 들어 개념적으로 다음과 같은 매핑을 정의합니다.
+
+```java
+Map<String, Class<?>> aliases = Map.of(
+        "trade",
+        Trade.class
+);
+```
+
+여기서 Key는 XML 요소 이름이고 Value는 연결할 Java 클래스입니다.
+
+다만 XStream은 단순한 XML 데이터 바인딩 라이브러리라기보다 Java 객체 직렬화 기능을 제공하는 라이브러리입니다.
+
+따라서 외부에서 전달받은 신뢰할 수 없는 XML을 역직렬화하는 경우 보안 위험을 고려해야 합니다.
+
+실제 운영 환경에서는 허용할 클래스와 타입을 엄격하게 제한해야 하며, 외부 XML을 처리할 때는 JAXB 등 다른 바인딩 방식도 함께 검토하는 것이 좋습니다.
+
+---
+
+### StaxEventItemReader와 StaxEventItemWriter의 차이
+
+Spring Batch는 XML 데이터를 읽는 기능뿐 아니라 XML로 저장하는 기능도 제공합니다.
+
+대표적으로 다음 두 가지 구현체가 있습니다.
+
+- StaxEventItemReader
+- StaxEventItemWriter
+
+두 구현체의 역할은 서로 반대입니다.
+
+#### StaxEventItemReader
+
+XML을 Java 객체로 변환합니다.
+
+```text
+XML File
+    │
+    ▼
+StaxEventItemReader
+    │
+    ▼
+Unmarshaller
+    │
+    ▼
+Java Object
+```
+
+#### StaxEventItemWriter
+
+Java 객체를 XML로 변환하여 저장합니다.
+
+```text
+Java Object
+    │
+    ▼
+Marshaller
+    │
+    ▼
+StaxEventItemWriter
+    │
+    ▼
+XML File
+```
+
+이러한 구조를 이용하면 XML 파일을 읽어 데이터를 가공한 뒤 다른 XML 파일로 저장하는 배치도 구성할 수 있습니다.
+
+```mermaid
+flowchart TD
+    A["Input XML"] --> B["StaxEventItemReader"]
+    B --> C["Unmarshaller"]
+
+    C --> D["Java Object"]
+    D --> E["ItemProcessor"]
+
+    E --> F["Processed Object"]
+    F --> G["Marshaller"]
+
+    G --> H["StaxEventItemWriter"]
+    H --> I["Output XML"]
+```
+
+여기서 Spring OXM은 Reader와 Writer 양쪽에서 활용될 수 있습니다.
+
+하지만 Reader와 Writer의 입출력 방향 및 트랜잭션 특성은 서로 다릅니다.
+
+---
+
+### StaxEventItemReader의 상태 관리와 재시작
+
+StaxEventItemReader는 ItemStream을 기반으로 읽기 상태를 관리합니다.
+
+따라서 배치 실행 중 장애가 발생하면 이전에 저장한 상태를 이용하여 재시작할 수 있습니다.
+
+#### ItemStream의 주요 메서드
+
+```java
+void open(ExecutionContext executionContext);
+
+void update(ExecutionContext executionContext);
+
+void close();
+```
+
+각 메서드의 역할은 다음과 같습니다.
+
+| 메서드 | 역할 |
+|---|---|
+| open() | XML 리소스 열기 및 상태 복원 |
+| update() | 현재 처리 상태 저장 |
+| close() | XML 리소스 정리 |
+
+StaxEventItemReader는 Fragment를 순차적으로 읽으므로 현재까지 처리한 Item의 개수를 상태 정보로 관리할 수 있습니다.
+
+#### 재시작 예제
+
+XML에 다음과 같이 100개의 trade 요소가 있다고 가정하겠습니다.
+
+```text
+trade 1
+trade 2
+trade 3
+...
+trade 100
+```
+
+Chunk Size는 10입니다.
+
+정상적인 처리 과정에서 trade 1부터 trade 30까지 커밋되었습니다.
+
+이후 다음 Chunk 처리 중 오류가 발생했다고 가정하겠습니다.
+
+```text
+Chunk 1
+trade 1 ~ 10
+COMMIT
+
+Chunk 2
+trade 11 ~ 20
+COMMIT
+
+Chunk 3
+trade 21 ~ 30
+COMMIT
+
+Chunk 4
+trade 31 ~ 40
+ERROR
+```
+
+재시작 가능한 Reader가 정상적으로 상태를 저장했다면, 재시작 시 마지막으로 커밋된 체크포인트를 기준으로 처리를 이어갈 수 있습니다.
+
+```text
+저장된 읽기 위치
+      │
+      ▼
+trade 30
+      │
+      ▼
+Job 재시작
+      │
+      ▼
+trade 31부터 다시 처리
+```
+
+다만 StaxEventItemReader는 일반적으로 XML 파일을 다시 열고 저장된 위치까지 Fragment를 탐색하여 처리 위치를 복원할 수 있습니다.
+
+따라서 파일이 매우 크고 재시작 위치가 뒤쪽이라면 상태 복원에도 일정한 비용이 발생할 수 있습니다.
+
+또한 재시작 전에 XML 파일의 내용이나 Fragment 순서가 변경되었다면 이전 체크포인트가 올바르지 않을 수 있습니다.
+
+따라서 재시작을 고려한 XML 배치에서는 입력 파일의 불변성을 보장하는 것이 중요합니다.
+
+---
+
+### StaxEventItemReader의 트랜잭션 특성
+
+Spring Batch의 Chunk 기반 Step에서는 일반적으로 Chunk 단위로 트랜잭션이 관리됩니다.
+
+하지만 **Chunk 트랜잭션이 XML 파일의 읽기 위치까지 데이터베이스 트랜잭션처럼 자동으로 롤백한다는 의미는 아닙니다.**
+
+예를 들어 다음과 같은 처리 흐름이 있다고 가정하겠습니다.
+
+```text
+StaxEventItemReader
+        │
+        ▼
+Trade 객체 읽기
+        │
+        ▼
+ItemProcessor
+        │
+        ▼
+ItemWriter
+        │
+        ▼
+Database 저장
+```
+
+이때 데이터베이스에 저장하는 과정에서 예외가 발생한다면 해당 Chunk의 데이터베이스 트랜잭션이 롤백될 수 있습니다.
+
+하지만 XML 파일의 스트림 자체는 데이터베이스 트랜잭션에 참여하는 자원이 아닙니다.
+
+따라서 파일의 읽기 상태와 데이터베이스의 저장 결과를 일관되게 관리하기 위해 Spring Batch의 체크포인트와 재시작 기능을 사용합니다.
+
+이 구조를 이해하지 못하면 다음과 같은 문제를 겪을 수 있습니다.
+
+- 데이터베이스 저장은 롤백되었지만 Reader는 이미 다음 Fragment를 읽은 상황
+- 실패한 Chunk의 데이터를 재처리해야 하는 상황
+- 재시작 시 동일한 데이터를 다시 읽는 상황
+- 외부 API 호출이 중복 실행되는 상황
+
+따라서 XML 기반 배치에서도 ItemWriter의 멱등성과 재시작 가능성을 함께 고려해야 합니다.
+
+---
+
+### 실무에서의 활용
+
+StaxEventItemReader는 단순히 XML 파일을 Java 객체로 변환하는 기능뿐 아니라 대용량 XML 처리, 외부 시스템 연동, 재시작, 보안 등 다양한 측면을 고려하여 활용할 수 있습니다.
+
+#### 1. 대용량 XML 파일의 메모리 사용량 관리
+
+대용량 XML을 처리할 때 DOM 방식으로 전체 문서를 메모리에 적재하면 많은 메모리가 필요할 수 있습니다.
+
+반면 StaxEventItemReader는 StAX 기반으로 Fragment를 순차적으로 읽습니다.
+
+따라서 전체 XML 문서를 하나의 DOM 트리로 생성하는 방식을 피할 수 있습니다.
+
+하지만 하나의 Fragment가 지나치게 크면 객체 변환 과정에서 메모리 사용량이 증가할 수 있습니다.
+
+따라서 XML 파일의 전체 크기뿐 아니라 각 Fragment의 크기도 함께 고려해야 합니다.
+
+#### 2. XML Fragment의 단위를 업무 데이터와 일치시키기
+
+Fragment Root Element는 단순히 XML 태그 이름을 지정하는 설정이 아닙니다.
+
+어떤 XML 요소를 하나의 업무 데이터로 처리할 것인지 결정하는 기준입니다.
+
+예를 들어 다음과 같은 XML 구조가 있다고 가정하겠습니다.
+
+```xml
+<orders>
+    <order>
+        <orderId>1001</orderId>
+        <items>
+            <item>
+                <productId>A001</productId>
+            </item>
+        </items>
+    </order>
+</orders>
+```
+
+이때 Fragment Root Element를 order로 설정하면 주문 한 건을 하나의 Item으로 처리할 수 있습니다.
+
+반면 item으로 설정하면 주문의 하위 상품을 개별 Item으로 처리하는 구조가 됩니다.
+
+따라서 Fragment의 단위는 실제 배치가 처리하려는 비즈니스 단위와 일치하도록 설계해야 합니다.
+
+#### 3. XML Namespace 처리
+
+XML은 Namespace를 사용할 수 있습니다.
+
+예를 들어 다음과 같습니다.
+
+```xml
+<trades xmlns="https://example.com/trade">
+    <trade>
+        <isin>KR000001</isin>
+    </trade>
+</trades>
+```
+
+이 경우 요소의 이름은 단순한 문자열 trade만으로 식별되는 것이 아닙니다.
+
+Namespace URI와 로컬 이름을 함께 고려해야 합니다.
+
+JAXB에서는 다음과 같이 Namespace를 지정할 수 있습니다.
+
+```java
+@XmlRootElement(
+        name = "trade",
+        namespace = "https://example.com/trade"
+)
+```
+
+실무에서는 외부 시스템의 XML Namespace와 객체 매핑 설정이 일치하는지 확인해야 합니다.
+
+Namespace가 일치하지 않으면 XML 요소를 찾았더라도 객체 매핑 과정에서 오류가 발생할 수 있습니다.
+
+#### 4. XML Schema를 이용한 데이터 검증
+
+XML은 XSD를 이용하여 문서의 구조를 정의할 수 있습니다.
+
+예를 들어 다음과 같은 사항을 검증할 수 있습니다.
+
+- 특정 요소의 존재 여부
+- 요소의 순서
+- 데이터 타입
+- 필수 속성
+- 숫자 및 문자열의 허용 범위
+
+Spring OXM의 JAXB 구현체는 XML Schema를 이용한 검증 기능을 제공할 수 있습니다.
+
+다만 Schema 검증을 활성화한다고 해서 모든 비즈니스 규칙이 검증되는 것은 아닙니다.
+
+예를 들어 거래 금액이 양수인지 확인하는 것은 XML Schema로 표현할 수도 있지만, 복잡한 업무 규칙은 ItemProcessor에서 검증하는 것이 더 적절할 수 있습니다.
+
+#### 5. XML 외부 엔티티 공격 방지
+
+XML 파서에서는 외부 엔티티를 악용한 공격을 고려해야 합니다.
+
+대표적인 문제가 XXE(XML External Entity)입니다.
+
+XXE는 악의적인 XML 입력이 외부 파일이나 네트워크 리소스에 접근하도록 유도할 수 있는 보안 문제입니다.
+
+Spring Batch의 현재 StaxEventItemReader는 기본적으로 DTD 처리와 외부 엔티티 해석을 비활성화하는 방어적인 XMLInputFactory 설정을 제공합니다.
+
+하지만 별도의 XMLInputFactory를 직접 생성하여 등록하는 경우에는 이러한 보안 설정을 유지해야 합니다.
+
+특히 외부 시스템이나 사용자로부터 전달받은 XML은 신뢰할 수 없는 입력으로 취급하는 것이 좋습니다.
+
+#### 6. XML 역직렬화 라이브러리의 보안 검토
+
+Unmarshaller는 XML 데이터를 Java 객체로 변환합니다.
+
+그런데 사용하는 역직렬화 라이브러리가 임의의 클래스 생성을 허용하거나 지나치게 넓은 타입 매핑을 허용한다면 보안 문제가 발생할 수 있습니다.
+
+따라서 외부 XML을 처리할 때는 허용할 객체 타입을 명확하게 제한하는 것이 좋습니다.
+
+특히 XStream을 사용하는 기존 시스템에서는 허용 타입 설정과 라이브러리의 보안 업데이트 상태를 확인해야 합니다.
+
+#### 7. 파일 처리 중 장애 발생 시 재시작 안정성 확보
+
+StaxEventItemReader는 ExecutionContext를 이용하여 재시작 상태를 관리할 수 있습니다.
+
+하지만 입력 XML 파일이 변경되면 이전에 저장한 Fragment 위치가 더 이상 유효하지 않을 수 있습니다.
+
+따라서 다음과 같은 정보를 함께 관리하는 것이 좋습니다.
+
+| 항목 | 목적 |
+|---|---|
+| 파일명 | 처리 대상 식별 |
+| 파일 크기 | 파일 변경 여부 확인 |
+| 수정 시각 | 파일 변경 여부 확인 |
+| 체크섬 | 동일한 파일인지 검증 |
+| 처리 상태 | 실행 결과 관리 |
+| JobExecution ID | 배치 실행 이력 추적 |
+
+이러한 정보를 관리하면 파일이 변경된 상태에서 잘못된 위치부터 재시작하는 문제를 줄일 수 있습니다.
+
+#### 8. 동일한 XML 파일의 중복 처리 방지
+
+외부 시스템이 동일한 XML 파일을 중복 전송하는 상황도 고려해야 합니다.
+
+예를 들어 같은 거래 데이터가 포함된 XML 파일을 두 번 처리하면 동일한 거래가 중복 저장될 수 있습니다.
+
+이를 방지하기 위해 파일의 체크섬이나 외부 시스템이 제공하는 고유 식별자를 사용할 수 있습니다.
+
+또한 Trade 객체의 거래 식별자를 기준으로 데이터베이스에 Unique Key를 적용하거나 멱등성 있는 저장 로직을 구성할 수 있습니다.
+
+파일 단위 중복 실행 방지와 거래 단위 멱등성은 별도로 관리하는 것이 좋습니다.
+
+#### 9. XML 파싱 오류와 비즈니스 오류 구분
+
+XML 파일을 처리하는 과정에서는 다양한 오류가 발생할 수 있습니다.
+
+예를 들어 다음과 같습니다.
+
+| 오류 | 발생 위치 |
+|---|---|
+| XML 문법 오류 | StAX Parser |
+| Fragment 요소 불일치 | Fragment 탐색 |
+| XML과 객체의 매핑 오류 | Unmarshaller |
+| 필수 필드 누락 | 객체 검증 |
+| 거래 금액 오류 | ItemProcessor |
+| 데이터베이스 제약 조건 오류 | ItemWriter |
+
+이처럼 오류 발생 위치에 따라 처리 전략이 달라집니다.
+
+XML 자체가 잘못된 경우에는 파일 전체를 실패 처리하는 것이 적절할 수 있습니다.
+
+반면 특정 거래의 비즈니스 데이터만 잘못된 경우에는 별도의 오류 처리 정책을 적용할 수 있습니다.
+
+#### 10. XML 파싱 오류에 무조건 Retry를 적용하지 않기
+
+XML 파싱 오류는 동일한 입력을 다시 읽어도 해결되지 않는 경우가 많습니다.
+
+예를 들어 XML 종료 태그가 누락된 경우입니다.
+
+```xml
+<trade>
+    <isin>KR000001</isin>
+```
+
+이 데이터는 XML 문서 형식 자체가 잘못되어 있습니다.
+
+따라서 동일한 데이터를 반복해서 읽더라도 오류가 해결되지 않습니다.
+
+이러한 오류에는 무조건적인 Retry보다는 파일 검증과 오류 이력 관리가 더 적절할 수 있습니다.
+
+반면 XML 파일을 가져오는 외부 저장소의 일시적인 연결 오류라면 재시도 정책을 고려할 수 있습니다.
+
+#### 11. XML 파싱 성능과 객체 생성 비용 측정
+
+StaxEventItemReader는 Fragment를 순차적으로 처리합니다.
+
+하지만 실제 처리 성능은 StAX 파싱 속도뿐 아니라 Unmarshaller의 객체 변환 비용에도 영향을 받습니다.
+
+예를 들어 다음과 같은 단계별 처리 시간을 측정할 수 있습니다.
+
+```text
+XML 파일 읽기 시간
+
+Fragment 탐색 시간
+
+Unmarshaller 처리 시간
+
+ItemProcessor 처리 시간
+
+ItemWriter 처리 시간
+```
+
+이러한 지표를 비교하면 실제 병목 지점을 확인할 수 있습니다.
+
+단순히 XML 파일이 크다는 이유만으로 Reader가 병목이라고 판단하는 것은 적절하지 않습니다.
+
+#### 12. XML 파일의 레코드 개수와 처리 결과 검증
+
+XML 파일에는 여러 Fragment가 존재할 수 있습니다.
+
+예를 들어 10만 개의 trade 요소가 포함되어 있다고 가정하겠습니다.
+
+이때 실제로 처리한 Trade 객체 수가 10만 건인지 확인하는 것이 중요합니다.
+
+Spring Batch의 Read Count, Write Count, Filter Count, Skip Count 등을 활용하여 처리 통계를 확인할 수 있습니다.
+
+다만 ItemProcessor에서 일부 데이터를 필터링하거나 Skip 정책을 사용한 경우에는 읽은 건수와 저장한 건수가 달라질 수 있습니다.
+
+따라서 업무적으로 중요한 데이터라면 XML의 Fragment 개수와 최종 저장 결과를 비교하는 검증 절차를 고려하는 것이 좋습니다.
+
+---
+
+### StaxEventItemReader의 전체 구조
+
+지금까지 살펴본 처리 구조를 하나로 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["XML Document"] --> B["Resource"]
+
+    B --> C["StaxEventItemReader"]
+
+    C --> D["XMLEventReader"]
+
+    D --> E["Fragment Root Element 검색"]
+
+    E --> F["FragmentEventReader"]
+
+    F --> G["XML Fragment 추출"]
+
+    G --> H["Spring OXM"]
+
+    H --> I["Unmarshaller"]
+
+    I --> J["Trade Object"]
+
+    J --> K["Input Chunk"]
+
+    K --> L["ItemProcessor"]
+
+    L --> M["Output Chunk"]
+
+    M --> N["ItemWriter"]
+
+    N --> O["Database / File"]
+```
+
+이 구조에서 중요한 역할을 다시 정리하면 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| Resource | XML 입력 리소스 지정 |
+| StaxEventItemReader | XML Fragment 읽기 및 객체 반환 |
+| XMLEventReader | XML 이벤트 순차 탐색 |
+| FragmentEventReader | Fragment를 독립적인 XML 입력처럼 처리 |
+| Fragment Root Element | 처리할 XML 요소의 기준 |
+| Spring OXM | XML 객체 매핑 추상화 |
+| Unmarshaller | XML Fragment를 Java 객체로 변환 |
+| ItemProcessor | 비즈니스 로직 처리 |
+| ItemWriter | 최종 데이터 저장 |
+
+결국 StaxEventItemReader의 핵심은 **StAX를 이용하여 XML을 Fragment 단위로 읽고, Spring OXM의 Unmarshaller에 객체 변환을 위임하는 구조**입니다.
+
+---
+
+### 정리
+
+Spring Batch의 `StaxEventItemReader`는 XML 파일을 읽고 Java 객체로 변환하기 위한 ItemReader 구현체입니다.
+
+Java에서 XML을 처리하는 대표적인 방식에는 DOM, SAX, StAX가 있습니다.
+
+DOM은 XML 문서 전체를 메모리에 로드하여 트리 형태로 처리합니다.
+
+SAX는 XML을 순차적으로 읽으면서 이벤트를 애플리케이션에 전달하는 Push 기반 방식입니다.
+
+반면 StAX는 애플리케이션이 직접 다음 XML 이벤트를 요청하는 Pull 기반 방식입니다.
+
+StAX는 Iterator API와 Cursor API를 제공합니다.
+
+Iterator API는 XMLEventReader를 사용하여 XML 이벤트 객체를 반환합니다.
+
+Cursor API는 XMLStreamReader를 사용하여 현재 커서 위치의 이벤트 정보를 조회합니다.
+
+Spring Batch의 StaxEventItemReader는 StAX의 Event 기반 API를 이용하여 XML 문서를 처리합니다.
+
+이때 XML 문서 전체를 하나의 객체로 변환하는 것이 아니라, 설정된 Fragment Root Element를 기준으로 XML Fragment를 추출합니다.
+
+각 Fragment는 Spring OXM의 Unmarshaller를 통해 Java 객체로 변환됩니다.
+
+Spring OXM은 XML과 Java 객체 사이의 변환 기술을 추상화한 계층입니다.
+
+Marshaller는 Java 객체를 XML로 변환하고, Unmarshaller는 XML을 Java 객체로 변환합니다.
+
+StaxEventItemReader는 Unmarshaller를 사용하여 XML 데이터를 읽으며, StaxEventItemWriter는 Marshaller를 사용하여 Java 객체를 XML로 저장할 수 있습니다.
+
+또한 StaxEventItemReader는 ItemStream을 기반으로 읽기 상태를 관리하므로 재시작 가능한 배치 작업을 구성할 수 있습니다.
+
+실무에서는 XML Fragment의 크기, Namespace 처리, XML Schema 검증, 외부 엔티티 보안, 역직렬화 라이브러리의 안전성, 재시작 시 파일의 불변성 등을 함께 고려해야 합니다.
+
+특히 XML 파일을 처리할 때 중요한 것은 **문서 전체를 어떤 방식으로 파싱할 것인지뿐 아니라, 어떤 XML 요소를 하나의 업무 데이터로 정의하고 어떤 객체로 변환할 것인지 결정하는 것**입니다.
+
+이러한 구조를 이해하면 XML 기반의 외부 데이터 연동이나 대용량 파일 처리를 안정적으로 설계할 수 있습니다.
+
+#### 한 줄 요약
+
+**StaxEventItemReader는 StAX의 Pull 기반 XML 이벤트 처리 방식으로 XML 문서에서 Fragment를 순차적으로 추출하고, Spring OXM의 Unmarshaller를 통해 각 Fragment를 Java 객체로 변환하여 Chunk 처리 과정에 전달하는 Spring Batch의 XML 전용 ItemReader입니다.**
+
+
+## XML StaxEventItemReader - 예제
+
+### Spring Batch StaxEventItemReader와 XStreamMarshaller를 이용한 XML 파일 처리
+
+Spring Batch는 XML 파일을 읽고 Java 객체로 변환하기 위해 `StaxEventItemReader`를 제공합니다.
+
+이전까지 살펴본 `FlatFileItemReader`는 CSV나 TXT 파일의 한 줄을 읽어 Java 객체로 변환하는 역할을 담당했습니다.
+
+반면 `StaxEventItemReader`는 XML 문서에서 특정 요소를 하나의 **Fragment**로 추출하고, 해당 Fragment를 Java 객체로 변환합니다.
+
+예를 들어 다음과 같은 XML 파일이 있다고 가정하겠습니다.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<customers>
+    <customer>
+        <id>1</id>
+        <name>user1</name>
+        <age>30</age>
+    </customer>
+
+    <customer>
+        <id>2</id>
+        <name>user2</name>
+        <age>29</age>
+    </customer>
+
+    <customer>
+        <id>3</id>
+        <name>user3</name>
+        <age>28</age>
+    </customer>
+</customers>
+```
+
+XML 문서에는 `customers`라는 최상위 요소가 존재합니다.
+
+그 안에는 세 개의 `customer` 요소가 있으며, 각 customer 요소는 하나의 고객 데이터를 표현합니다.
+
+StaxEventItemReader를 사용하면 각각의 customer 요소를 독립적인 XML Fragment로 읽어 Java 객체로 변환할 수 있습니다.
+
+```text
+customers.xml
+      │
+      ▼
+StaxEventItemReader
+      │
+      ├── <customer>...</customer>
+      │          │
+      │          ▼
+      │      Customer 객체 1
+      │
+      ├── <customer>...</customer>
+      │          │
+      │          ▼
+      │      Customer 객체 2
+      │
+      └── <customer>...</customer>
+                 │
+                 ▼
+             Customer 객체 3
+```
+
+이 과정에서 중요한 역할을 담당하는 구성 요소가 `XStreamMarshaller`입니다.
+
+StaxEventItemReader는 XML Fragment를 추출하고, XStreamMarshaller는 해당 XML을 Java 객체로 변환합니다.
+
+두 구성 요소의 역할은 서로 다릅니다.
+
+또한 Spring Batch는 특정 XML 매핑 기술을 직접 구현하지 않고 Spring OXM의 `Unmarshaller` 인터페이스를 활용합니다.
+
+이러한 설계 덕분에 XML 파싱과 객체 변환을 분리할 수 있습니다.
+
+이번에는 StaxEventItemReader의 내부 구조부터 XStreamMarshaller의 Alias 설정, XML Fragment 처리 과정, 실제 Spring Batch Job 구현과 실행 결과까지 자세히 살펴보겠습니다.
+
+---
+
+### 개념
+
+#### StaxEventItemReader란?
+
+`StaxEventItemReader`는 StAX(Streaming API for XML)를 이용하여 XML 문서의 데이터를 읽는 ItemReader 구현체입니다.
+
+StAX는 XML 문서를 순차적으로 읽으면서 필요한 이벤트를 가져오는 Pull 기반 API입니다.
+
+Spring Batch는 이러한 특성을 활용하여 XML 문서 전체를 하나의 객체로 변환하지 않고 특정 XML 요소를 Fragment 단위로 처리합니다.
+
+예를 들어 다음 XML을 살펴보겠습니다.
+
+```xml
+<customers>
+    <customer>
+        <id>1</id>
+        <name>user1</name>
+        <age>30</age>
+    </customer>
+
+    <customer>
+        <id>2</id>
+        <name>user2</name>
+        <age>29</age>
+    </customer>
+</customers>
+```
+
+StaxEventItemReader에서 다음과 같이 설정할 수 있습니다.
+
+```java
+.addFragmentRootElements("customer")
+```
+
+이 설정은 `customer` 요소를 하나의 Fragment로 처리하겠다는 의미입니다.
+
+따라서 각각의 customer 요소는 독립적인 처리 단위가 됩니다.
+
+```text
+XML Document
+     │
+     ▼
+<customers>
+     │
+     ├── Fragment 1
+     │
+     │   <customer>
+     │       <id>1</id>
+     │       <name>user1</name>
+     │       <age>30</age>
+     │   </customer>
+     │
+     └── Fragment 2
+     
+         <customer>
+             <id>2</id>
+             <name>user2</name>
+             <age>29</age>
+         </customer>
+```
+
+StaxEventItemReader는 이러한 Fragment를 읽고 Java 객체로 변환한 뒤 하나의 Item으로 반환합니다.
+
+#### StaxEventItemReader의 특징
+
+| 구분 | 설명 |
+|---|---|
+| 구현 인터페이스 | ItemReader, ItemStream |
+| 입력 데이터 | XML |
+| 처리 단위 | XML Fragment |
+| XML 파싱 | StAX |
+| 이벤트 처리 | XMLEventReader |
+| 객체 변환 | Spring OXM Unmarshaller |
+| Fragment 지정 | Fragment Root Element |
+| 리소스 접근 | Resource |
+| 상태 관리 | ExecutionContext |
+| Chunk 처리 | 지원 |
+| 재시작 기능 | 지원 |
+| 스레드 안전성 | Thread-Safe하지 않음 |
+
+특히 StaxEventItemReader는 하나의 XML Fragment를 Java 객체 하나로 변환하여 반환한다는 특징이 있습니다.
+
+따라서 Chunk Size가 10이라면 일반적인 처리에서는 최대 10개의 XML Fragment를 읽어 하나의 Chunk를 구성합니다.
+
+---
+
+### 왜 StaxEventItemReader를 사용하는가?
+
+#### 1. XML 문서 전체를 메모리에 적재하지 않기 위해
+
+XML 데이터를 처리하는 대표적인 방법 중 하나는 DOM(Document Object Model)입니다.
+
+DOM은 XML 문서 전체를 메모리에 적재한 뒤 노드 트리를 구성합니다.
+
+```text
+XML Document
+      │
+      ▼
+전체 XML 읽기
+      │
+      ▼
+DOM Tree 생성
+      │
+      ▼
+메모리에 전체 노드 유지
+      │
+      ▼
+데이터 처리
+```
+
+이 방식은 문서 전체를 탐색하기 쉽지만, XML 파일이 커지면 메모리 사용량이 증가합니다.
+
+반면 StAX는 XML 문서를 순차적으로 읽습니다.
+
+따라서 문서 전체를 DOM 트리로 구성하지 않고도 필요한 데이터를 처리할 수 있습니다.
+
+```text
+XML Document
+      │
+      ▼
+StAX Parser
+      │
+      ▼
+Fragment 1
+      │
+      ▼
+Java Object 1
+      │
+      ▼
+Fragment 2
+      │
+      ▼
+Java Object 2
+```
+
+이러한 방식은 많은 XML 레코드를 순차적으로 처리하는 배치 시스템에 적합합니다.
+
+다만 **StaxEventItemReader가 XML 전체를 메모리에 적재하지 않는다는 사실과 Unmarshaller가 Fragment를 처리할 때 메모리를 사용하지 않는다는 것은 서로 다른 이야기**입니다.
+
+사용하는 XML 바인딩 기술에 따라 하나의 Fragment를 처리하는 과정에서 추가적인 메모리가 사용될 수 있습니다.
+
+#### 2. XML 파싱과 객체 변환을 분리하기 위해
+
+XML 데이터를 처리하려면 두 가지 작업이 필요합니다.
+
+먼저 XML에서 필요한 데이터의 범위를 찾아야 합니다.
+
+그다음 해당 데이터를 Java 객체로 변환해야 합니다.
+
+Spring Batch는 이 책임을 분리합니다.
+
+```mermaid
+flowchart TD
+    A["XML 파일"] --> B["StaxEventItemReader"]
+    B --> C["XML Fragment 추출"]
+    C --> D["Spring OXM"]
+    D --> E["Unmarshaller"]
+    E --> F["Customer 객체"]
+```
+
+StaxEventItemReader는 XML Fragment를 찾고 추출합니다.
+
+Unmarshaller는 XML Fragment를 Java 객체로 변환합니다.
+
+따라서 XML 객체 변환에 사용하는 기술을 교체하더라도 ItemReader의 기본적인 처리 구조는 유지할 수 있습니다.
+
+#### 3. Chunk 기반 처리와 연결하기 위해
+
+StaxEventItemReader는 XML Fragment를 하나씩 읽어 Item으로 반환합니다.
+
+Spring Batch는 반환된 Item들을 Chunk로 묶어 처리합니다.
+
+예를 들어 XML에 100개의 customer 요소가 있고 Chunk Size를 10으로 설정했다고 가정하겠습니다.
+
+```text
+XML File
+   │
+   ▼
+StaxEventItemReader
+   │
+   ├── Customer 1
+   ├── Customer 2
+   ├── Customer 3
+   │
+   ...
+   │
+   └── Customer 10
+   │
+   ▼
+Chunk 1
+   │
+   ▼
+ItemWriter
+   │
+   ▼
+COMMIT
+```
+
+이후 다음 10개의 Customer 객체를 읽어 새로운 Chunk를 구성합니다.
+
+이러한 방식으로 XML 파일을 대량으로 처리할 수 있습니다.
+
+---
+
+### StaxEventItemReader의 내부 구조
+
+StaxEventItemReader는 XML을 처리하기 위해 여러 구성 요소를 사용합니다.
+
+대표적인 구성 요소는 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| `Resource` | 읽어야 할 XML 파일 지정 |
+| `XMLEventReader` | XML 이벤트를 순차적으로 읽음 |
+| `FragmentEventReader` | Fragment를 독립적인 XML 입력처럼 처리 |
+| `Unmarshaller` | XML Fragment를 Java 객체로 변환 |
+| `fragmentRootElementNames` | Fragment 기준 요소의 이름 관리 |
+| `ExecutionContext` | 재시작을 위한 상태 정보 관리 |
+
+각 구성 요소의 관계는 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    XML["customers.xml"] --> RESOURCE["Resource"]
+
+    RESOURCE --> READER["StaxEventItemReader"]
+
+    READER --> EVENT["XMLEventReader"]
+
+    EVENT --> FRAGMENT["FragmentEventReader"]
+
+    FRAGMENT --> OXM["Spring OXM"]
+
+    OXM --> UNMARSHALLER["Unmarshaller"]
+
+    UNMARSHALLER --> CUSTOMER["Customer 객체"]
+
+    CUSTOMER --> CHUNK["Input Chunk"]
+```
+
+여기서 핵심적인 역할을 하는 구성 요소는 `XMLEventReader`와 `Unmarshaller`입니다.
+
+XMLEventReader는 XML의 이벤트를 읽습니다.
+
+Unmarshaller는 XML 데이터를 Java 객체로 변환합니다.
+
+FragmentEventReader는 두 구성 요소 사이에서 XML Fragment를 독립적으로 처리할 수 있도록 지원합니다.
+
+---
+
+### XMLEventReader의 역할
+
+#### XMLEventReader란?
+
+`XMLEventReader`는 StAX의 Iterator API에서 제공하는 인터페이스입니다.
+
+XML 문서에서 다음 이벤트를 읽을 때 사용합니다.
+
+대표적인 메서드는 다음과 같습니다.
+
+```java
+XMLEvent nextEvent();
+```
+
+이 메서드를 호출하면 XML 문서의 다음 이벤트를 반환합니다.
+
+예를 들어 다음과 같은 XML이 있다고 가정하겠습니다.
+
+```xml
+<customer>
+    <id>1</id>
+    <name>user1</name>
+</customer>
+```
+
+XML 파서는 다음과 같은 이벤트를 순차적으로 처리할 수 있습니다.
+
+```text
+StartElement(customer)
+
+StartElement(id)
+
+Characters(1)
+
+EndElement(id)
+
+StartElement(name)
+
+Characters(user1)
+
+EndElement(name)
+
+EndElement(customer)
+```
+
+XMLEventReader는 이러한 이벤트를 애플리케이션이 필요한 시점에 가져올 수 있도록 지원합니다.
+
+#### XMLEventReader 예제
+
+```java
+import javax.xml.stream.XMLEventReader;
+import javax.xml.stream.XMLInputFactory;
+import javax.xml.stream.events.XMLEvent;
+
+import java.io.FileInputStream;
+
+public class StaxExample {
+
+    public static void main(String[] args) throws Exception {
+
+        XMLInputFactory factory =
+                XMLInputFactory.newFactory();
+
+        // 신뢰할 수 없는 XML의 외부 리소스 접근 방지
+        factory.setProperty(
+                XMLInputFactory.SUPPORT_DTD,
+                false
+        );
+
+        factory.setProperty(
+                XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES,
+                false
+        );
+
+        try (FileInputStream inputStream =
+                     new FileInputStream("customers.xml")) {
+
+            XMLEventReader reader =
+                    factory.createXMLEventReader(inputStream);
+
+            try {
+
+                while (reader.hasNext()) {
+
+                    XMLEvent event = reader.nextEvent();
+
+                    if (event.isStartElement()) {
+
+                        System.out.println(
+                                event.asStartElement()
+                                        .getName()
+                        );
+                    }
+                }
+
+            } finally {
+                reader.close();
+            }
+        }
+    }
+}
+```
+
+이 코드는 XML 문서의 시작 요소를 순차적으로 출력합니다.
+
+다만 StaxEventItemReader를 사용할 때 개발자가 이러한 이벤트 탐색 로직을 직접 작성할 필요는 없습니다.
+
+Spring Batch가 내부적으로 처리하기 때문입니다.
+
+---
+
+### FragmentEventReader의 역할
+
+#### FragmentEventReader란?
+
+`FragmentEventReader`는 XML 문서의 일부를 독립적인 XML 문서처럼 처리할 수 있도록 지원하는 구성 요소입니다.
+
+일반적으로 XML 문서는 하나의 최상위 요소를 가집니다.
+
+예를 들어 다음과 같습니다.
+
+```xml
+<customers>
+    <customer>
+        <id>1</id>
+        <name>user1</name>
+    </customer>
+</customers>
+```
+
+여기서 최상위 요소는 customers입니다.
+
+하지만 StaxEventItemReader가 실제로 객체로 변환하려는 대상은 customer입니다.
+
+따라서 다음 부분을 하나의 Fragment로 처리합니다.
+
+```xml
+<customer>
+    <id>1</id>
+    <name>user1</name>
+</customer>
+```
+
+이 Fragment는 원본 XML 문서의 일부입니다.
+
+FragmentEventReader는 이 부분을 Unmarshaller가 독립적인 XML 문서처럼 처리할 수 있도록 지원합니다.
+
+개념적으로 다음과 같은 이벤트 구조를 제공합니다.
+
+```text
+StartDocument
+      │
+      ▼
+StartElement(customer)
+      │
+      ▼
+StartElement(id)
+      │
+      ▼
+Characters(1)
+      │
+      ▼
+EndElement(id)
+      │
+      ▼
+StartElement(name)
+      │
+      ▼
+Characters(user1)
+      │
+      ▼
+EndElement(name)
+      │
+      ▼
+EndElement(customer)
+      │
+      ▼
+EndDocument
+```
+
+이렇게 하면 Unmarshaller는 customer 요소 하나를 독립적인 XML 입력으로 처리할 수 있습니다.
+
+#### FragmentEventReader가 반드시 DOM Tree를 생성할까?
+
+여기서 한 가지 개념을 정확하게 구분해야 합니다.
+
+**FragmentEventReader 자체가 항상 DOM Tree를 생성하는 것은 아닙니다.**
+
+FragmentEventReader의 핵심 역할은 XML 이벤트 스트림을 Fragment 단위로 제공하는 것입니다.
+
+이후 Fragment를 처리하는 Unmarshaller가 내부적으로 어떤 방식으로 XML을 분석하는지는 사용하는 구현체에 따라 달라집니다.
+
+예를 들어 XStreamMarshaller는 설정된 XML Driver에 따라 DOM 기반 처리를 사용할 수 있습니다.
+
+실제로 Spring Framework 6.0 이후 XStreamMarshaller의 기본 `HierarchicalStreamDriver`는 `DomDriver`입니다.
+
+따라서 XStreamMarshaller 내부에서 DOM 구조가 사용될 수 있지만, 이것을 StaxEventItemReader의 모든 XML 처리에 적용되는 규칙으로 이해해서는 안 됩니다.
+
+이 차이를 구분하면 StAX의 스트리밍 구조와 XML 바인딩 기술의 내부 구현을 정확하게 이해할 수 있습니다.
+
+---
+
+### Spring OXM과 XStreamMarshaller
+
+#### Spring OXM이란?
+
+Spring OXM은 Object/XML Mapping을 추상화한 기술입니다.
+
+Java 객체와 XML 사이의 변환 작업을 공통 인터페이스로 제공합니다.
+
+핵심적인 인터페이스는 두 가지입니다.
+
+| 인터페이스 | 역할 |
+|---|---|
+| Marshaller | Java 객체를 XML로 변환 |
+| Unmarshaller | XML을 Java 객체로 변환 |
+
+변환 방향은 다음과 같습니다.
+
+```mermaid
+flowchart LR
+    A["Java Object"] --> B["Marshaller"]
+    B --> C["XML"]
+
+    C --> D["Unmarshaller"]
+    D --> E["Java Object"]
+```
+
+StaxEventItemReader는 XML 데이터를 읽는 구현체이므로 Unmarshaller가 필요합니다.
+
+반대로 XML 파일을 생성하는 StaxEventItemWriter에서는 Marshaller를 사용합니다.
+
+#### XStreamMarshaller란?
+
+`XStreamMarshaller`는 XStream 라이브러리를 Spring OXM의 Marshaller 및 Unmarshaller 인터페이스와 연결하는 구현체입니다.
+
+즉, 하나의 XStreamMarshaller 객체가 XML 직렬화와 역직렬화 기능을 모두 제공할 수 있습니다.
+
+```text
+XStreamMarshaller
+        │
+        ├── marshal()
+        │       │
+        │       ▼
+        │   Java Object → XML
+        │
+        └── unmarshal()
+                │
+                ▼
+            XML → Java Object
+```
+
+이번에는 XML을 Java 객체로 변환하는 기능을 사용하겠습니다.
+
+---
+
+### XStreamMarshaller의 Alias
+
+#### Alias란?
+
+XStream에서 Alias는 XML의 요소 이름과 Java 클래스 사이의 매핑 관계를 정의하는 기능입니다.
+
+예를 들어 다음과 같은 XML이 있다고 가정하겠습니다.
+
+```xml
+<customer>
+    <id>1</id>
+    <name>user1</name>
+    <age>30</age>
+</customer>
+```
+
+이 XML의 최상위 요소는 customer입니다.
+
+하지만 Java 클래스의 이름은 다음과 같을 수 있습니다.
+
+```java
+package com.example.batch.domain;
+
+public class Customer {
+
+    private long id;
+
+    private String name;
+
+    private int age;
+}
+```
+
+Java 클래스는 `com.example.batch.domain.Customer`라는 이름을 가지고 있습니다.
+
+XStream은 Alias를 통해 XML의 customer 요소를 Customer 클래스로 매핑할 수 있습니다.
+
+```text
+XML Element
+
+<customer>
+    ...
+</customer>
+
+       │
+       ▼
+
+Alias Mapping
+
+"customer" → Customer.class
+
+       │
+       ▼
+
+Java Object
+
+Customer
+```
+
+#### Alias 설정
+
+```java
+Map<String, Class<?>> aliases = new HashMap<>();
+
+aliases.put(
+        "customer",
+        Customer.class
+);
+```
+
+이렇게 설정한 Alias를 XStreamMarshaller에 전달합니다.
+
+```java
+XStreamMarshaller marshaller =
+        new XStreamMarshaller();
+
+marshaller.setAliases(aliases);
+```
+
+이후 XML의 customer 요소를 Customer 객체로 변환할 수 있습니다.
+
+#### 하위 요소도 Alias가 필요할까?
+
+XML에는 다음과 같은 하위 요소가 존재합니다.
+
+```xml
+<id>1</id>
+<name>user1</name>
+<age>30</age>
+```
+
+Customer 클래스에는 다음 필드가 있습니다.
+
+```java
+private long id;
+
+private String name;
+
+private int age;
+```
+
+이처럼 XML 요소 이름과 Java 객체의 필드명이 일치한다면 XStream은 기본적인 필드 매핑 규칙과 타입 변환 기능을 이용하여 값을 설정할 수 있습니다.
+
+따라서 일반적인 상황에서는 `id`, `name`, `age` 각각에 대해 별도의 Alias를 반드시 지정할 필요는 없습니다.
+
+다만 XML 요소 이름과 Java 클래스의 이름이 다르거나, 중첩 객체를 별도의 타입으로 매핑해야 하는 경우에는 추가적인 Alias 또는 매핑 설정이 필요할 수 있습니다.
+
+예를 들어 다음과 같은 중첩 객체가 존재한다면 추가적인 매핑을 고려할 수 있습니다.
+
+```xml
+<customer>
+    <id>1</id>
+    <name>user1</name>
+    <address>
+        <city>Seoul</city>
+    </address>
+</customer>
+```
+
+중첩 객체의 구조와 타입이 단순한 필드 매핑만으로 표현되지 않는다면 별도의 매핑 규칙을 적용할 수 있습니다.
+
+**Alias는 XML의 요소 이름과 타입을 연결하는 설정이지, 모든 필드의 데이터 타입을 일일이 등록해야만 객체가 생성되는 구조는 아닙니다.**
+
+---
+
+### StaxEventItemReader의 내부 실행 순서
+
+이제 StaxEventItemReader가 XML Fragment를 Java 객체로 변환하는 전체 과정을 살펴보겠습니다.
+
+```mermaid
+sequenceDiagram
+    participant Step
+    participant Reader as StaxEventItemReader
+    participant EventReader as XMLEventReader
+    participant Fragment as FragmentEventReader
+    participant OXM as XStreamMarshaller
+
+    Step->>Reader: read()
+
+    Reader->>EventReader: 다음 Fragment 탐색
+
+    EventReader-->>Reader: StartElement(customer)
+
+    Reader->>Fragment: Fragment 이벤트 구성
+
+    Reader->>OXM: unmarshal(Fragment Source)
+
+    OXM->>Fragment: XML 이벤트 읽기
+
+    Fragment-->>OXM: customer Fragment 이벤트
+
+    OXM->>OXM: XML과 Customer 타입 매핑
+
+    OXM-->>Reader: Customer 객체
+
+    Reader-->>Step: Customer 객체 반환
+```
+
+이 과정을 단계별로 분석하겠습니다.
+
+#### 1. Step에서 ItemReader 호출
+
+Spring Batch의 Chunk 처리 엔진은 Reader를 호출합니다.
+
+```java
+Customer customer = customerReader.read();
+```
+
+StaxEventItemReader는 하나의 Customer 객체를 반환해야 합니다.
+
+#### 2. XML Fragment 검색
+
+StaxEventItemReader는 XML 이벤트를 읽으면서 설정한 Fragment Root Element를 찾습니다.
+
+```java
+.addFragmentRootElements("customer")
+```
+
+XML 문서에서 customer 요소의 시작을 찾습니다.
+
+```xml
+<customer>
+```
+
+#### 3. FragmentEventReader 생성
+
+customer 요소를 발견하면 해당 요소를 하나의 Fragment로 처리할 수 있도록 이벤트 판독기를 구성합니다.
+
+FragmentEventReader는 customer의 시작 요소부터 종료 요소까지의 이벤트를 제공합니다.
+
+#### 4. Unmarshaller 호출
+
+StaxEventItemReader는 Fragment를 Unmarshaller에 전달합니다.
+
+내부 흐름을 단순화하면 다음과 같습니다.
+
+```java
+Source source = createFragmentSource();
+
+Customer customer =
+        (Customer) unmarshaller.unmarshal(source);
+
+return customer;
+```
+
+위 코드는 동작 구조를 설명하기 위한 의사 코드입니다.
+
+실제 구현에서는 FragmentEventReader와 StAXSource 등을 이용하여 XML 이벤트를 Unmarshaller에 전달합니다.
+
+#### 5. XStreamMarshaller의 객체 변환
+
+XStreamMarshaller는 Alias와 필드 매핑 규칙을 이용하여 XML을 Java 객체로 변환합니다.
+
+```text
+XML Fragment
+      │
+      ▼
+XStreamMarshaller
+      │
+      ▼
+Alias 조회
+
+"customer" → Customer.class
+      │
+      ▼
+Customer 객체 생성
+      │
+      ├── id = 1
+      ├── name = "user1"
+      └── age = 30
+```
+
+#### 6. Customer 객체 반환
+
+생성된 Customer 객체가 StaxEventItemReader로 반환됩니다.
+
+StaxEventItemReader는 이 객체를 하나의 Item으로 반환합니다.
+
+#### 7. 다음 Fragment 처리
+
+이후 Spring Batch가 다시 `read()`를 호출하면 다음 customer 요소를 읽습니다.
+
+더 이상 Fragment가 존재하지 않으면 `null`을 반환합니다.
+
+---
+
+### 예제: StaxEventItemReader와 XStreamMarshaller로 XML 파일 읽기
+
+이번에는 StaxEventItemReader와 XStreamMarshaller를 이용하여 실제 XML 파일을 Java 객체로 변환하겠습니다.
+
+예제는 Spring Batch 6.0.x 및 Spring Framework 7.x의 패키지 구조를 기준으로 작성합니다.
+
+Spring Batch 5.x에서는 ItemReader 관련 패키지 경로가 다르므로 별도로 구분하겠습니다.
+
+#### 구현 요구사항
+
+다음과 같은 작업을 구현하겠습니다.
+
+1. `customers.xml` 파일에 고객 데이터 3건을 저장합니다.
+2. `StaxEventItemReader`를 이용하여 XML을 읽습니다.
+3. customer 요소를 Fragment Root Element로 지정합니다.
+4. `XStreamMarshaller`에 Customer 타입의 Alias를 설정합니다.
+5. XML Fragment를 Customer 객체로 변환합니다.
+6. Chunk Size를 2로 설정합니다.
+7. ItemWriter에서 변환된 Customer 객체를 출력합니다.
+
+---
+
+### 1. 프로젝트 구조
+
+프로젝트 구조는 다음과 같습니다.
+
+```text
+spring-batch-xml
+│
+├── pom.xml
+│
+└── src
+    └── main
+        ├── java
+        │   └── com/example/batch
+        │       ├── BatchApplication.java
+        │       ├── config
+        │       │   └── CustomerBatchConfig.java
+        │       └── domain
+        │           └── Customer.java
+        │
+        └── resources
+            ├── application.properties
+            └── customers.xml
+```
+
+---
+
+### 2. Maven 의존성 설정
+
+XML 파일을 처리하려면 Spring OXM과 XML 바인딩 구현체가 필요합니다.
+
+이번 예제에서는 XStream을 사용하므로 다음 의존성을 추가합니다.
+
+`pom.xml`은 다음과 같이 구성할 수 있습니다.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="
+             http://maven.apache.org/POM/4.0.0
+             https://maven.apache.org/xsd/maven-4.0.0.xsd">
+
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>4.1.3</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.example</groupId>
+    <artifactId>spring-batch-xml</artifactId>
+    <version>0.0.1-SNAPSHOT</version>
+
+    <properties>
+        <java.version>21</java.version>
+    </properties>
+
+    <dependencies>
+
+        <!-- Spring Batch + JDBC JobRepository -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-batch-jdbc</artifactId>
+        </dependency>
+
+        <!-- Spring OXM -->
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-oxm</artifactId>
+        </dependency>
+
+        <!-- XStream -->
+        <dependency>
+            <groupId>com.thoughtworks.xstream</groupId>
+            <artifactId>xstream</artifactId>
+            <version>1.4.21</version>
+        </dependency>
+
+        <!-- 예제용 메타데이터 데이터베이스 -->
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- Test -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+
+</project>
+```
+
+주요 의존성의 역할은 다음과 같습니다.
+
+| 의존성 | 역할 |
+|---|---|
+| spring-boot-starter-batch-jdbc | Spring Batch와 JDBC 기반 JobRepository 구성 |
+| spring-oxm | Marshaller, Unmarshaller 추상화 제공 |
+| xstream | XML과 Java 객체의 직렬화·역직렬화 |
+| h2 | 배치 메타데이터 저장을 위한 데이터베이스 |
+| spring-boot-starter-test | 테스트 환경 구성 |
+
+여기서 Spring OXM과 XStream은 서로 다른 역할을 담당합니다.
+
+Spring OXM은 객체 변환 인터페이스를 정의합니다.
+
+XStream은 실제 XML 직렬화와 역직렬화 기능을 제공합니다.
+
+StaxEventItemReader는 Spring OXM의 Unmarshaller 인터페이스를 사용하므로 특정 구현체에 직접 의존하지 않습니다.
+
+---
+
+### 3. XML 파일 생성
+
+`src/main/resources/customers.xml` 파일을 생성합니다.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<customers>
+
+    <customer>
+        <id>1</id>
+        <name>user1</name>
+        <age>30</age>
+    </customer>
+
+    <customer>
+        <id>2</id>
+        <name>user2</name>
+        <age>29</age>
+    </customer>
+
+    <customer>
+        <id>3</id>
+        <name>user3</name>
+        <age>28</age>
+    </customer>
+
+</customers>
+```
+
+XML 문서에는 세 개의 customer 요소가 존재합니다.
+
+각 customer 요소는 하나의 Customer 객체에 대응합니다.
+
+Fragment Root Element는 다음과 같이 설정할 예정입니다.
+
+```java
+.addFragmentRootElements("customer")
+```
+
+따라서 customers 요소 전체를 하나의 객체로 변환하는 것이 아니라, 각 customer 요소를 독립적으로 처리합니다.
+
+---
+
+### 4. Customer 클래스 생성
+
+XML 데이터를 매핑할 Customer 클래스를 생성합니다.
+
+```java
+package com.example.batch.domain;
+
+public class Customer {
+
+    private long id;
+
+    private String name;
+
+    private int age;
+
+    public Customer() {
+    }
+
+    public Customer(
+            long id,
+            String name,
+            int age
+    ) {
+        this.id = id;
+        this.name = name;
+        this.age = age;
+    }
+
+    public long getId() {
+        return id;
+    }
+
+    public void setId(long id) {
+        this.id = id;
+    }
+
+    public String getName() {
+        return name;
+    }
+
+    public void setName(String name) {
+        this.name = name;
+    }
+
+    public int getAge() {
+        return age;
+    }
+
+    public void setAge(int age) {
+        this.age = age;
+    }
+
+    @Override
+    public String toString() {
+
+        return "Customer{" +
+                "id=" + id +
+                ", name='" + name + '\'' +
+                ", age=" + age +
+                '}';
+    }
+}
+```
+
+Customer는 세 개의 필드를 가지고 있습니다.
+
+| 필드 | 타입 | XML 요소 |
+|---|---|---|
+| id | long | id |
+| name | String | name |
+| age | int | age |
+
+XStream은 XML 요소 이름과 객체의 필드명을 기준으로 데이터를 매핑할 수 있습니다.
+
+이번 예제에서는 XML 요소 이름과 객체의 필드명을 동일하게 구성했습니다.
+
+---
+
+### 5. XStreamMarshaller 설정
+
+이번 예제에서 가장 중요한 부분입니다.
+
+XStreamMarshaller는 Spring OXM의 Marshaller와 Unmarshaller 역할을 수행합니다.
+
+먼저 XML 요소 이름과 Java 클래스 사이의 Alias를 정의합니다.
+
+```java
+Map<String, Class<?>> aliases = new HashMap<>();
+
+aliases.put(
+        "customer",
+        Customer.class
+);
+```
+
+이 설정의 의미는 다음과 같습니다.
+
+```text
+XML
+
+<customer>
+    ...
+</customer>
+
+       │
+       ▼
+
+Alias
+
+customer → Customer.class
+
+       │
+       ▼
+
+Java
+
+Customer 객체
+```
+
+이후 XStreamMarshaller를 생성합니다.
+
+```java
+XStreamMarshaller marshaller =
+        new XStreamMarshaller();
+
+marshaller.setAliases(aliases);
+```
+
+하지만 이 설정만으로 외부 XML을 안전하게 역직렬화할 수 있다고 판단해서는 안 됩니다.
+
+XStream은 Java 객체의 역직렬화를 지원하는 라이브러리이므로 허용할 타입을 명시적으로 제한해야 합니다.
+
+이번 예제에서는 Customer 타입만 허용하도록 설정하겠습니다.
+
+```java
+marshaller.setSupportedClasses(
+        Customer.class
+);
+```
+
+또한 XStream의 타입 권한을 명시적으로 설정합니다.
+
+```java
+marshaller.setTypePermissions(
+        new ExplicitTypePermission(
+                new String[]{
+                        Customer.class.getName()
+                }
+        )
+);
+```
+
+이 설정은 XStream이 역직렬화할 수 있는 사용자 정의 타입의 범위를 제한하기 위한 것입니다.
+
+기본적인 문자열과 숫자 타입은 XStream의 기본 변환 기능을 이용할 수 있습니다.
+
+다만 실제 운영 환경에서 중첩 객체나 컬렉션을 처리해야 한다면 필요한 타입만 추가로 허용하도록 구성해야 합니다.
+
+#### XStreamMarshaller Bean 생성
+
+최종적으로 다음과 같이 작성합니다.
+
+```java
+@Bean
+public XStreamMarshaller itemUnmarshaller() {
+
+    Map<String, Class<?>> aliases =
+            new HashMap<>();
+
+    aliases.put(
+            "customer",
+            Customer.class
+    );
+
+    XStreamMarshaller marshaller =
+            new XStreamMarshaller();
+
+    marshaller.setAliases(aliases);
+
+    marshaller.setSupportedClasses(
+            Customer.class
+    );
+
+    marshaller.setTypePermissions(
+            new ExplicitTypePermission(
+                    new String[]{
+                            Customer.class.getName()
+                    }
+            )
+    );
+
+    return marshaller;
+}
+```
+
+여기서 중요한 설정은 세 가지입니다.
+
+`setAliases()`는 XML 요소 이름과 Java 클래스를 연결합니다.
+
+`setSupportedClasses()`는 Spring OXM 계층에서 지원할 타입을 제한합니다.
+
+`setTypePermissions()`는 XStream의 역직렬화 타입 권한을 제한합니다.
+
+이러한 설정은 특히 외부 시스템에서 전달받은 XML을 처리할 때 중요합니다.
+
+---
+
+### 6. StaxEventItemReader 생성
+
+이제 XStreamMarshaller를 이용하여 XML 데이터를 읽는 Reader를 생성하겠습니다.
+
+Spring Batch는 `StaxEventItemReaderBuilder`를 제공합니다.
+
+```java
+@Bean
+@StepScope
+public StaxEventItemReader<Customer> customerItemReader(
+        XStreamMarshaller itemUnmarshaller
+) {
+
+    return new StaxEventItemReaderBuilder<Customer>()
+            .name("customerXmlReader")
+            .resource(
+                    new ClassPathResource("customers.xml")
+            )
+            .addFragmentRootElements("customer")
+            .unmarshaller(itemUnmarshaller)
+            .saveState(true)
+            .build();
+}
+```
+
+각 API의 역할을 살펴보겠습니다.
+
+#### name()
+
+```java
+.name("customerXmlReader")
+```
+
+Reader의 이름을 지정합니다.
+
+이 이름은 ExecutionContext에 저장되는 상태 정보의 키를 구분하는 데 사용됩니다.
+
+#### resource()
+
+```java
+.resource(
+        new ClassPathResource("customers.xml")
+)
+```
+
+읽어야 할 XML 파일을 지정합니다.
+
+ClassPathResource는 클래스패스에 존재하는 리소스를 읽을 때 사용합니다.
+
+운영 환경에서 외부 시스템이 전달하는 파일을 읽는다면 FileSystemResource를 사용할 수 있습니다.
+
+#### addFragmentRootElements()
+
+```java
+.addFragmentRootElements("customer")
+```
+
+XML Fragment를 구분하는 기준 요소를 지정합니다.
+
+이 설정에 따라 StaxEventItemReader는 customer 요소를 찾아 하나의 Fragment로 처리합니다.
+
+#### unmarshaller()
+
+```java
+.unmarshaller(itemUnmarshaller)
+```
+
+XML Fragment를 Java 객체로 변환할 Unmarshaller를 등록합니다.
+
+이번 예제에서는 XStreamMarshaller를 사용합니다.
+
+#### saveState()
+
+```java
+.saveState(true)
+```
+
+Reader의 상태 정보를 ExecutionContext에 저장하도록 설정합니다.
+
+배치가 중단된 뒤 재시작할 때 이전에 처리한 위치를 복원하는 데 활용할 수 있습니다.
+
+---
+
+### 7. Job과 Step 구성
+
+이제 XML 파일을 읽고 Chunk 단위로 처리하는 전체 Job을 구성하겠습니다.
+
+```java
+package com.example.batch.config;
+
+import java.util.HashMap;
+import java.util.Map;
+
+import com.example.batch.domain.Customer;
+
+import com.thoughtworks.xstream.security.ExplicitTypePermission;
+
+import org.springframework.batch.core.configuration.annotation.StepScope;
+
+import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.builder.JobBuilder;
+
+import org.springframework.batch.core.repository.JobRepository;
+
+import org.springframework.batch.core.step.Step;
+import org.springframework.batch.core.step.builder.StepBuilder;
+
+import org.springframework.batch.infrastructure.item.ItemWriter;
+
+import org.springframework.batch.infrastructure.item.xml.StaxEventItemReader;
+import org.springframework.batch.infrastructure.item.xml.builder.StaxEventItemReaderBuilder;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import org.springframework.core.io.ClassPathResource;
+
+import org.springframework.oxm.xstream.XStreamMarshaller;
+
+import org.springframework.transaction.PlatformTransactionManager;
+
+@Configuration
+public class CustomerBatchConfig {
+
+    @Bean
+    public Job customerJob(
+            JobRepository jobRepository,
+            Step customerStep
+    ) {
+
+        return new JobBuilder(
+                "customerJob",
+                jobRepository
+        )
+                .start(customerStep)
+                .build();
+    }
+
+    @Bean
+    public Step customerStep(
+            JobRepository jobRepository,
+            PlatformTransactionManager transactionManager,
+            StaxEventItemReader<Customer> customerItemReader,
+            ItemWriter<Customer> customerItemWriter
+    ) {
+
+        return new StepBuilder(
+                "customerStep",
+                jobRepository
+        )
+                .<Customer, Customer>chunk(2)
+                .transactionManager(transactionManager)
+                .reader(customerItemReader)
+                .writer(customerItemWriter)
+                .build();
+    }
+
+    @Bean
+    public XStreamMarshaller itemUnmarshaller() {
+
+        Map<String, Class<?>> aliases =
+                new HashMap<>();
+
+        aliases.put(
+                "customer",
+                Customer.class
+        );
+
+        XStreamMarshaller marshaller =
+                new XStreamMarshaller();
+
+        marshaller.setAliases(aliases);
+
+        marshaller.setSupportedClasses(
+                Customer.class
+        );
+
+        marshaller.setTypePermissions(
+                new ExplicitTypePermission(
+                        new String[]{
+                                Customer.class.getName()
+                        }
+                )
+        );
+
+        return marshaller;
+    }
+
+    @Bean
+    @StepScope
+    public StaxEventItemReader<Customer> customerItemReader(
+            XStreamMarshaller itemUnmarshaller
+    ) {
+
+        return new StaxEventItemReaderBuilder<Customer>()
+                .name("customerXmlReader")
+                .resource(
+                        new ClassPathResource(
+                                "customers.xml"
+                        )
+                )
+                .addFragmentRootElements("customer")
+                .unmarshaller(itemUnmarshaller)
+                .saveState(true)
+                .build();
+    }
+
+    @Bean
+    public ItemWriter<Customer> customerItemWriter() {
+
+        return chunk -> {
+
+            System.out.println(
+                    "WRITE CHUNK SIZE: " + chunk.size()
+            );
+
+            for (Customer customer : chunk) {
+
+                System.out.println(
+                        "WRITE: " + customer
+                );
+            }
+        };
+    }
+}
+```
+
+이 설정은 하나의 XML 파일을 읽고 Customer 객체로 변환하여 출력하는 배치 작업입니다.
+
+Step에서는 Chunk Size를 2로 설정했습니다.
+
+```java
+.<Customer, Customer>chunk(2)
+```
+
+따라서 Customer 객체를 최대 2개씩 읽어 ItemWriter에 전달합니다.
+
+---
+
+### 8. Spring Boot 실행 설정
+
+애플리케이션 실행 클래스를 생성합니다.
+
+```java
+package com.example.batch;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BatchApplication {
+
+    public static void main(String[] args) {
+
+        SpringApplication.run(
+                BatchApplication.class,
+                args
+        );
+    }
+}
+```
+
+그리고 `application.properties`를 작성합니다.
+
+```properties
+spring.application.name=spring-batch-xml
+
+spring.datasource.url=jdbc:h2:mem:batchdb
+spring.datasource.driver-class-name=org.h2.Driver
+spring.datasource.username=sa
+spring.datasource.password=
+
+spring.batch.jdbc.initialize-schema=always
+
+spring.batch.job.enabled=true
+```
+
+이 예제에서는 H2 데이터베이스를 사용하여 Spring Batch의 실행 메타데이터를 관리합니다.
+
+Reader가 XML을 읽고 Writer가 로그를 출력하므로, 실제 Customer 데이터는 데이터베이스에 저장하지 않습니다.
+
+실제 운영 환경에서는 영속적인 데이터베이스를 이용하여 JobRepository를 구성하는 것이 좋습니다.
+
+#### 애플리케이션 실행
+
+Maven 프로젝트라면 다음 명령으로 실행할 수 있습니다.
+
+```bash
+mvn spring-boot:run
+```
+
+정상적으로 실행되면 Spring Boot가 시작되고, 구성된 Job이 실행됩니다.
+
+---
+
+### 9. 실행 결과
+
+현재 XML에는 세 개의 customer 요소가 존재합니다.
+
+```xml
+<customers>
+    <customer>...</customer>
+    <customer>...</customer>
+    <customer>...</customer>
+</customers>
+```
+
+Chunk Size는 2입니다.
+
+따라서 실제 데이터를 포함하는 Chunk는 두 개입니다.
+
+#### 첫 번째 Chunk
+
+첫 번째 `read()`가 호출됩니다.
+
+```text
+StaxEventItemReader.read()
+        │
+        ▼
+첫 번째 customer Fragment
+        │
+        ▼
+XStreamMarshaller.unmarshal()
+        │
+        ▼
+Customer {
+    id = 1,
+    name = "user1",
+    age = 30
+}
+```
+
+두 번째 `read()`가 호출됩니다.
+
+```text
+StaxEventItemReader.read()
+        │
+        ▼
+두 번째 customer Fragment
+        │
+        ▼
+XStreamMarshaller.unmarshal()
+        │
+        ▼
+Customer {
+    id = 2,
+    name = "user2",
+    age = 29
+}
+```
+
+Chunk Size가 2이므로 ItemWriter가 호출됩니다.
+
+```text
+WRITE CHUNK SIZE: 2
+
+WRITE: Customer{id=1, name='user1', age=30}
+
+WRITE: Customer{id=2, name='user2', age=29}
+```
+
+#### 두 번째 Chunk
+
+이후 세 번째 customer 요소를 읽습니다.
+
+```text
+StaxEventItemReader.read()
+        │
+        ▼
+세 번째 customer Fragment
+        │
+        ▼
+Customer {
+    id = 3,
+    name = "user3",
+    age = 28
+}
+```
+
+이후 더 이상 customer Fragment가 없으므로 Reader가 `null`을 반환합니다.
+
+마지막 Chunk에는 Customer 객체 하나만 존재합니다.
+
+따라서 다음과 같이 출력됩니다.
+
+```text
+WRITE CHUNK SIZE: 1
+
+WRITE: Customer{id=3, name='user3', age=28}
+```
+
+이후 Step이 종료됩니다.
+
+#### 전체 실행 결과
+
+| Chunk | Fragment | 변환된 객체 | Writer 호출 |
+|---|---|---:|---:|
+| Chunk 1 | customer 1, customer 2 | 2건 | 1회 |
+| Chunk 2 | customer 3 | 1건 | 1회 |
+| 합계 | 3개 Fragment | 3건 | 2회 |
+
+여기서 중요한 점은 XML Fragment 하나가 ItemReader의 Item 하나에 대응한다는 것입니다.
+
+따라서 Chunk Size는 XML 태그의 개수가 아니라 Reader가 반환한 Java 객체의 개수를 기준으로 적용됩니다.
+
+---
+
+### StaxEventItemReader의 실제 호출 흐름
+
+지금까지 작성한 코드를 기준으로 전체 실행 흐름을 정리하면 다음과 같습니다.
+
+```mermaid
+sequenceDiagram
+    participant Job
+    participant Step
+    participant Reader as StaxEventItemReader
+    participant Event as XMLEventReader
+    participant Fragment as FragmentEventReader
+    participant XStream as XStreamMarshaller
+    participant Writer as ItemWriter
+
+    Job->>Step: Step 실행
+
+    loop Chunk Size만큼 반복
+        Step->>Reader: read()
+
+        Reader->>Event: Fragment Root Element 탐색
+
+        Event-->>Reader: customer 시작 요소
+
+        Reader->>Fragment: Fragment 구성
+
+        Reader->>XStream: unmarshal()
+
+        XStream->>Fragment: XML 이벤트 읽기
+
+        Fragment-->>XStream: XML Fragment
+
+        XStream->>XStream: Alias 및 필드 매핑
+
+        XStream-->>Reader: Customer 객체
+
+        Reader-->>Step: Customer 반환
+    end
+
+    Step->>Writer: write(Chunk<Customer>)
+
+    Writer-->>Step: 처리 완료
+
+    Step->>Step: 트랜잭션 Commit
+```
+
+전체 과정에서 중요한 역할은 다음과 같습니다.
+
+StaxEventItemReader는 XML 문서에서 Fragment를 찾습니다.
+
+FragmentEventReader는 해당 Fragment를 독립적인 XML 입력처럼 처리할 수 있도록 합니다.
+
+XStreamMarshaller는 Alias와 필드 매핑 규칙에 따라 Fragment를 Customer 객체로 변환합니다.
+
+이렇게 생성된 Customer 객체는 Chunk에 저장됩니다.
+
+Chunk Size에 도달하면 ItemWriter가 호출됩니다.
+
+---
+
+### XStreamMarshaller 대신 Jaxb2Marshaller를 사용할 수 있을까?
+
+Spring Batch는 특정한 XML 바인딩 기술을 강제하지 않습니다.
+
+따라서 XStreamMarshaller 대신 `Jaxb2Marshaller`를 사용할 수도 있습니다.
+
+두 구현체는 모두 Spring OXM의 Unmarshaller 인터페이스를 구현합니다.
+
+```text
+StaxEventItemReader
+        │
+        ▼
+Unmarshaller
+        │
+        ├── XStreamMarshaller
+        │
+        └── Jaxb2Marshaller
+```
+
+Jaxb2Marshaller를 사용하는 경우에는 JAXB 어노테이션을 이용하여 XML과 객체의 관계를 정의할 수 있습니다.
+
+예를 들어 다음과 같습니다.
+
+```java
+@XmlRootElement(name = "customer")
+@XmlAccessorType(XmlAccessType.FIELD)
+public class Customer {
+
+    @XmlElement
+    private long id;
+
+    @XmlElement
+    private String name;
+
+    @XmlElement
+    private int age;
+
+    public Customer() {
+    }
+}
+```
+
+Unmarshaller는 다음과 같이 구성할 수 있습니다.
+
+```java
+@Bean
+public Jaxb2Marshaller itemUnmarshaller() {
+
+    Jaxb2Marshaller marshaller =
+            new Jaxb2Marshaller();
+
+    marshaller.setClassesToBeBound(
+            Customer.class
+    );
+
+    return marshaller;
+}
+```
+
+이후 Reader에서는 동일하게 Unmarshaller를 등록하면 됩니다.
+
+```java
+.unmarshaller(itemUnmarshaller)
+```
+
+즉, XML 객체 변환 구현체를 변경하더라도 StaxEventItemReader의 기본적인 구조는 유지됩니다.
+
+#### XStreamMarshaller와 Jaxb2Marshaller 비교
+
+| 구분 | XStreamMarshaller | Jaxb2Marshaller |
+|---|---|---|
+| 기반 기술 | XStream | JAXB |
+| 객체 매핑 | Alias 및 필드 매핑 | JAXB 어노테이션 |
+| Spring OXM 연동 | 지원 | 지원 |
+| XML Namespace | 제한적인 지원 | 상대적으로 적합 |
+| XML Schema 기반 처리 | 목적에 따라 별도 구성 | 지원 |
+| 역직렬화 보안 | 허용 타입 제한 필수 | XML 파서 및 바인딩 보안 설정 필요 |
+| 주요 활용 | 단순한 XML 직렬화 구조, 기존 XStream 시스템 | 명확한 XML 계약 및 스키마 기반 시스템 |
+
+외부 시스템과 XML Schema를 이용하여 데이터를 교환하는 경우에는 JAXB 기반 매핑이 적합한 경우가 많습니다.
+
+반면 기존 시스템에서 XStream을 사용하고 있다면 XStreamMarshaller를 통해 같은 매핑 방식을 유지할 수 있습니다.
+
+---
+
+### Spring Batch 버전별 API 차이
+
+Spring Batch 5.x와 6.x에서는 StaxEventItemReader의 기본적인 동작 원리는 유지되지만 패키지 구조가 변경되었습니다.
+
+#### Spring Batch 5.x
+
+```java
+import org.springframework.batch.item.xml.StaxEventItemReader;
+
+import org.springframework.batch.item.xml.builder.StaxEventItemReaderBuilder;
+```
+
+#### Spring Batch 6.x
+
+```java
+import org.springframework.batch.infrastructure.item.xml.StaxEventItemReader;
+
+import org.springframework.batch.infrastructure.item.xml.builder.StaxEventItemReaderBuilder;
+```
+
+따라서 Spring Batch 5.x에서 6.x로 마이그레이션하는 경우에는 패키지 경로를 변경해야 합니다.
+
+또한 Spring Batch 6.0부터 StaxEventItemReader는 Unmarshaller를 생성자로 전달하는 방식을 지원합니다.
+
+예를 들어 다음과 같이 구성할 수 있습니다.
+
+```java
+StaxEventItemReader<Customer> reader =
+        new StaxEventItemReader<>(
+                itemUnmarshaller
+        );
+```
+
+Spring Batch 6.1에서는 기존 `setUnmarshaller()` Setter가 Deprecated로 지정되었으며 생성자 주입을 권장합니다.
+
+Builder를 사용할 때는 계속해서 다음과 같은 설정 방식을 사용할 수 있습니다.
+
+```java
+return new StaxEventItemReaderBuilder<Customer>()
+        .name("customerXmlReader")
+        .resource(
+                new ClassPathResource("customers.xml")
+        )
+        .addFragmentRootElements("customer")
+        .unmarshaller(itemUnmarshaller)
+        .build();
+```
+
+따라서 직접 생성하는 방식과 Builder를 사용하는 방식을 구분하면 버전별 변경 사항을 이해하기 쉽습니다.
+
+---
+
+### 실무에서의 활용
+
+StaxEventItemReader는 XML 파일을 읽는 기능뿐 아니라 외부 시스템 연동, 대용량 데이터 처리, 트랜잭션 관리, 재시작, 보안 등 다양한 측면에서 활용할 수 있습니다.
+
+#### 1. 외부 시스템에서 수신한 XML 파일 처리
+
+외부 시스템이 XML 파일을 전달하는 경우 StaxEventItemReader를 이용하여 데이터를 처리할 수 있습니다.
+
+예를 들어 다음과 같은 구조입니다.
+
+```text
+외부 시스템
+     │
+     ▼
+XML 파일 생성
+     │
+     ▼
+파일 수신
+     │
+     ▼
+StaxEventItemReader
+     │
+     ▼
+Customer 객체
+     │
+     ▼
+ItemProcessor
+     │
+     ▼
+ItemWriter
+     │
+     ▼
+Database
+```
+
+이러한 방식은 XML을 기반으로 데이터를 교환하는 외부 시스템과 연동할 때 유용합니다.
+
+#### 2. XML Fragment의 기준을 비즈니스 단위와 일치시키기
+
+Fragment Root Element는 어떤 XML 요소를 하나의 Item으로 처리할지 결정합니다.
+
+예를 들어 다음과 같은 XML이 있다고 가정하겠습니다.
+
+```xml
+<orders>
+    <order>
+        <orderId>1001</orderId>
+        <items>
+            <item>
+                <productId>A001</productId>
+            </item>
+            <item>
+                <productId>A002</productId>
+            </item>
+        </items>
+    </order>
+</orders>
+```
+
+여기서 order를 Fragment 기준으로 설정하면 주문 한 건을 하나의 Item으로 처리합니다.
+
+반면 item을 Fragment 기준으로 설정하면 주문에 포함된 상품 하나를 처리 단위로 삼는 구조를 고려할 수 있습니다.
+
+다만 후자의 경우 부모 주문 정보가 필요한지, Fragment 자체가 독립적으로 역직렬화 가능한지 등을 추가로 검토해야 합니다.
+
+따라서 Fragment 기준은 XML의 태그 구조뿐 아니라 실제 비즈니스 처리 단위까지 고려하여 결정해야 합니다.
+
+#### 3. XStream의 역직렬화 타입 제한
+
+XStream은 XML을 Java 객체로 역직렬화할 수 있습니다.
+
+하지만 역직렬화할 수 있는 타입의 범위를 지나치게 넓게 허용하면 보안 문제가 발생할 수 있습니다.
+
+따라서 외부 XML을 처리하는 경우에는 지원할 타입을 제한해야 합니다.
+
+```java
+marshaller.setSupportedClasses(
+        Customer.class
+);
+```
+
+그리고 XStream의 타입 권한도 제한할 수 있습니다.
+
+```java
+marshaller.setTypePermissions(
+        new ExplicitTypePermission(
+                new String[]{
+                        Customer.class.getName()
+                }
+        )
+);
+```
+
+운영 환경에서는 여기에 더해 실제로 필요한 Converter만 허용하는 전략까지 검토하는 것이 좋습니다.
+
+특히 XStream을 외부에서 전달받은 신뢰할 수 없는 XML의 역직렬화에 사용하는 것은 신중하게 판단해야 합니다.
+
+#### 4. XML 외부 엔티티 공격 방지
+
+XML 파서에서는 XXE(XML External Entity) 공격을 고려해야 합니다.
+
+예를 들어 XML이 외부 파일이나 네트워크 리소스를 참조하도록 악용될 수 있습니다.
+
+따라서 XML 파서를 직접 구성한다면 DTD 및 외부 엔티티 처리 설정을 제한해야 합니다.
+
+```java
+XMLInputFactory factory =
+        XMLInputFactory.newFactory();
+
+factory.setProperty(
+        XMLInputFactory.SUPPORT_DTD,
+        false
+);
+
+factory.setProperty(
+        XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES,
+        false
+);
+```
+
+Spring Batch에서 제공하는 기본 XML 파서 설정은 이러한 위험을 줄이기 위한 방어적인 설정을 포함합니다.
+
+하지만 XMLInputFactory를 직접 교체하는 경우에는 보안 설정을 유지해야 합니다.
+
+#### 5. XML Namespace와 객체 매핑 구분
+
+XML은 Namespace를 사용할 수 있습니다.
+
+예를 들어 다음과 같습니다.
+
+```xml
+<customers xmlns="https://example.com/customer">
+    <customer>
+        <id>1</id>
+        <name>user1</name>
+        <age>30</age>
+    </customer>
+</customers>
+```
+
+이 경우 요소의 이름은 단순한 문자열 customer만으로 완전히 표현되지 않습니다.
+
+Namespace URI와 로컬 이름을 함께 고려해야 합니다.
+
+XStream은 기본적으로 복잡한 XML Namespace 기반 데이터 바인딩에 적합하지 않을 수 있습니다.
+
+따라서 Namespace가 중요한 XML 계약에서는 JAXB 기반 매핑을 사용하는 것이 더 적절할 수 있습니다.
+
+#### 6. XML Fragment의 크기 제한
+
+StaxEventItemReader는 XML 문서 전체를 메모리에 적재하지 않습니다.
+
+하지만 하나의 Fragment가 지나치게 크다면 Unmarshaller에서 많은 메모리를 사용할 수 있습니다.
+
+예를 들어 하나의 customer 요소에 수만 개의 하위 요소가 포함되어 있다면 해당 Fragment를 Java 객체로 변환하는 과정에서 메모리 사용량이 증가할 수 있습니다.
+
+따라서 대용량 XML을 처리할 때는 전체 XML 파일의 크기뿐 아니라 각 Fragment의 크기도 확인해야 합니다.
+
+#### 7. Chunk Size와 XML Fragment의 관계 이해
+
+Chunk Size는 XML 문서의 태그 개수가 아니라 ItemReader가 반환한 객체의 개수를 기준으로 적용됩니다.
+
+예를 들어 다음과 같은 XML이 있다고 가정하겠습니다.
+
+```text
+customer Fragment 1
+
+customer Fragment 2
+
+customer Fragment 3
+
+customer Fragment 4
+
+customer Fragment 5
+```
+
+Chunk Size가 2라면 다음과 같이 처리할 수 있습니다.
+
+```text
+Chunk 1
+Customer 1
+Customer 2
+
+Chunk 2
+Customer 3
+Customer 4
+
+Chunk 3
+Customer 5
+```
+
+따라서 XML 문서에 포함된 Fragment 수와 Chunk Size를 함께 고려하여 처리 성능을 조정해야 합니다.
+
+#### 8. XML Reader의 상태 관리와 재시작
+
+StaxEventItemReader는 ItemStream을 구현하여 읽기 상태를 관리합니다.
+
+따라서 ExecutionContext에 현재 처리 위치를 저장할 수 있습니다.
+
+예를 들어 100개의 Customer Fragment가 존재하고 Chunk Size가 10이라고 가정하겠습니다.
+
+```text
+Chunk 1
+Customer 1 ~ 10
+COMMIT
+
+Chunk 2
+Customer 11 ~ 20
+COMMIT
+
+Chunk 3
+Customer 21 ~ 30
+ERROR
+```
+
+정상적으로 커밋된 위치가 저장되어 있다면 배치를 재시작할 때 해당 체크포인트를 기준으로 처리를 이어갈 수 있습니다.
+
+다만 StaxEventItemReader의 읽기 위치는 XML 파일과 별도의 트랜잭션 자원으로 관리됩니다.
+
+또한 XML 파일의 내용이 변경되면 이전에 저장한 위치가 더 이상 올바르지 않을 수 있습니다.
+
+따라서 재시작 가능한 XML 배치에서는 입력 파일의 불변성을 보장하는 것이 중요합니다.
+
+#### 9. 재시작 시 XML 재탐색 비용 고려
+
+StaxEventItemReader는 이전에 저장된 Item 위치로 이동하기 위해 XML Fragment를 다시 탐색할 수 있습니다.
+
+따라서 매우 큰 XML 파일의 후반부에서 재시작하는 경우 상태 복원에도 일정한 시간이 소요될 수 있습니다.
+
+이러한 비용이 중요하다면 입력 XML을 여러 파일로 분리하거나, 사전에 데이터를 정규화된 저장소에 적재한 뒤 배치를 처리하는 구조도 고려할 수 있습니다.
+
+다만 구조를 복잡하게 변경하기 전에 실제 재시작 시간을 측정하는 것이 좋습니다.
+
+#### 10. 동일한 XML 파일의 중복 처리 방지
+
+외부 시스템이 같은 XML 파일을 여러 번 전송할 수 있습니다.
+
+이 경우 동일한 고객이나 거래 정보가 중복 처리될 수 있습니다.
+
+따라서 파일 단위 식별자를 관리하는 것이 좋습니다.
+
+예를 들어 다음과 같은 정보를 저장할 수 있습니다.
+
+| 항목 | 목적 |
+|---|---|
+| 파일명 | 처리 대상 식별 |
+| 체크섬 | 동일 파일 여부 확인 |
+| 수신 시각 | 파일 수신 이력 |
+| 처리 상태 | 처리 성공·실패 관리 |
+| JobExecution ID | 배치 실행 이력 |
+| 처리 건수 | 데이터 정합성 검증 |
+
+또한 객체 단위에서도 중복 저장을 방지해야 합니다.
+
+예를 들어 Customer ID를 기준으로 Unique Key를 설정하거나 멱등성 있는 저장 로직을 구성할 수 있습니다.
+
+#### 11. XML 파싱 오류와 객체 변환 오류 구분
+
+XML 처리 과정에서 발생하는 오류는 여러 단계로 구분됩니다.
+
+| 오류 발생 단계 | 예시 |
+|---|---|
+| Resource | XML 파일이 존재하지 않음 |
+| StAX Parser | XML 문법 오류 |
+| Fragment 탐색 | 예상한 XML 요소가 없음 |
+| Unmarshaller | XML과 객체의 매핑 실패 |
+| ItemProcessor | 비즈니스 규칙 위반 |
+| ItemWriter | 데이터베이스 저장 실패 |
+
+이러한 오류를 구분하면 문제의 원인을 빠르게 파악할 수 있습니다.
+
+예를 들어 XML의 종료 태그가 누락되었다면 StAX 파싱 단계에서 오류가 발생할 수 있습니다.
+
+반면 XML 문법은 올바르지만 Customer 객체의 age 필드에 잘못된 값이 들어 있다면 객체 변환 단계에서 오류가 발생할 수 있습니다.
+
+따라서 오류 메시지만 확인하는 것이 아니라 어느 단계에서 예외가 발생했는지 함께 분석해야 합니다.
+
+#### 12. XML 처리에 무조건 Retry를 적용하지 않기
+
+XML 문법이나 매핑 규칙이 잘못된 경우 동일한 파일을 다시 읽더라도 오류가 해결되지 않는 경우가 많습니다.
+
+예를 들어 다음과 같은 XML이 있다고 가정하겠습니다.
+
+```xml
+<customer>
+    <id>1</id>
+    <name>user1</name>
+```
+
+종료 태그가 누락되어 있습니다.
+
+이 경우 같은 XML을 반복해서 읽어도 문제가 해결되지 않습니다.
+
+따라서 XML 형식 오류는 Retry보다는 파일 검증이나 오류 처리 정책을 적용하는 것이 적절할 수 있습니다.
+
+반면 원격 저장소에서 XML 파일을 가져오는 과정에서 일시적인 네트워크 오류가 발생했다면 Retry를 고려할 수 있습니다.
+
+---
+
+### 전체 아키텍처 정리
+
+지금까지 살펴본 StaxEventItemReader와 XStreamMarshaller의 처리 구조를 하나로 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["customers.xml"] --> B["Resource"]
+
+    B --> C["StaxEventItemReader"]
+
+    C --> D["XMLEventReader"]
+
+    D --> E["customer 요소 검색"]
+
+    E --> F["FragmentEventReader"]
+
+    F --> G["XML Fragment"]
+
+    G --> H["Spring OXM"]
+
+    H --> I["XStreamMarshaller"]
+
+    I --> J["Alias Mapping"]
+
+    J --> K["Customer 객체"]
+
+    K --> L["Input Chunk"]
+
+    L --> M["ItemProcessor"]
+
+    M --> N["ItemWriter"]
+
+    N --> O["Database / File"]
+```
+
+각 구성 요소의 역할을 다시 정리하면 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| Resource | XML 파일 지정 |
+| StaxEventItemReader | XML Fragment 추출 및 객체 반환 |
+| XMLEventReader | XML 이벤트 순차 탐색 |
+| FragmentEventReader | Fragment를 독립적인 XML 입력처럼 처리 |
+| Spring OXM | XML 객체 매핑 추상화 |
+| XStreamMarshaller | XML과 Java 객체 사이의 변환 |
+| Alias | XML 요소 이름과 Java 타입 매핑 |
+| Customer | 최종 변환된 Java 객체 |
+| ItemWriter | Chunk 단위 데이터 처리 |
+
+핵심은 StaxEventItemReader가 XML의 특정 요소를 Fragment로 추출하고, 해당 Fragment를 Unmarshaller에 전달한다는 것입니다.
+
+Unmarshaller는 XML 바인딩 규칙에 따라 Java 객체를 생성합니다.
+
+이렇게 생성된 객체는 Spring Batch의 Chunk 처리 구조로 전달됩니다.
+
+---
+
+### 정리
+
+Spring Batch의 `StaxEventItemReader`는 StAX 기반으로 XML 문서를 읽고 Java 객체로 변환하는 ItemReader입니다.
+
+XML 문서 전체를 하나의 객체로 변환하는 것이 아니라, 설정한 Fragment Root Element를 기준으로 XML 데이터를 구분합니다.
+
+예를 들어 customer를 Fragment Root Element로 지정하면 각 customer 요소가 하나의 Fragment가 됩니다.
+
+StaxEventItemReader는 XMLEventReader를 이용하여 XML 이벤트를 읽고, FragmentEventReader를 통해 해당 Fragment를 독립적인 XML 입력처럼 처리합니다.
+
+이후 Spring OXM의 Unmarshaller를 이용하여 XML Fragment를 Java 객체로 변환합니다.
+
+이번 예제에서는 XStreamMarshaller를 사용했습니다.
+
+XStreamMarshaller는 Marshaller와 Unmarshaller 기능을 모두 제공하며, Alias를 통해 XML 요소 이름과 Java 클래스를 연결할 수 있습니다.
+
+예를 들어 XML의 customer 요소를 Customer 클래스로 매핑할 수 있습니다.
+
+이러한 기능을 활용하면 별도의 복잡한 XML 파싱 로직을 직접 구현하지 않고도 XML 데이터를 Java 객체로 변환할 수 있습니다.
+
+또한 변환된 객체는 Spring Batch의 Chunk 처리 구조로 전달되므로 ItemProcessor와 ItemWriter를 이용한 후속 작업도 동일하게 구성할 수 있습니다.
+
+다만 실제 운영 환경에서는 XStream의 역직렬화 보안, XML 외부 엔티티 처리, Fragment 크기, Namespace, 데이터 정합성, 재시작 안정성 등을 함께 고려해야 합니다.
+
+특히 중요한 것은 **StaxEventItemReader가 XML Fragment를 읽는 역할을 담당하고, XStreamMarshaller가 해당 Fragment를 Java 객체로 변환하는 역할을 담당한다는 점**입니다.
+
+두 구성 요소의 책임을 명확하게 구분하면 XML 기반 배치 시스템의 내부 동작을 이해하고 확장하는 데 도움이 됩니다.
+
+#### 한 줄 요약
+
+**StaxEventItemReader는 StAX를 이용하여 XML Fragment를 순차적으로 읽고, Spring OXM의 XStreamMarshaller가 Alias 및 필드 매핑 규칙에 따라 Fragment를 Java 객체로 변환하여 Spring Batch의 Chunk 처리 과정에 전달하는 XML 전용 ItemReader입니다.**
+
+## JsonItemReader
+
+### Spring Batch JsonItemReader의 개념과 내부 구조 및 JSON 파일 처리 방법
+
+Spring Batch는 파일, 데이터베이스 등 다양한 데이터 소스로부터 데이터를 읽어 처리할 수 있도록 여러 ItemReader 구현체를 제공합니다.
+
+대표적인 ItemReader는 다음과 같습니다.
+
+| 데이터 형식 | ItemReader |
+|---|---|
+| CSV, TXT | FlatFileItemReader |
+| XML | StaxEventItemReader |
+| JSON | JsonItemReader |
+| JDBC | JdbcCursorItemReader, JdbcPagingItemReader |
+| JPA | JpaCursorItemReader, JpaPagingItemReader |
+
+이 중 `JsonItemReader`는 JSON 형식으로 작성된 파일을 읽고, 각각의 JSON 객체를 Java 객체로 변환하는 ItemReader입니다.
+
+예를 들어 다음과 같은 JSON 파일이 있다고 가정하겠습니다.
+
+```json
+[
+  {
+    "name": "user1",
+    "year": 1974
+  },
+  {
+    "name": "user2",
+    "year": 1975
+  },
+  {
+    "name": "user3",
+    "year": 1976
+  }
+]
+```
+
+이 JSON 파일에는 세 개의 고객 데이터가 존재합니다.
+
+JsonItemReader를 사용하면 각 JSON 객체를 하나씩 읽어 Java의 Customer 객체로 변환할 수 있습니다.
+
+```text
+customers.json
+      │
+      ▼
+JsonItemReader
+      │
+      ├── JSON Object 1
+      │       │
+      │       ▼
+      │   Customer 1
+      │
+      ├── JSON Object 2
+      │       │
+      │       ▼
+      │   Customer 2
+      │
+      └── JSON Object 3
+              │
+              ▼
+          Customer 3
+```
+
+이 과정에서 중요한 역할을 하는 구성 요소가 `JsonObjectReader`입니다.
+
+JsonItemReader는 JSON 데이터를 직접 분석하여 Java 객체로 변환하는 모든 로직을 구현하지 않습니다.
+
+실제 JSON 데이터의 파싱과 객체 매핑 작업을 JsonObjectReader에 위임합니다.
+
+Spring Batch는 대표적으로 다음 두 가지 구현체를 제공합니다.
+
+- `JacksonJsonObjectReader`
+- `GsonJsonObjectReader`
+
+두 구현체는 각각 Jackson과 Gson 라이브러리를 이용하여 JSON 데이터를 Java 객체로 변환합니다.
+
+이러한 구조는 Spring Batch가 특정 JSON 라이브러리에 종속되지 않도록 설계된 것입니다.
+
+이번에는 JsonItemReader의 기본 개념부터 내부 아키텍처, JsonObjectReader의 역할, Jackson과 Gson의 차이, Builder API, 실제 JSON 파일 처리 예제, Chunk 처리 과정까지 자세히 살펴보겠습니다.
+
+---
+
+### JsonItemReader란?
+
+#### 기본 개념
+
+`JsonItemReader`는 JSON 데이터를 포함하는 Resource에서 각 JSON 객체를 읽어 Java 객체로 변환하는 ItemReader 구현체입니다.
+
+Spring Batch에서는 JSON의 파싱과 바인딩 작업을 `JsonObjectReader` 인터페이스에 위임합니다.
+
+여기서 파싱과 바인딩은 서로 다른 작업입니다.
+
+**파싱(Parsing)** 은 JSON 문자열의 문법과 구조를 분석하는 작업입니다.
+
+**바인딩(Binding)** 은 분석한 JSON 데이터를 Java 객체의 필드와 연결하는 작업입니다.
+
+예를 들어 다음 JSON 데이터를 생각해 보겠습니다.
+
+```json
+{
+  "name": "user1",
+  "year": 1974
+}
+```
+
+먼저 JSON 파서는 데이터의 구조를 분석합니다.
+
+```text
+JSON Object
+    │
+    ├── name
+    │     └── "user1"
+    │
+    └── year
+          └── 1974
+```
+
+이후 JSON 바인딩 기능이 분석한 데이터를 Customer 객체로 변환합니다.
+
+```java
+Customer customer = new Customer();
+
+customer.setName("user1");
+customer.setYear(1974);
+```
+
+결과적으로 하나의 JSON 객체가 하나의 Java 객체로 변환됩니다.
+
+이러한 작업을 JsonItemReader가 직접 수행하는 것이 아니라 JsonObjectReader 구현체에 위임합니다.
+
+#### JsonItemReader의 주요 특징
+
+| 구분 | 설명 |
+|---|---|
+| 구현 인터페이스 | ItemReader, ItemStream |
+| 입력 데이터 | JSON |
+| 기본 입력 형식 | JSON 객체 배열 |
+| 처리 단위 | JSON 객체 하나 |
+| 파싱 및 바인딩 | JsonObjectReader |
+| 주요 구현체 | JacksonJsonObjectReader, GsonJsonObjectReader |
+| 리소스 접근 | Spring Resource |
+| 상태 관리 | ExecutionContext |
+| 재시작 지원 | 지원 |
+| Chunk 처리 | 지원 |
+| 스레드 안전성 | 보장하지 않음 |
+
+JsonItemReader는 일반적으로 다음과 같은 JSON 배열 형식을 처리합니다.
+
+```json
+[
+  {
+    "name": "user1",
+    "year": 1974
+  },
+  {
+    "name": "user2",
+    "year": 1975
+  }
+]
+```
+
+여기서 최상위 요소는 배열입니다.
+
+배열 안에 포함된 각각의 객체가 ItemReader에서 반환하는 하나의 Item이 됩니다.
+
+따라서 JSON 배열에 객체가 100개 존재한다면 정상적인 경우 JsonItemReader는 100개의 Item을 순차적으로 반환합니다.
+
+---
+
+### 왜 JsonItemReader를 사용하는가?
+
+#### 1. JSON 파일을 Java 객체로 간편하게 변환하기 위해
+
+일반적인 Java 프로그램에서 JSON 파일을 처리하려면 Jackson이나 Gson과 같은 라이브러리를 사용할 수 있습니다.
+
+예를 들어 Jackson을 이용하면 다음과 같이 JSON을 객체로 변환할 수 있습니다.
+
+```java
+Customer customer = jsonMapper.readValue(
+        """
+        {
+          "name": "user1",
+          "year": 1974
+        }
+        """,
+        Customer.class
+);
+```
+
+이러한 방식은 단일 JSON 객체를 처리하기에 적합합니다.
+
+하지만 대량의 JSON 객체가 포함된 파일을 배치로 처리하려면 다음과 같은 사항을 고려해야 합니다.
+
+- JSON 파일을 순차적으로 읽는 방법
+- 각각의 JSON 객체를 분리하는 방법
+- 읽은 객체를 Chunk 단위로 처리하는 방법
+- 배치 처리 중 장애가 발생한 경우
+- 재시작 시 이전 처리 위치를 복원하는 방법
+- 입력 파일에 잘못된 데이터가 포함된 경우
+- Reader의 상태와 리소스를 관리하는 방법
+
+JsonItemReader는 이러한 작업을 Spring Batch의 ItemReader 및 ItemStream 구조와 연결합니다.
+
+따라서 JSON 파일의 처리 과정을 표준적인 Spring Batch Job과 Step으로 구성할 수 있습니다.
+
+#### 2. 대량의 JSON 데이터를 스트리밍 방식으로 처리하기 위해
+
+JSON 배열에 수십만 개의 객체가 포함되어 있다고 가정하겠습니다.
+
+일반적인 역직렬화 방법으로 JSON 배열 전체를 Java List로 변환하면 모든 객체를 메모리에 생성하게 될 수 있습니다.
+
+```text
+JSON 파일
+    │
+    ▼
+JSON 배열 전체 읽기
+    │
+    ▼
+List<Customer>
+    │
+    ├── Customer 1
+    ├── Customer 2
+    ├── Customer 3
+    │
+    ...
+    │
+    └── Customer 100000
+```
+
+이러한 방식은 JSON 파일의 크기에 따라 메모리 사용량이 증가할 수 있습니다.
+
+반면 JsonItemReader는 스트리밍 기반 JsonObjectReader를 이용하여 객체를 하나씩 읽습니다.
+
+```text
+JSON 파일
+    │
+    ▼
+JSON Streaming Parser
+    │
+    ▼
+Customer 1 반환
+    │
+    ▼
+Customer 2 반환
+    │
+    ▼
+Customer 3 반환
+    │
+    ▼
+...
+```
+
+이렇게 읽은 객체들은 Chunk 처리 엔진으로 전달됩니다.
+
+따라서 전체 JSON 배열을 하나의 Java List로 변환하지 않고도 데이터를 처리할 수 있습니다.
+
+다만 하나의 JSON 객체 자체가 매우 크다면 해당 객체를 역직렬화하는 과정에서 많은 메모리가 필요할 수 있습니다.
+
+#### 3. JSON 라이브러리에 대한 의존성을 분리하기 위해
+
+Spring Batch는 JSON 데이터를 처리할 때 특정한 JSON 라이브러리만 사용하도록 제한하지 않습니다.
+
+실제 JSON 파싱과 바인딩은 JsonObjectReader가 담당합니다.
+
+```mermaid
+flowchart TD
+    A["JsonItemReader"] --> B["JsonObjectReader 인터페이스"]
+
+    B --> C["JacksonJsonObjectReader"]
+    B --> D["GsonJsonObjectReader"]
+
+    C --> E["Jackson"]
+    D --> F["Gson"]
+
+    E --> G["Java 객체"]
+    F --> G
+```
+
+이러한 구조에서는 Jackson을 사용하는 구현체와 Gson을 사용하는 구현체를 선택할 수 있습니다.
+
+또한 JsonObjectReader 인터페이스를 직접 구현하여 별도의 JSON 처리 전략을 적용하는 것도 가능합니다.
+
+---
+
+### JsonItemReader의 내부 아키텍처
+
+JsonItemReader의 전체적인 구조를 살펴보겠습니다.
+
+```mermaid
+flowchart TD
+    A["JSON 파일"] --> B["Resource"]
+
+    B --> C["JsonItemReader"]
+
+    C --> D["JsonObjectReader"]
+
+    D --> E{"구현체 선택"}
+
+    E --> F["JacksonJsonObjectReader"]
+    E --> G["GsonJsonObjectReader"]
+
+    F --> H["Jackson Streaming Parser"]
+    G --> I["Gson Streaming Parser"]
+
+    H --> J["JSON 객체 파싱 및 바인딩"]
+    I --> J
+
+    J --> K["Customer 객체"]
+
+    K --> L["Input Chunk"]
+
+    L --> M["ItemProcessor"]
+
+    M --> N["ItemWriter"]
+```
+
+이 구조에서 중요한 구성 요소는 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| Resource | JSON 파일을 표현 |
+| JsonItemReader | JSON 객체를 하나씩 읽어 반환 |
+| JsonObjectReader | JSON 파싱 및 바인딩 전략 |
+| JacksonJsonObjectReader | Jackson 기반 구현체 |
+| GsonJsonObjectReader | Gson 기반 구현체 |
+| JsonParser | JSON의 구조를 분석 |
+| JsonMapper | JSON 데이터를 Java 객체로 변환 |
+| InputStream | JSON 파일의 데이터를 읽는 스트림 |
+
+여기서 JsonParser와 JsonMapper는 Jackson 기반 구현체의 주요 구성 요소입니다.
+
+Gson 기반 구현체는 Gson의 파서와 객체 매핑 기능을 사용하므로 Jackson의 JsonMapper를 사용하지 않습니다.
+
+---
+
+### JsonObjectReader의 개념과 역할
+
+#### JsonObjectReader란?
+
+`JsonObjectReader<T>`는 JSON 리소스에서 객체를 하나씩 읽고 Java 객체로 변환하기 위한 전략 인터페이스입니다.
+
+JsonItemReader는 이 인터페이스를 통해 실제 JSON 처리 구현체를 사용합니다.
+
+대표적인 메서드는 다음과 같습니다.
+
+```java
+public interface JsonObjectReader<T> {
+
+    void open(Resource resource) throws Exception;
+
+    T read() throws Exception;
+
+    void close() throws Exception;
+
+    void jumpToItem(int itemIndex) throws Exception;
+}
+```
+
+위 코드는 주요 메서드를 이해하기 위해 단순화한 형태입니다.
+
+현재 Spring Batch에서는 `open()`, `close()`, `jumpToItem()` 등에 기본 구현이 제공됩니다.
+
+각 메서드의 역할은 다음과 같습니다.
+
+| 메서드 | 역할 |
+|---|---|
+| open() | JSON 리소스 열기 및 파서 초기화 |
+| read() | 다음 JSON 객체를 읽어 Java 객체로 변환 |
+| close() | 입력 스트림 및 파서 정리 |
+| jumpToItem() | 지정된 Item 위치로 이동 |
+
+여기서 가장 중요한 메서드는 `read()`입니다.
+
+```java
+T read() throws Exception;
+```
+
+이 메서드는 JSON 객체 하나를 읽어 Java 객체 하나를 반환합니다.
+
+더 이상 읽을 객체가 없으면 `null`을 반환합니다.
+
+#### JsonItemReader와 JsonObjectReader의 관계
+
+JsonItemReader는 외부에서 `read()` 호출을 받습니다.
+
+이후 내부적으로 JsonObjectReader의 `read()`를 호출합니다.
+
+```text
+Spring Batch Step
+        │
+        ▼
+JsonItemReader.read()
+        │
+        ▼
+JsonObjectReader.read()
+        │
+        ▼
+JSON 객체 파싱
+        │
+        ▼
+Java 객체 변환
+        │
+        ▼
+JsonItemReader
+        │
+        ▼
+Step에 Item 반환
+```
+
+즉, JsonItemReader는 Spring Batch와 JSON 처리 구현체 사이의 연결 역할을 담당합니다.
+
+실제 파싱과 객체 변환은 JsonObjectReader의 구현체가 수행합니다.
+
+---
+
+### JacksonJsonObjectReader
+
+#### 기본 개념
+
+`JacksonJsonObjectReader`는 Jackson 라이브러리를 이용하여 JSON 데이터를 Java 객체로 변환하는 JsonObjectReader 구현체입니다.
+
+Jackson은 Java에서 널리 사용하는 JSON 처리 라이브러리입니다.
+
+Spring Batch 6.x의 JacksonJsonObjectReader는 Jackson 3 기반으로 동작합니다.
+
+주요 구성 요소는 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| itemType | JSON을 매핑할 Java 클래스 |
+| JsonParser | JSON 스트림 파싱 |
+| JsonMapper | JSON 데이터를 객체로 변환 |
+| InputStream | JSON 리소스 입력 |
+
+#### JacksonJsonObjectReader의 처리 구조
+
+```mermaid
+flowchart TD
+    A["customers.json"] --> B["InputStream"]
+
+    B --> C["JsonParser"]
+
+    C --> D["JSON Object 검색"]
+
+    D --> E["JsonMapper"]
+
+    E --> F["Customer.class"]
+
+    F --> G["Customer 객체 반환"]
+```
+
+JacksonJsonObjectReader는 JSON 스트림을 순차적으로 읽습니다.
+
+객체 하나를 읽을 때 Jackson의 데이터 바인딩 기능을 이용하여 Java 객체로 변환합니다.
+
+핵심적인 처리 구조를 단순화하면 다음과 같습니다.
+
+```java
+Customer customer = jsonMapper.readValue(
+        jsonParser,
+        Customer.class
+);
+```
+
+여기서 첫 번째 인자는 JSON Parser입니다.
+
+```java
+jsonParser
+```
+
+두 번째 인자는 변환할 Java 클래스입니다.
+
+```java
+Customer.class
+```
+
+JsonMapper는 JsonParser에서 제공하는 JSON 데이터를 읽고 Customer 객체로 변환합니다.
+
+#### 실제 호출 과정
+
+예를 들어 다음 JSON 파일이 있다고 가정하겠습니다.
+
+```json
+[
+  {
+    "name": "user1",
+    "year": 1974
+  },
+  {
+    "name": "user2",
+    "year": 1975
+  }
+]
+```
+
+첫 번째 read() 호출에서 다음 객체가 생성됩니다.
+
+```java
+Customer customer = new Customer();
+
+customer.setName("user1");
+customer.setYear(1974);
+```
+
+두 번째 read() 호출에서는 다음 객체가 생성됩니다.
+
+```java
+Customer customer = new Customer();
+
+customer.setName("user2");
+customer.setYear(1975);
+```
+
+이처럼 JacksonJsonObjectReader는 JSON 배열의 각 객체를 순차적으로 읽어 하나씩 반환합니다.
+
+---
+
+### GsonJsonObjectReader
+
+#### 기본 개념
+
+`GsonJsonObjectReader`는 Google Gson 라이브러리를 이용하여 JSON 데이터를 Java 객체로 변환하는 구현체입니다.
+
+JacksonJsonObjectReader와 동일한 JsonObjectReader 인터페이스를 구현합니다.
+
+따라서 JsonItemReader 입장에서는 두 구현체의 사용 방식이 거의 동일합니다.
+
+```java
+JsonObjectReader<Customer> reader =
+        new GsonJsonObjectReader<>(Customer.class);
+```
+
+이후 JsonItemReaderBuilder에 등록하여 사용할 수 있습니다.
+
+```java
+return new JsonItemReaderBuilder<Customer>()
+        .name("customerJsonReader")
+        .resource(
+                new ClassPathResource("customers.json")
+        )
+        .jsonObjectReader(
+                new GsonJsonObjectReader<>(Customer.class)
+        )
+        .build();
+```
+
+이 방식은 Jackson 대신 Gson을 이용하여 JSON 데이터를 처리합니다.
+
+#### Jackson과 Gson 비교
+
+| 구분 | JacksonJsonObjectReader | GsonJsonObjectReader |
+|---|---|---|
+| 기반 라이브러리 | Jackson | Gson |
+| 객체 변환 | JsonMapper | Gson |
+| 스트리밍 처리 | 지원 | 지원 |
+| 대상 타입 지정 | Class | Class |
+| Spring Batch 연동 | JsonObjectReader | JsonObjectReader |
+| 커스텀 매핑 | Jackson 설정 활용 | Gson 설정 활용 |
+| 주요 활용 | Spring Boot 기반 서비스 | Gson을 사용하는 시스템 |
+
+두 구현체는 Spring Batch의 관점에서는 동일한 역할을 수행합니다.
+
+하지만 사용하는 JSON 라이브러리의 타입 변환 규칙과 기본 설정이 다를 수 있습니다.
+
+따라서 JSON 파일에 날짜, Enum, 중첩 객체, 알 수 없는 필드 등이 포함되어 있다면 실제 매핑 결과를 확인해야 합니다.
+
+---
+
+### JacksonJsonObjectReader와 GsonJsonObjectReader의 차이
+
+두 구현체는 동일한 인터페이스를 구현하지만 내부 동작 방식에는 차이가 있습니다.
+
+#### JacksonJsonObjectReader
+
+Jackson을 사용하여 JSON을 파싱하고 바인딩합니다.
+
+```text
+JSON
+ │
+ ▼
+Jackson JsonParser
+ │
+ ▼
+Jackson JsonMapper
+ │
+ ▼
+Customer 객체
+```
+
+#### GsonJsonObjectReader
+
+Gson의 JSON 처리 기능을 사용합니다.
+
+```text
+JSON
+ │
+ ▼
+Gson Streaming Parser
+ │
+ ▼
+Gson
+ │
+ ▼
+Customer 객체
+```
+
+따라서 JacksonJsonObjectReader의 내부 구조를 설명할 때 등장하는 JsonMapper가 GsonJsonObjectReader에도 동일하게 존재한다고 이해해서는 안 됩니다.
+
+두 구현체는 같은 인터페이스를 따르지만 내부적으로 사용하는 라이브러리는 서로 다릅니다.
+
+---
+
+### JsonItemReader의 전체 실행 흐름
+
+이제 Spring Batch의 Chunk 처리 과정에서 JsonItemReader가 어떤 순서로 실행되는지 살펴보겠습니다.
+
+```mermaid
+sequenceDiagram
+    participant Step
+    participant Reader as JsonItemReader
+    participant ObjectReader as JacksonJsonObjectReader
+    participant Parser as JsonParser
+    participant Mapper as JsonMapper
+
+    Step->>Reader: read()
+
+    Reader->>ObjectReader: read()
+
+    ObjectReader->>Parser: 다음 JSON 객체 읽기
+
+    Parser-->>ObjectReader: JSON 데이터
+
+    ObjectReader->>Mapper: readValue(parser, Customer.class)
+
+    Mapper-->>ObjectReader: Customer 객체
+
+    ObjectReader-->>Reader: Customer 객체
+
+    Reader-->>Step: Customer Item
+```
+
+처리 과정을 단계별로 살펴보겠습니다.
+
+#### 1. Step에서 ItemReader 호출
+
+Spring Batch의 Chunk 처리 엔진이 Reader를 호출합니다.
+
+```java
+Customer customer = jsonItemReader.read();
+```
+
+JsonItemReader는 JSON 객체 하나를 반환해야 합니다.
+
+#### 2. JsonObjectReader 호출
+
+JsonItemReader는 내부적으로 설정된 JsonObjectReader의 read()를 호출합니다.
+
+```java
+jsonObjectReader.read();
+```
+
+이때 실제 구현체가 JacksonJsonObjectReader라면 Jackson 기반 파싱이 수행됩니다.
+
+#### 3. JSON Parser로 데이터 읽기
+
+JacksonJsonObjectReader는 JsonParser를 이용하여 다음 JSON 객체를 읽습니다.
+
+```json
+{
+  "name": "user1",
+  "year": 1974
+}
+```
+
+이때 JSON 배열 전체를 한 번에 Customer 목록으로 변환하지 않고 다음 객체를 순차적으로 처리합니다.
+
+#### 4. JsonMapper를 이용한 객체 바인딩
+
+JsonMapper는 JSON 데이터를 지정된 Java 타입으로 변환합니다.
+
+```java
+Customer.class
+```
+
+이렇게 생성된 Customer 객체는 다음과 같습니다.
+
+```text
+Customer
+    │
+    ├── name = "user1"
+    └── year = 1974
+```
+
+#### 5. JsonItemReader로 객체 반환
+
+JacksonJsonObjectReader는 생성한 Customer 객체를 JsonItemReader에 반환합니다.
+
+JsonItemReader는 이 객체를 하나의 Item으로 반환합니다.
+
+#### 6. Chunk Size만큼 반복
+
+Spring Batch는 Chunk Size를 충족할 때까지 Reader의 read()를 반복 호출합니다.
+
+읽은 객체는 Input Chunk에 추가됩니다.
+
+이후 ItemProcessor와 ItemWriter에서 처리합니다.
+
+---
+
+### JsonItemReaderBuilder
+
+Spring Batch는 JsonItemReader를 간편하게 생성할 수 있도록 `JsonItemReaderBuilder`를 제공합니다.
+
+대표적인 설정은 다음과 같습니다.
+
+```java
+return new JsonItemReaderBuilder<Customer>()
+        .name("customerJsonReader")
+        .resource(
+                new ClassPathResource("customers.json")
+        )
+        .jsonObjectReader(
+                new JacksonJsonObjectReader<>(Customer.class)
+        )
+        .saveState(true)
+        .build();
+```
+
+각 메서드의 역할은 다음과 같습니다.
+
+| 메서드 | 역할 |
+|---|---|
+| name() | Reader 이름 지정 |
+| resource() | JSON 파일 지정 |
+| jsonObjectReader() | JSON 파싱 및 바인딩 구현체 지정 |
+| saveState() | Reader 상태 저장 여부 |
+| strict() | 입력 리소스 존재 여부 검증 |
+| currentItemCount() | 시작할 Item 위치 설정 |
+| maxItemCount() | 읽을 최대 Item 수 설정 |
+| build() | JsonItemReader 생성 |
+
+특히 중요한 설정은 `resource()`와 `jsonObjectReader()`입니다.
+
+resource()는 어떤 JSON 파일을 읽을 것인지 결정합니다.
+
+jsonObjectReader()는 JSON 데이터를 어떤 방식으로 분석하고 Java 객체로 변환할지 결정합니다.
+
+---
+
+### JsonItemReaderBuilder의 주요 설정
+
+#### name()
+
+```java
+.name("customerJsonReader")
+```
+
+Reader의 이름을 지정합니다.
+
+이 이름은 ExecutionContext에서 상태 정보를 구분하는 키를 생성할 때 사용됩니다.
+
+재시작 가능한 배치에서는 여러 Reader의 상태가 충돌하지 않도록 고유한 이름을 지정하는 것이 좋습니다.
+
+#### resource()
+
+```java
+.resource(
+        new ClassPathResource("customers.json")
+)
+```
+
+JSON 파일의 위치를 지정합니다.
+
+Spring Resource 인터페이스를 사용하므로 FileSystemResource 등 다른 구현체도 사용할 수 있습니다.
+
+운영 환경에서 외부 시스템이 전달한 파일을 처리한다면 다음과 같이 설정할 수 있습니다.
+
+```java
+.resource(
+        new FileSystemResource(
+                "/data/batch/customers.json"
+        )
+)
+```
+
+#### jsonObjectReader()
+
+```java
+.jsonObjectReader(
+        new JacksonJsonObjectReader<>(Customer.class)
+)
+```
+
+JSON 데이터를 처리할 JsonObjectReader 구현체를 지정합니다.
+
+여기서는 JacksonJsonObjectReader를 사용했습니다.
+
+Gson을 사용하려면 다음과 같이 변경할 수 있습니다.
+
+```java
+.jsonObjectReader(
+        new GsonJsonObjectReader<>(Customer.class)
+)
+```
+
+#### saveState()
+
+```java
+.saveState(true)
+```
+
+Reader가 현재 읽기 상태를 ExecutionContext에 저장하도록 설정합니다.
+
+재시작 가능한 배치에서는 상태 저장이 중요합니다.
+
+다만 입력 JSON 파일의 내용이나 객체 순서가 변경되었다면 이전 처리 위치를 그대로 사용하는 것이 안전하지 않을 수 있습니다.
+
+#### strict()
+
+```java
+.strict(true)
+```
+
+입력 파일이 존재하지 않는 경우 예외를 발생시킬지 결정합니다.
+
+기본값은 true입니다.
+
+여기서 strict는 **JSON 문법을 엄격하게 검증하는 옵션이 아닙니다.**
+
+입력 리소스의 존재 여부를 확인하는 정책입니다.
+
+따라서 strict(false)를 설정하더라도 잘못된 JSON 문법이 정상적으로 처리되는 것은 아닙니다.
+
+---
+
+### 예제: JsonItemReader로 JSON 파일을 Customer 객체로 변환하기
+
+이번에는 JsonItemReader를 이용하여 실제 JSON 파일을 읽고 Customer 객체로 변환하는 예제를 살펴보겠습니다.
+
+Spring Batch 6.x와 Spring Boot 4.x 환경을 기준으로 작성합니다.
+
+#### 요구사항
+
+다음과 같은 작업을 구현하겠습니다.
+
+1. customers.json 파일에 고객 데이터 3건을 작성합니다.
+2. JsonItemReader를 이용하여 JSON 파일을 읽습니다.
+3. JacksonJsonObjectReader를 이용하여 Customer 객체로 변환합니다.
+4. Chunk Size를 3으로 설정합니다.
+5. ItemWriter에서 Customer 객체를 출력합니다.
+
+#### 프로젝트 구조
+
+```text
+src
+ └── main
+     ├── java
+     │   └── com/example/batch
+     │       ├── BatchApplication.java
+     │       ├── Customer.java
+     │       └── CustomerBatchConfig.java
+     │
+     └── resources
+         ├── application.properties
+         └── customers.json
+```
+
+---
+
+### 1. 의존성 설정
+
+기존 Spring Boot 4.x 프로젝트에서 Gradle을 사용한다고 가정하겠습니다.
+
+JSON 처리를 위해 Spring Batch와 Jackson 관련 의존성을 구성합니다.
+
+```gradle
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-batch-jdbc'
+
+    implementation 'org.springframework.boot:spring-boot-starter-json'
+
+    runtimeOnly 'com.h2database:h2'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}
+```
+
+각 의존성의 역할은 다음과 같습니다.
+
+| 의존성 | 역할 |
+|---|---|
+| spring-boot-starter-batch-jdbc | Spring Batch 및 JDBC 기반 JobRepository |
+| spring-boot-starter-json | Jackson 기반 JSON 처리 |
+| h2 | 예제용 배치 메타데이터 데이터베이스 |
+| spring-boot-starter-test | 테스트 환경 구성 |
+
+Spring Batch 6.x에서는 Jackson 3을 사용합니다.
+
+Jackson 3에서는 JSON 바인딩 관련 주요 패키지가 기존 `com.fasterxml.jackson` 계열에서 `tools.jackson` 계열로 변경되었습니다.
+
+따라서 Jackson의 매퍼를 직접 사용하는 코드는 버전별 패키지 차이를 확인해야 합니다.
+
+다만 이번 예제처럼 다음 생성자를 사용하는 경우에는 직접 JsonMapper를 생성하지 않아도 됩니다.
+
+```java
+new JacksonJsonObjectReader<>(Customer.class)
+```
+
+---
+
+### 2. JSON 파일 생성
+
+`src/main/resources/customers.json` 파일을 생성합니다.
+
+```json
+[
+  {
+    "name": "user1",
+    "year": 1974
+  },
+  {
+    "name": "user2",
+    "year": 1975
+  },
+  {
+    "name": "user3",
+    "year": 1976
+  }
+]
+```
+
+JSON 배열에는 세 개의 객체가 포함되어 있습니다.
+
+각 객체는 다음 두 가지 속성을 가지고 있습니다.
+
+| 속성 | 타입 |
+|---|---|
+| name | String |
+| year | int |
+
+JsonItemReader는 각 JSON 객체를 하나씩 읽어 Customer 객체로 변환합니다.
+
+---
+
+### 3. Customer 클래스 생성
+
+JSON 데이터를 매핑할 Customer 클래스를 작성합니다.
+
+```java
+package com.example.batch;
+
+public class Customer {
+
+    private String name;
+
+    private int year;
+
+    public Customer() {
+    }
+
+    public Customer(String name, int year) {
+        this.name = name;
+        this.year = year;
+    }
+
+    public String getName() {
+        return name;
+    }
+
+    public void setName(String name) {
+        this.name = name;
+    }
+
+    public int getYear() {
+        return year;
+    }
+
+    public void setYear(int year) {
+        this.year = year;
+    }
+
+    @Override
+    public String toString() {
+        return "Customer{" +
+                "name='" + name + '\'' +
+                ", year=" + year +
+                '}';
+    }
+}
+```
+
+Customer 클래스에는 name과 year 필드가 존재합니다.
+
+JSON의 속성명과 Java 객체의 필드명이 일치하도록 구성했습니다.
+
+따라서 Jackson이 기본적인 객체 매핑 기능을 통해 값을 설정할 수 있습니다.
+
+---
+
+### 4. JsonItemReader Bean 생성
+
+이제 JsonItemReader를 생성하겠습니다.
+
+```java
+@Bean
+@StepScope
+public JsonItemReader<Customer> customerJsonReader() {
+
+    return new JsonItemReaderBuilder<Customer>()
+            .name("customerJsonReader")
+            .resource(
+                    new ClassPathResource("customers.json")
+            )
+            .jsonObjectReader(
+                    new JacksonJsonObjectReader<>(Customer.class)
+            )
+            .saveState(true)
+            .build();
+}
+```
+
+각 설정의 역할을 살펴보겠습니다.
+
+먼저 Reader의 이름을 지정합니다.
+
+```java
+.name("customerJsonReader")
+```
+
+다음으로 JSON 파일을 지정합니다.
+
+```java
+.resource(
+        new ClassPathResource("customers.json")
+)
+```
+
+그리고 JSON 파싱 및 객체 바인딩을 담당할 구현체를 지정합니다.
+
+```java
+.jsonObjectReader(
+        new JacksonJsonObjectReader<>(Customer.class)
+)
+```
+
+여기서 `Customer.class`는 JSON 데이터를 매핑할 Java 타입입니다.
+
+즉, JacksonJsonObjectReader는 다음 JSON 데이터를 다음 객체로 변환합니다.
+
+```json
+{
+  "name": "user1",
+  "year": 1974
+}
+```
+
+```java
+Customer customer = new Customer(
+        "user1",
+        1974
+);
+```
+
+마지막으로 `build()`를 호출하여 JsonItemReader를 생성합니다.
+
+```java
+.build();
+```
+
+---
+
+### 5. Job과 Step 구성
+
+이번에는 JSON 파일을 읽고 Chunk 단위로 데이터를 출력하는 Job을 구성하겠습니다.
+
+```java
+package com.example.batch;
+
+import org.springframework.batch.core.configuration.annotation.StepScope;
+
+import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.builder.JobBuilder;
+
+import org.springframework.batch.core.repository.JobRepository;
+
+import org.springframework.batch.core.step.Step;
+import org.springframework.batch.core.step.builder.StepBuilder;
+
+import org.springframework.batch.infrastructure.item.ItemWriter;
+
+import org.springframework.batch.infrastructure.item.json.JsonItemReader;
+import org.springframework.batch.infrastructure.item.json.JacksonJsonObjectReader;
+
+import org.springframework.batch.infrastructure.item.json.builder.JsonItemReaderBuilder;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import org.springframework.core.io.ClassPathResource;
+
+import org.springframework.transaction.PlatformTransactionManager;
+
+@Configuration
+public class CustomerBatchConfig {
+
+    @Bean
+    public Job customerJsonJob(
+            JobRepository jobRepository,
+            Step customerJsonStep
+    ) {
+
+        return new JobBuilder(
+                "customerJsonJob",
+                jobRepository
+        )
+                .start(customerJsonStep)
+                .build();
+    }
+
+    @Bean
+    public Step customerJsonStep(
+            JobRepository jobRepository,
+            PlatformTransactionManager transactionManager,
+            JsonItemReader<Customer> customerJsonReader,
+            ItemWriter<Customer> customerJsonWriter
+    ) {
+
+        return new StepBuilder(
+                "customerJsonStep",
+                jobRepository
+        )
+                .<Customer, Customer>chunk(3)
+                .transactionManager(transactionManager)
+                .reader(customerJsonReader)
+                .writer(customerJsonWriter)
+                .build();
+    }
+
+    @Bean
+    @StepScope
+    public JsonItemReader<Customer> customerJsonReader() {
+
+        return new JsonItemReaderBuilder<Customer>()
+                .name("customerJsonReader")
+                .resource(
+                        new ClassPathResource(
+                                "customers.json"
+                        )
+                )
+                .jsonObjectReader(
+                        new JacksonJsonObjectReader<>(
+                                Customer.class
+                        )
+                )
+                .saveState(true)
+                .build();
+    }
+
+    @Bean
+    public ItemWriter<Customer> customerJsonWriter() {
+
+        return chunk -> {
+
+            System.out.println(
+                    "WRITE CHUNK SIZE: " + chunk.size()
+            );
+
+            for (Customer customer : chunk) {
+
+                System.out.println(
+                        "WRITE: " + customer
+                );
+            }
+        };
+    }
+}
+```
+
+위 예제에서는 JobRepository와 PlatformTransactionManager가 구성된 Spring Batch 환경을 전제로 합니다.
+
+ItemWriter에서는 데이터베이스에 저장하지 않고 로그를 통해 결과를 확인하도록 구성했습니다.
+
+실제 운영 환경에서는 JdbcBatchItemWriter 등 저장 목적에 적합한 Writer를 사용해야 합니다.
+
+---
+
+### 6. Spring Boot 설정
+
+예제에서 H2를 이용해 JDBC 기반 배치 메타데이터 저장소를 구성한다면 다음과 같은 설정을 사용할 수 있습니다.
+
+`application.properties`
+
+```properties
+spring.application.name=spring-batch-json
+
+spring.datasource.url=jdbc:h2:mem:batchdb
+spring.datasource.driver-class-name=org.h2.Driver
+spring.datasource.username=sa
+spring.datasource.password=
+
+spring.batch.jdbc.initialize-schema=always
+
+spring.batch.job.enabled=true
+```
+
+Spring Batch의 JobRepository는 Job과 Step의 실행 상태를 관리합니다.
+
+이 예제에서는 H2를 사용하지만 실제 운영 환경에서는 영속적인 데이터베이스를 사용하는 것이 일반적입니다.
+
+Spring Boot 실행 클래스는 다음과 같습니다.
+
+```java
+package com.example.batch;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BatchApplication {
+
+    public static void main(String[] args) {
+        SpringApplication.run(
+                BatchApplication.class,
+                args
+        );
+    }
+}
+```
+
+Gradle 프로젝트에서는 다음 명령으로 실행할 수 있습니다.
+
+```bash
+./gradlew bootRun
+```
+
+명령을 실행하면 애플리케이션이 시작되고 Spring Batch Job이 실행됩니다.
+
+단, Spring Batch를 직접 구성하는 설정이나 다른 Job이 존재하는 경우에는 자동 실행 설정을 별도로 확인해야 합니다.
+
+---
+
+### 7. JsonItemReader 실행 결과
+
+현재 JSON 파일에는 세 개의 Customer 객체가 존재합니다.
+
+Chunk Size는 3입니다.
+
+따라서 세 개의 객체가 하나의 Chunk에 포함됩니다.
+
+#### 첫 번째 read()
+
+JsonItemReader는 JSON 배열의 첫 번째 객체를 읽습니다.
+
+```json
+{
+  "name": "user1",
+  "year": 1974
+}
+```
+
+JacksonJsonObjectReader는 이 데이터를 Customer 객체로 변환합니다.
+
+```text
+Customer {
+    name = "user1"
+    year = 1974
+}
+```
+
+#### 두 번째 read()
+
+두 번째 JSON 객체를 읽습니다.
+
+```json
+{
+  "name": "user2",
+  "year": 1975
+}
+```
+
+변환 결과는 다음과 같습니다.
+
+```text
+Customer {
+    name = "user2"
+    year = 1975
+}
+```
+
+#### 세 번째 read()
+
+세 번째 JSON 객체를 읽습니다.
+
+```json
+{
+  "name": "user3",
+  "year": 1976
+}
+```
+
+변환 결과는 다음과 같습니다.
+
+```text
+Customer {
+    name = "user3"
+    year = 1976
+}
+```
+
+이렇게 세 개의 Customer 객체가 생성됩니다.
+
+Chunk Size가 3이므로 세 개의 객체가 하나의 Chunk로 구성됩니다.
+
+#### ItemWriter 호출
+
+ItemWriter는 다음과 같은 데이터를 전달받습니다.
+
+```text
+Chunk<Customer>
+
+[0] Customer{name='user1', year=1974}
+
+[1] Customer{name='user2', year=1975}
+
+[2] Customer{name='user3', year=1976}
+```
+
+최종 출력 결과는 다음과 같습니다.
+
+```text
+WRITE CHUNK SIZE: 3
+
+WRITE: Customer{name='user1', year=1974}
+WRITE: Customer{name='user2', year=1975}
+WRITE: Customer{name='user3', year=1976}
+```
+
+이후 JsonItemReader는 입력 종료 여부를 확인합니다.
+
+더 이상 읽을 객체가 없으면 `null`을 반환하고 Step이 완료됩니다.
+
+#### 처리 결과
+
+| Chunk | 읽은 JSON 객체 | Writer 호출 | 처리 건수 |
+|---|---|---|---:|
+| Chunk 1 | user1, user2, user3 | 1회 | 3 |
+| 입력 종료 확인 | EOF | 실제 데이터 쓰기 없음 | 0 |
+| 합계 | 3개 객체 | 1회 | 3 |
+
+여기서 중요한 점은 JSON 배열의 요소 하나가 ItemReader에서 반환하는 하나의 Item이 된다는 것입니다.
+
+따라서 Chunk Size는 JSON 파일의 줄 수가 아니라 Java 객체의 개수를 기준으로 적용됩니다.
+
+---
+
+### GsonJsonObjectReader로 변경하기
+
+앞에서는 JacksonJsonObjectReader를 사용했습니다.
+
+하지만 GsonJsonObjectReader로 변경하더라도 Spring Batch의 전체 처리 구조는 동일합니다.
+
+먼저 Gson 의존성을 추가합니다.
+
+```gradle
+dependencies {
+    implementation 'com.google.code.gson:gson'
+}
+```
+
+이후 Reader 설정을 변경합니다.
+
+```java
+@Bean
+@StepScope
+public JsonItemReader<Customer> customerJsonReader() {
+
+    return new JsonItemReaderBuilder<Customer>()
+            .name("customerJsonReader")
+            .resource(
+                    new ClassPathResource("customers.json")
+            )
+            .jsonObjectReader(
+                    new GsonJsonObjectReader<>(Customer.class)
+            )
+            .saveState(true)
+            .build();
+}
+```
+
+변경된 부분은 다음과 같습니다.
+
+#### Jackson 방식
+
+```java
+.jsonObjectReader(
+        new JacksonJsonObjectReader<>(Customer.class)
+)
+```
+
+#### Gson 방식
+
+```java
+.jsonObjectReader(
+        new GsonJsonObjectReader<>(Customer.class)
+)
+```
+
+이렇게 JsonObjectReader 구현체만 변경하면 JSON 파싱에 사용하는 라이브러리를 교체할 수 있습니다.
+
+단, Jackson과 Gson은 기본적인 타입 변환 및 누락된 필드 처리 규칙 등이 다를 수 있습니다.
+
+따라서 실제 서비스에서는 동일한 JSON 데이터를 두 구현체가 동일하게 해석하는지 테스트하는 것이 좋습니다.
+
+---
+
+### JsonItemReader의 재시작 처리
+
+JsonItemReader는 ItemStream을 구현하여 실행 상태를 관리합니다.
+
+따라서 Spring Batch의 ExecutionContext를 통해 현재 읽기 위치를 저장할 수 있습니다.
+
+예를 들어 JSON 배열에 10개의 객체가 있다고 가정하겠습니다.
+
+```text
+JSON Array
+
+Customer 1
+Customer 2
+Customer 3
+...
+Customer 10
+```
+
+Chunk Size는 3입니다.
+
+첫 번째 Chunk에는 Customer 1부터 Customer 3까지 포함됩니다.
+
+두 번째 Chunk에는 Customer 4부터 Customer 6까지 포함됩니다.
+
+```text
+Chunk 1
+Customer 1 ~ 3
+COMMIT
+
+Chunk 2
+Customer 4 ~ 6
+COMMIT
+```
+
+이후 세 번째 Chunk 처리 도중 예외가 발생했다고 가정하겠습니다.
+
+```text
+Chunk 3
+Customer 7 ~ 9
+ERROR
+```
+
+정상적으로 체크포인트가 저장되었다면 재시작 시 마지막으로 커밋된 위치를 기준으로 처리를 이어갈 수 있습니다.
+
+```text
+ExecutionContext
+
+현재 처리 위치: 6
+        │
+        ▼
+Job 재시작
+        │
+        ▼
+Customer 7부터 재처리
+```
+
+단, JsonItemReader는 JSON 파일의 객체 순서와 개수를 기준으로 읽기 위치를 관리합니다.
+
+따라서 재시작 전에 JSON 파일의 내용이 변경되었다면 이전에 저장한 읽기 위치가 올바르지 않을 수 있습니다.
+
+또한 재시작 시 JsonObjectReader의 `jumpToItem()`을 통해 이전 위치까지 이동하는 과정이 필요할 수 있습니다.
+
+구현체에 따라 이전 객체들을 다시 읽으면서 이동할 수 있으므로 큰 JSON 파일에서는 재시작 비용을 고려해야 합니다.
+
+---
+
+### JsonItemReader와 JSON Lines의 차이
+
+JsonItemReader를 사용할 때 반드시 구분해야 할 데이터 형식이 있습니다.
+
+바로 일반적인 JSON 배열과 JSON Lines입니다.
+
+#### 일반적인 JSON 배열
+
+JsonItemReader는 기본적으로 다음과 같은 JSON 배열 형식을 처리합니다.
+
+```json
+[
+  {
+    "name": "user1",
+    "year": 1974
+  },
+  {
+    "name": "user2",
+    "year": 1975
+  }
+]
+```
+
+최상위 요소가 배열이며, 배열 내부에 여러 객체가 존재합니다.
+
+#### JSON Lines
+
+JSON Lines는 각 줄에 독립적인 JSON 객체를 기록하는 형식입니다.
+
+```jsonl
+{"name":"user1","year":1974}
+{"name":"user2","year":1975}
+{"name":"user3","year":1976}
+```
+
+이 형식은 일반적인 JSON 배열과 다릅니다.
+
+최상위 배열을 사용하지 않고 각 줄을 독립적인 JSON 데이터로 표현합니다.
+
+따라서 기본적인 JsonItemReader에서 사용하는 입력 형식과 동일하게 취급해서는 안 됩니다.
+
+Spring Batch 6.1에서는 JSON Lines 처리를 위한 `JsonLineMapper`의 기능이 개선되었습니다.
+
+JsonLineMapper는 JSON 문자열 한 줄을 Java 객체로 변환하는 역할을 담당합니다.
+
+따라서 JSON Lines 파일은 FlatFileItemReader와 JsonLineMapper를 조합하여 처리할 수 있습니다.
+
+#### 두 형식 비교
+
+| 구분 | JSON 배열 | JSON Lines |
+|---|---|---|
+| 최상위 구조 | 배열 | 각 줄이 독립적인 JSON |
+| 대표 확장자 | .json | .jsonl |
+| Reader | JsonItemReader | FlatFileItemReader + JsonLineMapper |
+| 데이터 단위 | 배열의 객체 | 한 줄의 JSON 객체 |
+| 줄바꿈 기준 | 의미 없음 | 레코드 구분에 사용 |
+| 주요 활용 | 일반 JSON 파일 | 로그, 이벤트, 데이터 파이프라인 |
+
+이러한 차이를 이해해야 입력 파일의 구조에 적합한 Reader를 선택할 수 있습니다.
+
+---
+
+### JsonItemReader와 다른 파일 기반 Reader 비교
+
+지금까지 살펴본 파일 기반 Reader를 비교하면 다음과 같습니다.
+
+| 구분 | FlatFileItemReader | StaxEventItemReader | JsonItemReader |
+|---|---|---|---|
+| 파일 형식 | CSV, TXT | XML | JSON |
+| 처리 단위 | 논리적 레코드 | XML Fragment | JSON 객체 |
+| 파싱 전략 | LineTokenizer | StAX | JsonObjectReader |
+| 객체 변환 | FieldSetMapper | Unmarshaller | Jackson 또는 Gson |
+| 입력 리소스 | Resource | Resource | Resource |
+| Chunk 처리 | 지원 | 지원 | 지원 |
+| 상태 저장 | 지원 | 지원 | 지원 |
+| 재시작 | 지원 | 지원 | 지원 |
+
+세 Reader는 데이터 형식과 내부 파싱 방식에 차이가 있습니다.
+
+하지만 최종적으로는 Java 객체를 하나씩 반환한다는 공통점을 가집니다.
+
+```mermaid
+flowchart TD
+    A["파일 데이터"] --> B{"파일 형식"}
+
+    B --> C["CSV / TXT"]
+    B --> D["XML"]
+    B --> E["JSON"]
+
+    C --> F["FlatFileItemReader"]
+    D --> G["StaxEventItemReader"]
+    E --> H["JsonItemReader"]
+
+    F --> I["Java 객체"]
+    G --> I
+    H --> I
+
+    I --> J["Input Chunk"]
+
+    J --> K["ItemProcessor"]
+
+    K --> L["ItemWriter"]
+```
+
+이러한 구조는 Spring Batch가 데이터 형식과 비즈니스 처리 로직을 분리할 수 있도록 설계되었다는 것을 보여줍니다.
+
+---
+
+### 실무에서의 활용
+
+JsonItemReader를 실무에 적용할 때는 단순히 JSON 데이터를 읽는 기능뿐 아니라 파일의 크기, 입력 형식, 데이터 정합성, 예외 처리, 재시작 가능성 등을 함께 고려해야 합니다.
+
+#### 1. JSON 배열의 구조를 명확하게 정의
+
+외부 시스템에서 전달하는 JSON 파일은 반드시 입력 구조를 명확하게 정의해야 합니다.
+
+예를 들어 다음과 같은 구조를 기대한다고 가정하겠습니다.
+
+```json
+[
+  {
+    "name": "user1",
+    "year": 1974
+  }
+]
+```
+
+하지만 실제로 다음과 같은 데이터가 전달될 수 있습니다.
+
+```json
+{
+  "customers": [
+    {
+      "name": "user1",
+      "year": 1974
+    }
+  ]
+}
+```
+
+두 JSON은 구조가 다릅니다.
+
+첫 번째는 최상위 요소가 배열입니다.
+
+두 번째는 최상위 요소가 객체이며, 내부에 customers 배열이 존재합니다.
+
+기본적인 JsonItemReader는 최상위 JSON 배열을 전제로 하므로 입력 구조가 다른 경우 별도의 변환 과정이나 JsonObjectReader 구현이 필요할 수 있습니다.
+
+따라서 파일을 처리하기 전에 JSON의 최상위 구조를 명확하게 정의해야 합니다.
+
+#### 2. JSON 파싱 오류와 비즈니스 오류 구분
+
+JSON 처리 과정에서는 여러 유형의 오류가 발생할 수 있습니다.
+
+예를 들어 다음과 같습니다.
+
+| 오류 | 발생 원인 |
+|---|---|
+| JSON 문법 오류 | 쉼표, 괄호, 따옴표 등의 문법 오류 |
+| 타입 변환 오류 | 문자열을 숫자로 변환할 수 없음 |
+| 필수 필드 누락 | 필요한 속성이 존재하지 않음 |
+| 알 수 없는 필드 | 예상하지 않은 속성이 추가됨 |
+| 비즈니스 오류 | 값은 정상적으로 변환되었지만 업무 규칙 위반 |
+
+예를 들어 다음 JSON은 문법적으로 잘못된 데이터입니다.
+
+```json
+{
+  "name": "user1",
+  "year": 1974,
+}
+```
+
+마지막 속성 뒤에 불필요한 쉼표가 존재합니다.
+
+반면 다음 JSON은 문법적으로 올바르지만 타입 변환 과정에서 오류가 발생할 수 있습니다.
+
+```json
+{
+  "name": "user1",
+  "year": "INVALID"
+}
+```
+
+year가 정수 타입으로 정의되어 있다면 문자열을 정수로 변환하는 과정에서 문제가 발생할 수 있습니다.
+
+따라서 JSON 문법 오류와 객체 바인딩 오류를 구분해야 합니다.
+
+#### 3. strict(false)를 JSON 문법 검증 해제로 이해하지 않기
+
+JsonItemReaderBuilder는 strict 설정을 제공합니다.
+
+```java
+.strict(false)
+```
+
+하지만 이 설정은 JSON 문법 검증을 비활성화하는 옵션이 아닙니다.
+
+입력 파일 리소스의 존재 여부를 검사하는 정책입니다.
+
+따라서 strict(false)를 설정하더라도 잘못된 JSON 문법이나 타입 변환 오류가 자동으로 무시되지는 않습니다.
+
+이러한 차이를 이해하지 못하면 의도하지 않은 예외 처리 정책을 적용할 수 있습니다.
+
+#### 4. JSON 파일의 인코딩 관리
+
+JSON 파일을 처리할 때는 문자 인코딩을 고려해야 합니다.
+
+일반적으로 UTF-8을 사용하는 것이 적절합니다.
+
+특히 한글이나 특수 문자가 포함된 JSON 파일은 인코딩이 잘못되면 정상적으로 해석되지 않을 수 있습니다.
+
+따라서 외부 시스템과 파일을 교환한다면 인코딩 규칙을 명확하게 정의하는 것이 좋습니다.
+
+#### 5. Jackson의 기본 타입 변환 정책 검증
+
+Jackson은 JSON 데이터를 Java 객체로 변환할 때 다양한 타입 변환 기능을 제공합니다.
+
+하지만 기본 설정이 모든 업무 요구사항에 적합하다고 보장할 수는 없습니다.
+
+예를 들어 year가 int 타입인 경우 다음 데이터는 문제가 될 수 있습니다.
+
+```json
+{
+  "name": "user1",
+  "year": null
+}
+```
+
+기본 매퍼 설정에 따라 null이 원시 타입의 기본값으로 처리될 수 있습니다.
+
+이러한 상황이 허용되지 않는다면 Jackson의 역직렬화 정책을 명시적으로 설정하거나 ItemProcessor에서 검증해야 합니다.
+
+특히 금액, 수량, 거래 상태 등 정합성이 중요한 데이터는 기본값 처리로 인해 잘못된 값이 저장되지 않도록 주의해야 합니다.
+
+#### 6. JSON 필드명과 Java 객체 필드명 관리
+
+JSON의 필드명과 Java 객체의 필드명이 다를 수 있습니다.
+
+예를 들어 다음 JSON을 생각해 보겠습니다.
+
+```json
+{
+  "customer_name": "user1",
+  "join_year": 1974
+}
+```
+
+하지만 Java 클래스는 다음과 같이 정의되어 있을 수 있습니다.
+
+```java
+private String customerName;
+
+private int joinYear;
+```
+
+이 경우 Jackson의 필드명 매핑 규칙을 적용해야 합니다.
+
+예를 들어 다음과 같이 어노테이션을 사용할 수 있습니다.
+
+```java
+@JsonProperty("customer_name")
+private String customerName;
+
+@JsonProperty("join_year")
+private int joinYear;
+```
+
+JSON의 구조와 Java 객체의 구조가 다르다면 이러한 매핑 규칙을 명확하게 정의해야 합니다.
+
+#### 7. 대용량 JSON 파일의 메모리 사용량 관리
+
+JsonItemReader는 JSON 객체를 순차적으로 읽을 수 있습니다.
+
+하지만 메모리 사용량은 Reader뿐 아니라 전체 Chunk 처리 구조에 영향을 받습니다.
+
+예를 들어 다음과 같은 상황을 고려해야 합니다.
+
+- JSON 객체 하나의 크기
+- Chunk Size
+- ItemProcessor에서 생성하는 객체
+- ItemWriter가 내부적으로 누적하는 데이터
+- JSON 파싱 과정에서 발생하는 임시 객체
+
+따라서 대용량 JSON 파일을 처리할 때는 Reader만 분석하는 것이 아니라 전체 처리 과정의 메모리 사용량을 확인해야 합니다.
+
+#### 8. Chunk Size와 JSON 객체 크기를 함께 고려
+
+Chunk Size가 100이라고 해서 항상 동일한 메모리 사용량이 발생하는 것은 아닙니다.
+
+JSON 객체 하나가 매우 크다면 100개의 객체를 Chunk로 구성하는 것만으로도 많은 메모리를 사용할 수 있습니다.
+
+반면 각 객체가 작다면 더 큰 Chunk Size를 사용할 수도 있습니다.
+
+따라서 Chunk Size는 단순히 레코드 개수만으로 결정하기보다 객체 크기와 Writer의 처리 성능을 함께 고려해야 합니다.
+
+#### 9. 재시작 시 동일한 JSON 파일을 읽도록 보장
+
+JsonItemReader는 ExecutionContext를 통해 현재 읽기 위치를 저장할 수 있습니다.
+
+하지만 JSON 배열의 객체 순서가 변경되면 문제가 발생할 수 있습니다.
+
+예를 들어 이전 실행에서 다섯 번째 객체까지 처리했다고 가정하겠습니다.
+
+재시작 전에 JSON 배열의 앞부분에 새로운 객체가 추가되면 기존에 저장한 읽기 위치가 더 이상 동일한 데이터를 가리키지 않을 수 있습니다.
+
+따라서 재시작 가능한 배치에서는 입력 파일이 변경되지 않도록 관리하는 것이 중요합니다.
+
+파일 체크섬을 이용하여 동일한 파일인지 검증하는 방법을 고려할 수 있습니다.
+
+#### 10. JSON 파일의 중복 처리 방지
+
+외부 시스템에서 동일한 JSON 파일이 여러 번 전달될 수 있습니다.
+
+이 경우 파일을 중복 처리하면 동일한 데이터가 여러 번 저장될 가능성이 있습니다.
+
+따라서 파일 단위 중복 실행 방지와 객체 단위 멱등성을 함께 고려해야 합니다.
+
+예를 들어 다음 정보를 관리할 수 있습니다.
+
+| 항목 | 목적 |
+|---|---|
+| 파일명 | 처리 대상 식별 |
+| 체크섬 | 파일 중복 여부 확인 |
+| 수신 시각 | 외부 파일 수신 이력 |
+| 처리 상태 | 배치 처리 상태 관리 |
+| JobExecution ID | 실행 이력 추적 |
+| 처리 건수 | 데이터 정합성 검증 |
+
+또한 Customer ID나 거래 ID와 같은 업무 식별자를 기준으로 중복 저장을 방지할 수 있습니다.
+
+#### 11. JSON 파싱 오류에 무조건 Retry를 적용하지 않기
+
+JSON 문법 오류는 동일한 파일을 다시 읽어도 해결되지 않는 경우가 많습니다.
+
+예를 들어 다음 데이터는 문법적으로 잘못되었습니다.
+
+```json
+[
+  {
+    "name": "user1",
+    "year": 1974
+  },
+  {
+    "name": "user2",
+    "year": 1975
+```
+
+배열과 객체의 종료 괄호가 누락되어 있습니다.
+
+이러한 오류는 동일한 데이터를 반복해서 읽더라도 해결되지 않습니다.
+
+따라서 JSON 문법 오류에는 무조건적인 Retry보다 파일 검증과 오류 이력 관리가 적절할 수 있습니다.
+
+반면 외부 저장소에서 JSON 파일을 가져오는 과정에서 일시적인 네트워크 오류가 발생했다면 재시도를 고려할 수 있습니다.
+
+#### 12. JSON 데이터를 읽는 Reader와 비즈니스 처리 로직 분리
+
+JsonItemReader는 JSON 데이터를 Java 객체로 변환하는 역할에 집중하는 것이 좋습니다.
+
+예를 들어 JSON 파일에 거래 데이터가 포함되어 있다고 가정하겠습니다.
+
+Reader는 JSON 데이터를 거래 객체로 변환합니다.
+
+Processor는 거래 상태를 검증하고 필요한 금액을 계산합니다.
+
+Writer는 최종 데이터를 저장합니다.
+
+```mermaid
+flowchart TD
+    A["거래 JSON 파일"] --> B["JsonItemReader"]
+
+    B --> C["Transaction 객체"]
+
+    C --> D["ItemProcessor"]
+
+    D --> E["비즈니스 검증"]
+    E --> F["금액 및 상태 계산"]
+
+    F --> G["ItemWriter"]
+
+    G --> H["Database"]
+```
+
+이러한 구조에서는 JSON 파일의 형식이 변경되더라도 비즈니스 로직에 미치는 영향을 줄일 수 있습니다.
+
+또한 Reader와 Processor를 각각 독립적으로 테스트하기 쉬워집니다.
+
+---
+
+### JsonItemReader의 전체 구조 정리
+
+지금까지 살펴본 JsonItemReader의 전체 처리 구조를 다시 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["customers.json"] --> B["Resource"]
+
+    B --> C["JsonItemReader"]
+
+    C --> D["JsonObjectReader"]
+
+    D --> E{"구현체 선택"}
+
+    E --> F["JacksonJsonObjectReader"]
+    E --> G["GsonJsonObjectReader"]
+
+    F --> H["Jackson JsonParser"]
+    G --> I["Gson Streaming Parser"]
+
+    H --> J["JSON 데이터 바인딩"]
+    I --> J
+
+    J --> K["Customer 객체"]
+
+    K --> L["Input Chunk"]
+
+    L --> M["ItemProcessor"]
+
+    M --> N["Output Chunk"]
+
+    N --> O["ItemWriter"]
+
+    O --> P["Database / File"]
+```
+
+각 구성 요소의 역할은 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| JsonItemReader | JSON 객체를 하나씩 읽어 반환 |
+| Resource | JSON 파일 지정 |
+| JsonObjectReader | JSON 파싱 및 바인딩 전략 |
+| JacksonJsonObjectReader | Jackson 기반 JSON 처리 |
+| GsonJsonObjectReader | Gson 기반 JSON 처리 |
+| JsonParser | JSON 스트림 분석 |
+| JsonMapper | JSON 데이터를 Java 객체로 변환 |
+| Customer | 최종 변환된 Java 객체 |
+| ItemProcessor | 비즈니스 로직 처리 |
+| ItemWriter | 결과 데이터 저장 |
+
+가장 중요한 점은 JsonItemReader가 JSON을 직접 파싱하는 것이 아니라 JsonObjectReader 구현체에 그 역할을 위임한다는 것입니다.
+
+이렇게 생성한 Java 객체는 Spring Batch의 Chunk 처리 과정에 전달됩니다.
+
+---
+
+### 정리
+
+Spring Batch의 `JsonItemReader`는 JSON 파일을 읽고 Java 객체로 변환하는 ItemReader 구현체입니다.
+
+일반적으로 JSON 배열 형식의 파일을 입력으로 사용하며, 배열에 포함된 각각의 JSON 객체를 하나의 Item으로 반환합니다.
+
+JsonItemReader는 실제 JSON의 파싱과 바인딩 작업을 `JsonObjectReader`에 위임합니다.
+
+Spring Batch는 JacksonJsonObjectReader와 GsonJsonObjectReader라는 두 가지 대표적인 구현체를 제공합니다.
+
+JacksonJsonObjectReader는 Jackson 라이브러리를 사용하여 JSON 데이터를 파싱하고 Java 객체로 변환합니다.
+
+GsonJsonObjectReader는 Gson 라이브러리를 이용하여 동일한 역할을 수행합니다.
+
+두 구현체는 모두 JsonObjectReader 인터페이스를 구현하므로 JsonItemReader에서 동일한 방식으로 사용할 수 있습니다.
+
+또한 JsonItemReaderBuilder를 사용하면 Reader의 이름, JSON 파일, JsonObjectReader 구현체, 상태 저장 정책 등을 간단하게 설정할 수 있습니다.
+
+실제 배치 실행에서는 JsonItemReader의 read()가 호출될 때마다 JsonObjectReader가 JSON 객체 하나를 읽어 Java 객체로 변환합니다.
+
+이렇게 반환된 객체는 Chunk에 저장되고, Chunk Size에 도달하면 ItemProcessor와 ItemWriter에서 처리됩니다.
+
+JsonItemReader는 ItemStream을 구현하므로 ExecutionContext에 읽기 상태를 저장하여 배치 재시작에도 활용할 수 있습니다.
+
+다만 재시작 전에 JSON 파일의 내용이나 객체 순서가 변경되면 이전 읽기 위치가 올바르지 않을 수 있으므로 입력 파일의 불변성을 관리해야 합니다.
+
+실무에서는 JSON 배열과 JSON Lines의 차이, 타입 변환 정책, 파일 인코딩, 예외 처리, 객체 크기, Chunk Size, 중복 처리 방지 등을 함께 고려해야 합니다.
+
+특히 중요한 것은 **JSON 파일을 읽는 책임과 JSON 데이터를 Java 객체로 변환하는 책임을 분리한다는 점**입니다.
+
+이러한 구조를 이해하면 Jackson과 Gson뿐 아니라 필요한 JSON 처리 전략을 직접 구현하여 Spring Batch에 연결할 수도 있습니다.
+
+#### 한 줄 요약
+
+**JsonItemReader는 JSON 배열에서 객체를 하나씩 읽고, JsonObjectReader의 구현체인 JacksonJsonObjectReader 또는 GsonJsonObjectReader에 파싱과 바인딩을 위임하여 Java 객체로 변환한 뒤 Spring Batch의 Chunk 처리 과정에 전달하는 JSON 전용 ItemReader입니다.**
