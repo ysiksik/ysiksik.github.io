@@ -14611,3 +14611,4491 @@ JsonItemReader는 ItemStream을 구현하므로 ExecutionContext에 읽기 상�
 #### 한 줄 요약
 
 **JsonItemReader는 JSON 배열에서 객체를 하나씩 읽고, JsonObjectReader의 구현체인 JacksonJsonObjectReader 또는 GsonJsonObjectReader에 파싱과 바인딩을 위임하여 Java 객체로 변환한 뒤 Spring Batch의 Chunk 처리 과정에 전달하는 JSON 전용 ItemReader입니다.**
+
+## DB - Cursor & Paging 이해
+
+### Spring Batch Cursor Based와 Paging Based의 개념 및 대용량 데이터 처리 방식 비교
+
+Spring Batch는 대용량 데이터를 안정적이고 효율적으로 처리하기 위한 배치 프레임워크입니다.
+
+일반적인 웹 애플리케이션은 사용자의 요청에 빠르게 응답하는 것이 중요한 반면, 배치 애플리케이션은 많은 양의 데이터를 정해진 시간 안에 안정적으로 처리하는 것이 중요합니다.
+
+예를 들어 다음과 같은 작업이 있습니다.
+
+- 수백만 건의 주문 데이터를 조회하여 매출 통계를 생성하는 작업
+- 전날 발생한 결제 내역을 조회하여 정산 데이터를 생성하는 작업
+- 일정 기간 동안 사용하지 않은 계정의 상태를 변경하는 작업
+- 고객 데이터를 조회하여 대량의 알림을 발송하는 작업
+- 데이터베이스에 저장된 데이터를 외부 시스템으로 전송하는 작업
+
+이러한 작업에서는 데이터베이스에 저장된 데이터를 어떤 방식으로 읽어올 것인지가 중요합니다.
+
+단순히 다음과 같은 코드를 실행한다고 가정하겠습니다.
+
+```java
+List<Customer> customers = jdbcTemplate.query(
+        "SELECT * FROM customers",
+        customerRowMapper
+);
+```
+
+이 방식은 조회 결과를 List에 담아 반환합니다.
+
+조회 결과가 수십 건이나 수백 건이라면 큰 문제가 없을 수 있습니다.
+
+하지만 조회 결과가 수백만 건이라면 많은 Java 객체가 메모리에 생성될 수 있습니다.
+
+이로 인해 Heap 사용량 증가, GC 부하, 응답 지연, OutOfMemoryError 등의 문제가 발생할 수 있습니다.
+
+따라서 대용량 배치에서는 모든 데이터를 한 번에 읽어 메모리에 보관하기보다, **데이터를 순차적으로 읽거나 일정한 크기로 나누어 조회하는 방식**을 사용합니다.
+
+Spring Batch는 이러한 요구사항을 처리하기 위해 대표적으로 두 가지 데이터 접근 방식을 제공합니다.
+
+1. **Cursor Based**: 하나의 ResultSet에서 커서를 이동하며 데이터를 읽는 방식
+2. **Paging Based**: 데이터를 일정한 크기로 나누어 여러 번 조회하는 방식
+
+두 방식은 모두 대용량 데이터 처리를 위한 전략이지만, 데이터 조회 구조와 메모리 사용 방식, DB Connection 유지 시간, 재시작 특성 등이 다릅니다.
+
+이번에는 Cursor와 Paging의 기본 개념부터 내부 동작 원리, Fetch Size와 Page Size의 차이, Spring Batch에서 제공하는 구현체, 실제 사용 시 주의사항까지 자세히 살펴보겠습니다.
+
+---
+
+### 개념
+
+#### 데이터베이스 기반 ItemReader란?
+
+Spring Batch에서 `ItemReader`는 데이터를 읽어 하나의 Item을 반환하는 인터페이스입니다.
+
+기본적인 구조는 다음과 같습니다.
+
+```java
+public interface ItemReader<T> {
+
+    T read() throws Exception;
+}
+```
+
+`read()`를 호출하면 하나의 데이터를 반환합니다.
+
+더 이상 읽을 데이터가 없다면 `null`을 반환합니다.
+
+파일 기반 Reader에서는 파일의 레코드를 읽어 객체로 변환했습니다.
+
+반면 데이터베이스 기반 Reader에서는 SQL을 실행하고 조회 결과를 Java 객체로 변환합니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Step"] --> B["ItemReader.read()"]
+
+    B --> C["Database"]
+
+    C --> D["조회 결과"]
+
+    D --> E["RowMapper 또는 ORM"]
+
+    E --> F["Java Object"]
+
+    F --> G["Input Chunk"]
+
+    G --> H["ItemProcessor"]
+
+    H --> I["ItemWriter"]
+```
+
+여기서 중요한 것은 `read()`가 하나의 Item을 반환한다는 사실과 데이터베이스에서 한 번에 하나의 행만 가져온다는 사실은 다르다는 점입니다.
+
+예를 들어 Paging 방식에서는 데이터베이스에서 1,000건을 조회한 뒤, `read()`가 호출될 때마다 그중 하나의 Item을 반환할 수 있습니다.
+
+Cursor 방식에서도 Fetch Size에 따라 데이터베이스에서 여러 행을 묶어 가져올 수 있습니다.
+
+즉, **ItemReader의 반환 단위와 데이터베이스의 실제 조회·전송 단위는 서로 다를 수 있습니다.**
+
+---
+
+### 왜 Cursor와 Paging을 사용하는가?
+
+#### 1. 대용량 데이터의 메모리 사용량을 줄이기 위해
+
+데이터베이스에 100만 건의 고객 데이터가 있다고 가정하겠습니다.
+
+전체 데이터를 List로 조회한다면 다음과 같은 구조가 됩니다.
+
+```text
+Database
+    │
+    │ SELECT *
+    ▼
+100만 건 조회
+    │
+    ▼
+List<Customer>
+    │
+    ├── Customer 1
+    ├── Customer 2
+    ├── Customer 3
+    │
+    ...
+    │
+    └── Customer 1000000
+```
+
+조회한 모든 객체를 메모리에 유지하는 구조에서는 데이터량이 증가할수록 메모리 부담도 커집니다.
+
+반면 Cursor와 Paging은 데이터를 점진적으로 소비할 수 있도록 지원합니다.
+
+**Cursor 방식**
+
+```text
+Database
+    │
+    ▼
+ResultSet
+    │
+    ▼
+Cursor 이동
+    │
+    ▼
+Customer 1
+    │
+    ▼
+Customer 2
+    │
+    ▼
+Customer 3
+    │
+    ▼
+...
+```
+
+**Paging 방식**
+
+```text
+Database
+    │
+    ├── 1~1000건 조회
+    │       │
+    │       ▼
+    │   Customer 객체 처리
+    │
+    ├── 1001~2000건 조회
+    │       │
+    │       ▼
+    │   Customer 객체 처리
+    │
+    └── ...
+```
+
+두 방식 모두 전체 데이터가 아니라 일부 데이터만 메모리에 유지하도록 구성할 수 있습니다.
+
+#### 2. DB I/O를 효율적으로 처리하기 위해
+
+대량의 데이터를 처리할 때는 데이터베이스와 애플리케이션 사이의 통신 비용도 중요합니다.
+
+예를 들어 100만 건의 데이터를 읽을 때 각 행을 가져오기 위해 매번 네트워크 요청을 발생시킨다면 통신 비용이 증가할 수 있습니다.
+
+반대로 너무 많은 데이터를 한 번에 가져오면 메모리 사용량이 증가할 수 있습니다.
+
+따라서 데이터 조회 단위를 적절하게 조절하는 것이 중요합니다.
+
+Cursor 방식에서는 `fetchSize`를 사용합니다.
+
+Paging 방식에서는 `pageSize`를 사용합니다.
+
+두 설정은 비슷해 보이지만 동작 방식이 다릅니다.
+
+#### 3. 데이터 처리 시간과 DB Connection 사용을 관리하기 위해
+
+대용량 배치는 수분에서 수시간 이상 실행될 수 있습니다.
+
+이때 Cursor 방식은 일반적으로 ResultSet과 Connection을 오래 유지합니다.
+
+반면 Paging 방식은 각 페이지를 조회할 때 별도의 SQL을 실행합니다.
+
+따라서 두 방식은 Connection 사용 특성과 데이터베이스에 미치는 영향이 다릅니다.
+
+---
+
+### Cursor Based 처리 방식
+
+#### Cursor란?
+
+Cursor는 SQL 조회 결과에서 현재 읽고 있는 행의 위치를 나타내는 개념입니다.
+
+JDBC에서는 `ResultSet`을 이용하여 커서 기반으로 데이터를 읽을 수 있습니다.
+
+예를 들어 다음 SQL을 실행했다고 가정하겠습니다.
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+ORDER BY id;
+```
+
+조회 결과는 다음과 같습니다.
+
+| id | name |
+|---:|---|
+| 1 | user1 |
+| 2 | user2 |
+| 3 | user3 |
+| 4 | user4 |
+| 5 | user5 |
+| 6 | user6 |
+| 7 | user7 |
+| 8 | user8 |
+
+Cursor 방식에서는 ResultSet을 열고 현재 커서 위치를 이동하면서 데이터를 읽습니다.
+
+```text
+ResultSet
+
+id  name
+---------
+1   user1  ← 현재 Cursor
+2   user2
+3   user3
+4   user4
+5   user5
+6   user6
+7   user7
+8   user8
+```
+
+다음 데이터를 읽으려면 `ResultSet.next()`를 호출합니다.
+
+```java
+resultSet.next();
+```
+
+그러면 커서가 다음 행으로 이동합니다.
+
+```text
+ResultSet
+
+id  name
+---------
+1   user1
+2   user2  ← 현재 Cursor
+3   user3
+4   user4
+5   user5
+6   user6
+7   user7
+8   user8
+```
+
+이 과정을 반복하면서 데이터를 순차적으로 처리합니다.
+
+#### Cursor의 기본 동작 과정
+
+```mermaid
+sequenceDiagram
+    participant Step
+    participant Reader as Cursor ItemReader
+    participant JDBC as JDBC ResultSet
+    participant DB as Database
+
+    Step->>Reader: open()
+
+    Reader->>DB: SQL 실행
+
+    DB-->>Reader: ResultSet 생성
+
+    loop 데이터가 존재하는 동안
+        Step->>Reader: read()
+
+        Reader->>JDBC: next()
+
+        JDBC-->>Reader: 현재 행 데이터
+
+        Reader->>Reader: RowMapper 실행
+
+        Reader-->>Step: Java 객체 반환
+    end
+
+    Step->>Reader: close()
+
+    Reader->>JDBC: ResultSet 종료
+
+    Reader->>DB: Connection 반환
+```
+
+여기서 중요한 것은 Cursor Reader가 SQL을 처음 실행한 뒤 결과를 순차적으로 소비한다는 점입니다.
+
+일반적인 Cursor 기반 처리에서는 각 Item을 읽을 때마다 동일한 SELECT 문을 다시 실행하지 않습니다.
+
+---
+
+### JDBC ResultSet의 동작
+
+Cursor 기반 처리를 이해하려면 JDBC의 ResultSet을 먼저 이해해야 합니다.
+
+일반적인 JDBC 코드는 다음과 같습니다.
+
+```java
+String sql = """
+        SELECT id, name
+        FROM customers
+        ORDER BY id
+        """;
+
+try (
+        Connection connection =
+                dataSource.getConnection();
+
+        PreparedStatement statement =
+                connection.prepareStatement(sql);
+
+        ResultSet resultSet =
+                statement.executeQuery()
+) {
+
+    while (resultSet.next()) {
+
+        long id = resultSet.getLong("id");
+
+        String name = resultSet.getString("name");
+
+        Customer customer =
+                new Customer(id, name);
+
+        System.out.println(customer);
+    }
+}
+```
+
+처리 과정을 살펴보겠습니다.
+
+#### 1. Connection 획득
+
+```java
+Connection connection =
+        dataSource.getConnection();
+```
+
+데이터베이스에 접근할 Connection을 획득합니다.
+
+#### 2. PreparedStatement 생성
+
+```java
+PreparedStatement statement =
+        connection.prepareStatement(sql);
+```
+
+실행할 SQL을 준비합니다.
+
+#### 3. SQL 실행
+
+```java
+ResultSet resultSet =
+        statement.executeQuery();
+```
+
+SQL을 실행하고 ResultSet을 획득합니다.
+
+#### 4. Cursor 이동
+
+```java
+while (resultSet.next()) {
+```
+
+ResultSet의 다음 행으로 이동합니다.
+
+#### 5. 데이터 조회
+
+```java
+long id = resultSet.getLong("id");
+```
+
+현재 커서가 가리키는 행의 데이터를 가져옵니다.
+
+#### 6. 객체 변환
+
+```java
+Customer customer =
+        new Customer(id, name);
+```
+
+조회한 데이터를 Java 객체로 변환합니다.
+
+#### 7. 리소스 종료
+
+모든 데이터를 읽은 뒤 ResultSet, PreparedStatement, Connection을 정리합니다.
+
+Spring Batch의 `JdbcCursorItemReader`는 이러한 과정을 Spring Batch의 ItemReader 구조로 제공하는 구현체입니다.
+
+---
+
+### Cursor 방식의 Fetch Size
+
+#### Fetch Size란?
+
+`fetchSize`는 JDBC 드라이버가 ResultSet의 데이터를 가져올 때 참고하는 값입니다.
+
+예를 들어 다음과 같이 설정할 수 있습니다.
+
+```java
+statement.setFetchSize(100);
+```
+
+이 설정은 드라이버에 데이터를 가져올 때 약 100개 행 단위로 처리해 달라는 힌트를 전달합니다.
+
+다만 중요한 점이 있습니다.
+
+**Fetch Size는 JDBC 드라이버에 전달하는 힌트이며, 모든 데이터베이스에서 반드시 지정한 개수만큼 가져오는 것을 보장하지 않습니다.**
+
+실제 동작은 JDBC 드라이버와 DBMS 설정에 따라 달라집니다.
+
+#### Fetch Size가 4인 경우
+
+데이터베이스에 8개의 데이터가 있다고 가정하겠습니다.
+
+```text
+Database
+
+Item 1
+Item 2
+Item 3
+Item 4
+Item 5
+Item 6
+Item 7
+Item 8
+```
+
+Fetch Size가 4이고 드라이버가 이를 지원한다면 개념적으로 다음과 같이 동작할 수 있습니다.
+
+```text
+Database
+    │
+    │ Fetch 4
+    ▼
+JDBC Buffer
+    │
+    ├── Item 1
+    ├── Item 2
+    ├── Item 3
+    └── Item 4
+    │
+    ▼
+ItemReader.read()
+    │
+    ├── Item 1 반환
+    ├── Item 2 반환
+    ├── Item 3 반환
+    └── Item 4 반환
+```
+
+이후 추가 데이터가 필요해지면 다음 데이터를 가져옵니다.
+
+```text
+Database
+    │
+    │ Fetch 4
+    ▼
+JDBC Buffer
+    │
+    ├── Item 5
+    ├── Item 6
+    ├── Item 7
+    └── Item 8
+```
+
+여기서 주의할 점은 `read()` 호출과 네트워크 Fetch가 반드시 1:1 관계가 아니라는 사실입니다.
+
+```text
+read() 호출 횟수 = 8회
+
+네트워크 Fetch = 드라이버 동작에 따라 달라짐
+```
+
+드라이버가 네 개씩 가져오는 방식으로 동작한다면 여러 번의 read() 호출에서 이미 가져온 데이터를 사용할 수 있습니다.
+
+---
+
+### Cursor 방식은 모든 데이터를 메모리에 저장할까?
+
+Cursor를 설명할 때 혼동하기 쉬운 부분입니다.
+
+Cursor 방식은 개념적으로 스트리밍 처리를 지원합니다.
+
+따라서 모든 조회 결과를 반드시 애플리케이션 메모리에 적재해야 하는 것은 아닙니다.
+
+하지만 **JDBC ResultSet을 사용한다고 해서 자동으로 서버 측 스트리밍이 활성화되는 것도 아닙니다.**
+
+일부 JDBC 드라이버는 별도 설정이 없다면 전체 결과를 클라이언트 측에 버퍼링할 수 있습니다.
+
+따라서 실제 메모리 사용량은 다음 조건에 따라 달라집니다.
+
+| 요소 | 영향 |
+|---|---|
+| JDBC 드라이버 | 서버 커서 지원 여부 |
+| Fetch Size | 데이터를 가져오는 단위 |
+| Auto Commit | 서버 커서 사용 조건에 영향 |
+| ResultSet Type | 커서 이동 방식 |
+| SQL 실행 방식 | PreparedStatement 등의 사용 방식 |
+| DBMS | 커서 및 결과 전송 구현 |
+| RowMapper | 행을 객체로 변환하는 비용 |
+
+예를 들어 PostgreSQL JDBC 드라이버에서는 일반적인 서버 측 커서 기반 Fetch를 사용하기 위해 Auto Commit을 비활성화하는 등의 조건을 만족해야 합니다.
+
+MySQL Connector/J에서는 `useCursorFetch` 설정과 양수의 Fetch Size를 이용하여 서버 측 커서 기반 조회를 활성화할 수 있습니다.
+
+즉, Cursor 방식의 메모리 효율성을 확보하려면 **Spring Batch 설정뿐 아니라 사용하는 JDBC 드라이버의 실제 Fetch 동작까지 확인해야 합니다.**
+
+---
+
+### Cursor 방식의 DB Connection 관리
+
+Cursor 기반 처리의 중요한 특징은 ResultSet을 유지하는 동안 데이터베이스 Connection이 필요하다는 점입니다.
+
+일반적인 JdbcCursorItemReader는 Reader가 열릴 때 Connection을 확보하고, Reader가 종료될 때까지 커서를 유지합니다.
+
+```text
+Step 시작
+    │
+    ▼
+Connection 획득
+    │
+    ▼
+SQL 실행
+    │
+    ▼
+ResultSet 생성
+    │
+    ├── Item 1 읽기
+    │
+    ├── Item 2 읽기
+    │
+    ├── Item 3 읽기
+    │
+    ├── ...
+    │
+    └── 마지막 Item 읽기
+    │
+    ▼
+ResultSet 종료
+    │
+    ▼
+Connection 반환
+    │
+    ▼
+Step 종료
+```
+
+따라서 Cursor Reader를 사용하는 Step이 오래 실행된다면 Connection을 오랫동안 점유할 수 있습니다.
+
+#### Connection 점유가 중요한 이유
+
+예를 들어 DB Connection Pool의 최대 크기가 10이라고 가정하겠습니다.
+
+동시에 10개의 Cursor 기반 Step이 실행되고 각각 별도의 Connection을 유지한다면 Connection Pool의 가용 Connection이 부족해질 수 있습니다.
+
+물론 실제로 Connection이 몇 개 사용되는지는 Reader와 Writer의 Connection 공유 여부, 트랜잭션 설정, DataSource 구성 등에 따라 달라집니다.
+
+특히 Spring Batch의 JdbcCursorItemReader는 기본적으로 **Step의 다른 트랜잭션 처리와 분리된 Connection을 사용하여 Cursor를 여는 구조**입니다.
+
+따라서 Reader가 사용하는 Connection과 Writer가 사용하는 Connection이 서로 다를 수 있습니다.
+
+이러한 특성은 데이터베이스 Connection Pool의 크기와 동시 실행 가능한 Job 수를 설계할 때 고려해야 합니다.
+
+---
+
+### Cursor 방식과 Timeout
+
+Cursor Reader는 Connection을 오래 유지할 수 있으므로 Timeout 설정을 확인해야 합니다.
+
+하지만 다음과 같이 이해하는 것은 정확하지 않습니다.
+
+> Socket Timeout이 30초이고 전체 배치 실행이 40초라면 반드시 Timeout이 발생한다.
+
+Socket Timeout은 일반적으로 네트워크 소켓의 읽기 작업이 얼마나 오랫동안 응답을 기다리는지에 영향을 줍니다.
+
+따라서 **전체 배치 실행 시간이 Socket Timeout보다 길다는 이유만으로 반드시 Timeout이 발생하는 것은 아닙니다.**
+
+예를 들어 데이터를 읽을 때마다 정상적으로 네트워크 응답이 전달된다면 배치 전체 실행 시간이 길더라도 문제가 없을 수 있습니다.
+
+반대로 특정 DB 응답이 지연되어 Socket Timeout을 초과하면 전체 처리 시간이 짧더라도 오류가 발생할 수 있습니다.
+
+또한 Timeout에는 여러 종류가 존재합니다.
+
+| Timeout | 의미 |
+|---|---|
+| Connection Timeout | DB Connection을 획득하거나 연결할 때 허용하는 시간 |
+| Socket Timeout | 네트워크 I/O 응답 대기 시간 |
+| Query Timeout | SQL 실행에 허용하는 시간 |
+| Transaction Timeout | 트랜잭션 실행에 허용하는 시간 |
+| DB Idle Timeout | 유휴 Connection 또는 세션에 적용되는 제한 |
+
+따라서 Cursor 방식에서는 단순히 Timeout 값을 크게 설정하는 것보다 **어느 단계에서 Connection이 유지되고 어떤 Timeout이 적용되는지 확인하는 것**이 중요합니다.
+
+---
+
+### Paging Based 처리 방식
+
+#### Paging이란?
+
+Paging은 전체 데이터를 일정한 크기로 나누어 여러 번 조회하는 방식입니다.
+
+예를 들어 100만 건의 데이터를 한 번에 조회하는 대신 1,000건씩 나누어 조회할 수 있습니다.
+
+```text
+전체 데이터: 1,000,000건
+
+Page Size: 1,000건
+
+페이지 수: 1,000개
+```
+
+첫 번째 페이지에서 1~1,000번 데이터를 조회합니다.
+
+두 번째 페이지에서 1,001~2,000번 데이터를 조회합니다.
+
+이러한 과정을 반복하여 전체 데이터를 처리합니다.
+
+#### Paging의 기본 구조
+
+```mermaid
+flowchart TD
+    A["Spring Batch Step"] --> B["Paging ItemReader"]
+
+    B --> C["첫 번째 페이지 조회"]
+
+    C --> D["List<Item> 1000건"]
+
+    D --> E["Item을 하나씩 반환"]
+
+    E --> F{"현재 페이지 소진?"}
+
+    F -->|"아니요"| E
+
+    F -->|"예"| G["다음 페이지 조회"]
+
+    G --> H["새로운 List<Item>"]
+
+    H --> E
+```
+
+Paging 방식에서 중요한 점은 데이터베이스에서 페이지 단위로 조회하더라도 ItemReader는 하나의 객체를 반환한다는 사실입니다.
+
+예를 들어 Page Size가 1,000이라면 첫 번째 페이지를 조회할 때 최대 1,000건의 데이터를 메모리에 가져옵니다.
+
+이후 `read()`가 호출될 때마다 그중 하나를 반환합니다.
+
+1,000건을 모두 소비하면 다음 페이지를 조회합니다.
+
+---
+
+### Offset과 Limit
+
+Paging의 기본 개념을 이해하기 위해 먼저 SQL의 OFFSET과 LIMIT를 살펴보겠습니다.
+
+#### LIMIT
+
+LIMIT는 조회할 최대 행 수를 지정하는 데 사용합니다.
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+ORDER BY id
+LIMIT 4;
+```
+
+이 SQL은 정렬된 결과에서 최대 4개의 행을 반환합니다.
+
+#### OFFSET
+
+OFFSET은 정렬된 조회 결과에서 앞부분의 몇 개 행을 건너뛸지 지정합니다.
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+ORDER BY id
+LIMIT 4 OFFSET 4;
+```
+
+이 SQL은 앞의 4개 행을 건너뛰고 다음 4개 행을 조회합니다.
+
+#### 8건의 데이터를 Paging하는 예제
+
+다음과 같은 데이터가 있다고 가정하겠습니다.
+
+| id | name |
+|---:|---|
+| 1 | user1 |
+| 2 | user2 |
+| 3 | user3 |
+| 4 | user4 |
+| 5 | user5 |
+| 6 | user6 |
+| 7 | user7 |
+| 8 | user8 |
+
+Page Size는 4입니다.
+
+첫 번째 페이지는 다음 SQL로 조회할 수 있습니다.
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+ORDER BY id
+LIMIT 4 OFFSET 0;
+```
+
+결과는 다음과 같습니다.
+
+```text
+Item 1
+Item 2
+Item 3
+Item 4
+```
+
+두 번째 페이지는 다음 SQL로 조회합니다.
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+ORDER BY id
+LIMIT 4 OFFSET 4;
+```
+
+결과는 다음과 같습니다.
+
+```text
+Item 5
+Item 6
+Item 7
+Item 8
+```
+
+이렇게 두 번의 조회로 8건의 데이터를 처리할 수 있습니다.
+
+#### Page Number와 OFFSET의 차이
+
+여기서 중요한 점은 Page Number와 OFFSET이 다르다는 것입니다.
+
+Page Number는 몇 번째 페이지인지를 나타내는 논리적인 번호입니다.
+
+OFFSET은 조회 결과에서 앞부분의 몇 행을 건너뛸지를 나타냅니다.
+
+0부터 시작하는 Page Number를 사용하는 경우 다음과 같이 계산할 수 있습니다.
+
+```text
+OFFSET = Page Number × Page Size
+```
+
+예를 들어 Page Size가 4라면 다음과 같습니다.
+
+| Page Number | Page Size | OFFSET | 조회 대상 |
+|---:|---:|---:|---|
+| 0 | 4 | 0 | 1~4 |
+| 1 | 4 | 4 | 5~8 |
+| 2 | 4 | 8 | 9~12 |
+| 3 | 4 | 12 | 13~16 |
+
+따라서 OFFSET을 단순히 몇 번째 페이지인지 나타내는 값으로 이해해서는 안 됩니다.
+
+---
+
+### Paging 방식의 내부 처리 과정
+
+Spring Batch에서 Paging Reader는 페이지 단위로 데이터를 조회하고, 조회한 결과를 하나씩 반환합니다.
+
+```mermaid
+sequenceDiagram
+    participant Step
+    participant Reader as Paging ItemReader
+    participant DB as Database
+
+    Step->>Reader: read()
+
+    Reader->>DB: 첫 번째 페이지 조회
+
+    DB-->>Reader: Item 1~4
+
+    Reader-->>Step: Item 1
+
+    Step->>Reader: read()
+
+    Reader-->>Step: Item 2
+
+    Step->>Reader: read()
+
+    Reader-->>Step: Item 3
+
+    Step->>Reader: read()
+
+    Reader-->>Step: Item 4
+
+    Step->>Reader: read()
+
+    Reader->>DB: 두 번째 페이지 조회
+
+    DB-->>Reader: Item 5~8
+
+    Reader-->>Step: Item 5
+```
+
+이 과정에서 첫 번째 페이지를 조회할 때는 데이터베이스에 SQL을 실행합니다.
+
+하지만 이후 Item 2, Item 3, Item 4를 반환할 때는 새로운 SQL을 실행할 필요가 없습니다.
+
+이미 조회한 페이지 결과를 메모리에 보관하고 있기 때문입니다.
+
+현재 페이지의 데이터를 모두 소비하면 다음 SQL을 실행합니다.
+
+이것이 Paging 방식의 핵심입니다.
+
+---
+
+### Paging 방식의 Connection 관리
+
+Paging 방식에서는 페이지를 조회할 때마다 새로운 SQL을 실행합니다.
+
+하지만 이것이 반드시 **매번 새로운 물리적 DB Connection을 생성한다는 의미는 아닙니다.**
+
+일반적인 Spring 환경에서는 DataSource와 Connection Pool을 사용합니다.
+
+예를 들어 다음과 같은 구조입니다.
+
+```text
+HikariCP Connection Pool
+    │
+    ├── Connection 1
+    ├── Connection 2
+    ├── Connection 3
+    └── Connection 4
+```
+
+첫 번째 페이지를 조회할 때 Connection Pool에서 Connection을 빌려올 수 있습니다.
+
+쿼리가 완료되면 트랜잭션 및 리소스 관리 방식에 따라 Connection을 반환할 수 있습니다.
+
+이후 두 번째 페이지를 조회할 때 같은 물리적 Connection을 다시 사용할 수도 있습니다.
+
+또한 하나의 트랜잭션이 여러 페이지 조회를 포함한다면 Connection이 해당 트랜잭션 동안 유지될 수도 있습니다.
+
+따라서 Paging 방식의 특징은 다음과 같이 이해해야 합니다.
+
+**Cursor 방식은 일반적으로 하나의 ResultSet을 장기간 유지하지만, Paging 방식은 페이지마다 별도의 조회 SQL을 실행합니다.**
+
+Connection을 언제 획득하고 반환하는지는 DataSource, TransactionManager, Reader 구현체의 동작에 따라 달라집니다.
+
+---
+
+### Cursor와 Paging의 데이터 조회 구조 비교
+
+두 방식의 차이를 전체 흐름으로 비교하면 다음과 같습니다.
+
+```mermaid
+flowchart LR
+    subgraph CURSOR["Cursor Based"]
+        A1["SQL 실행"] --> A2["ResultSet 생성"]
+        A2 --> A3["next()"]
+        A3 --> A4["Item 반환"]
+        A4 --> A3
+    end
+
+    subgraph PAGING["Paging Based"]
+        B1["첫 페이지 SQL"] --> B2["List<Item>"]
+        B2 --> B3["Item 순차 반환"]
+        B3 --> B4["다음 페이지 SQL"]
+        B4 --> B5["다음 List<Item>"]
+    end
+```
+
+Cursor 방식은 하나의 ResultSet을 유지하며 커서를 이동합니다.
+
+Paging 방식은 여러 SQL을 실행하여 필요한 구간의 데이터를 반복 조회합니다.
+
+따라서 두 방식의 가장 중요한 차이는 **SQL 실행과 결과 소비 방식**입니다.
+
+---
+
+### Spring Batch에서 제공하는 데이터베이스 ItemReader
+
+Spring Batch는 Cursor와 Paging 방식의 데이터 조회를 위해 여러 구현체를 제공합니다.
+
+대표적인 구현체는 다음과 같습니다.
+
+| 구현체 | 접근 기술 | 처리 방식 |
+|---|---|---|
+| JdbcCursorItemReader | JDBC | Cursor |
+| JdbcPagingItemReader | JDBC | Paging |
+| JpaCursorItemReader | JPA | Cursor |
+| JpaPagingItemReader | JPA | Paging |
+| ItemReaderAdapter | 사용자 정의 객체 | 위임 방식 |
+
+각 구현체의 역할을 간단하게 살펴보겠습니다.
+
+#### JdbcCursorItemReader
+
+JDBC의 ResultSet을 이용하여 데이터를 순차적으로 읽는 구현체입니다.
+
+Reader가 열릴 때 SQL을 실행하고 ResultSet을 생성합니다.
+
+이후 read()를 호출할 때마다 커서를 이동하여 하나의 객체를 반환합니다.
+
+#### JdbcPagingItemReader
+
+JDBC를 이용하여 데이터를 페이지 단위로 조회하는 구현체입니다.
+
+설정한 Page Size에 따라 SQL을 실행하고 결과를 보관합니다.
+
+이후 read()를 호출할 때마다 하나의 객체를 반환합니다.
+
+#### JpaCursorItemReader
+
+JPA 기반으로 데이터를 스트리밍 방식으로 조회하는 구현체입니다.
+
+JPQL을 이용하여 데이터를 조회하고 JPA의 결과 스트림을 통해 Item을 반환합니다.
+
+다만 실제 스트리밍 방식과 메모리 사용 특성은 JPA 구현체 및 JDBC 드라이버의 동작에 영향을 받습니다.
+
+#### JpaPagingItemReader
+
+JPA를 이용하여 데이터를 페이지 단위로 조회하는 구현체입니다.
+
+JPQL과 EntityManager를 사용하며, Page Size를 기준으로 데이터를 가져옵니다.
+
+각 페이지의 조회가 완료되면 영속성 컨텍스트를 정리하여 메모리 사용량을 관리하는 기능을 제공합니다.
+
+#### ItemReaderAdapter
+
+기존에 작성한 서비스 객체의 메서드를 ItemReader 인터페이스와 연결하는 구현체입니다.
+
+Cursor나 Paging 방식 자체를 구현하는 Reader는 아닙니다.
+
+기존 메서드를 Spring Batch의 ItemReader로 활용할 때 사용할 수 있습니다.
+
+---
+
+### 주요 특징: Fetch Size, Page Size, Chunk Size
+
+Cursor와 Paging을 이해할 때 반드시 구분해야 하는 설정이 있습니다.
+
+바로 다음 세 가지입니다.
+
+- Fetch Size
+- Page Size
+- Chunk Size
+
+이 세 값은 모두 데이터를 처리하는 크기와 관련되어 있지만 서로 다른 역할을 합니다.
+
+#### Fetch Size
+
+Fetch Size는 JDBC 드라이버가 데이터베이스에서 데이터를 가져올 때 참고하는 값입니다.
+
+```java
+.fetchSize(500)
+```
+
+주로 Cursor 방식의 데이터 전송 효율성에 영향을 줍니다.
+
+#### Page Size
+
+Page Size는 Paging Reader가 한 번의 페이지 조회에서 가져올 데이터 개수입니다.
+
+```java
+.pageSize(500)
+```
+
+예를 들어 Page Size가 500이면 한 번의 페이지 조회에서 최대 500건을 가져옵니다.
+
+#### Chunk Size
+
+Chunk Size는 Spring Batch가 몇 개의 Item을 하나의 처리 단위로 묶을지 결정하는 값입니다.
+
+```java
+.<Customer, Customer>chunk(100)
+```
+
+Chunk Size가 100이면 일반적인 Chunk 기반 Step은 최대 100개의 Item을 하나의 Chunk로 구성합니다.
+
+#### 세 설정 비교
+
+| 구분 | Fetch Size | Page Size | Chunk Size |
+|---|---|---|---|
+| 설정 대상 | JDBC 드라이버 | Paging Reader | Step |
+| 의미 | JDBC 데이터 Fetch 힌트 | 페이지 조회 크기 | 처리 및 커밋 단위 |
+| 관련 계층 | DB 통신 | 데이터 조회 | 배치 트랜잭션 |
+| 대표 값 | 500 | 500 | 100 |
+| 직접적인 역할 | DB 왕복 및 버퍼링에 영향 | 한 번에 조회하는 행 수 결정 | Chunk당 Item 수 결정 |
+
+예를 들어 다음과 같이 설정했다고 가정하겠습니다.
+
+```text
+Fetch Size = 500
+
+Page Size = 500
+
+Chunk Size = 100
+```
+
+Cursor 방식에서는 JDBC 드라이버가 Fetch Size를 참고하여 데이터를 가져올 수 있습니다.
+
+Paging 방식에서는 한 번의 SQL로 최대 500건을 조회합니다.
+
+하지만 Step에서는 최대 100개의 Item을 하나의 Chunk로 처리합니다.
+
+따라서 Page Size가 500이고 Chunk Size가 100이라면 다음과 같은 흐름이 가능합니다.
+
+```text
+Database
+    │
+    ▼
+Page Size = 500
+    │
+    ▼
+500건 조회
+    │
+    ├── Chunk 1: 100건
+    ├── Chunk 2: 100건
+    ├── Chunk 3: 100건
+    ├── Chunk 4: 100건
+    └── Chunk 5: 100건
+```
+
+즉, 하나의 페이지 조회 결과가 여러 Chunk에 걸쳐 처리될 수 있습니다.
+
+반대로 Chunk Size가 Page Size보다 크다면 하나의 Chunk를 구성하는 동안 여러 페이지를 조회할 수도 있습니다.
+
+이러한 차이는 성능과 트랜잭션 경계를 이해할 때 중요합니다.
+
+---
+
+### 예제: Cursor 방식과 Paging 방식 비교
+
+이번에는 간단한 데이터로 두 방식의 차이를 살펴보겠습니다.
+
+#### 테이블 생성
+
+다음과 같은 고객 테이블이 있다고 가정하겠습니다.
+
+```sql
+CREATE TABLE customers (
+    id BIGINT PRIMARY KEY,
+    name VARCHAR(100) NOT NULL,
+    status VARCHAR(20) NOT NULL
+);
+```
+
+데이터를 입력합니다.
+
+```sql
+INSERT INTO customers (id, name, status)
+VALUES
+    (1, 'user1', 'READY'),
+    (2, 'user2', 'READY'),
+    (3, 'user3', 'READY'),
+    (4, 'user4', 'READY'),
+    (5, 'user5', 'READY'),
+    (6, 'user6', 'READY'),
+    (7, 'user7', 'READY'),
+    (8, 'user8', 'READY');
+```
+
+전체 데이터는 8건입니다.
+
+---
+
+#### Cursor 방식
+
+Cursor 방식에서는 다음 SQL을 실행합니다.
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+WHERE status = 'READY'
+ORDER BY id;
+```
+
+일반적인 흐름은 다음과 같습니다.
+
+```text
+Step 시작
+    │
+    ▼
+SQL 실행
+    │
+    ▼
+ResultSet 생성
+    │
+    ▼
+read() → user1
+    │
+    ▼
+read() → user2
+    │
+    ▼
+read() → user3
+    │
+    ▼
+...
+    │
+    ▼
+read() → user8
+    │
+    ▼
+read() → null
+```
+
+하나의 조회 결과를 순차적으로 읽습니다.
+
+---
+
+#### Paging 방식
+
+이번에는 Page Size를 4로 설정합니다.
+
+첫 번째 조회는 다음과 같습니다.
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+WHERE status = 'READY'
+ORDER BY id
+LIMIT 4 OFFSET 0;
+```
+
+결과는 다음과 같습니다.
+
+```text
+user1
+user2
+user3
+user4
+```
+
+다음 조회는 다음과 같습니다.
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+WHERE status = 'READY'
+ORDER BY id
+LIMIT 4 OFFSET 4;
+```
+
+결과는 다음과 같습니다.
+
+```text
+user5
+user6
+user7
+user8
+```
+
+두 번의 SQL 실행으로 전체 데이터를 읽습니다.
+
+다만 이것은 **OFFSET 기반 Paging을 설명하기 위한 SQL 예제**입니다.
+
+Spring Batch의 JdbcPagingItemReader가 모든 페이지를 항상 이와 동일한 OFFSET/LIMIT SQL로 조회하는 것은 아닙니다.
+
+이 차이를 다음에서 살펴보겠습니다.
+
+---
+
+### Spring Batch JdbcPagingItemReader와 일반적인 OFFSET Paging의 차이
+
+Spring Batch의 `JdbcPagingItemReader`는 일반적인 OFFSET Paging과 구분해야 합니다.
+
+JdbcPagingItemReader는 `PagingQueryProvider`를 사용하여 데이터베이스에 적합한 Paging SQL을 생성합니다.
+
+이때 정렬 기준이 되는 `sortKey`가 중요합니다.
+
+예를 들어 다음과 같이 설정한다고 가정하겠습니다.
+
+```text
+sortKey = id
+
+Page Size = 4
+```
+
+첫 번째 페이지는 정렬된 데이터에서 4건을 조회합니다.
+
+이후에는 마지막으로 조회한 정렬 키를 기반으로 다음 데이터를 조회할 수 있습니다.
+
+개념적으로 다음과 같습니다.
+
+#### 첫 번째 페이지
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+WHERE status = 'READY'
+ORDER BY id
+LIMIT 4;
+```
+
+결과는 다음과 같습니다.
+
+```text
+id = 1
+id = 2
+id = 3
+id = 4
+```
+
+마지막 정렬 키는 4입니다.
+
+#### 다음 페이지
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+WHERE status = 'READY'
+  AND id > 4
+ORDER BY id
+LIMIT 4;
+```
+
+결과는 다음과 같습니다.
+
+```text
+id = 5
+id = 6
+id = 7
+id = 8
+```
+
+이 방식은 마지막으로 처리한 키를 기준으로 다음 데이터를 조회한다는 점에서 Keyset Paging과 유사한 특징을 가집니다.
+
+실제 JdbcPagingItemReader는 DBMS별 PagingQueryProvider가 생성한 SQL을 사용하므로 구체적인 SQL은 데이터베이스에 따라 달라집니다.
+
+또한 재시작할 때 마지막 정렬 키를 활용하여 이전 처리 위치를 찾을 수 있습니다.
+
+따라서 **Spring Batch의 JdbcPagingItemReader를 단순히 OFFSET과 LIMIT를 반복 실행하는 구현체로 이해해서는 안 됩니다.**
+
+---
+
+### OFFSET Paging의 문제점
+
+OFFSET Paging은 구현이 간단하지만 대량 데이터를 처리할 때 주의해야 할 문제가 있습니다.
+
+#### 1. OFFSET이 커질수록 조회 비용이 증가할 수 있다
+
+예를 들어 다음 SQL을 생각해 보겠습니다.
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+ORDER BY id
+LIMIT 1000 OFFSET 900000;
+```
+
+이 SQL은 정렬 결과에서 앞의 90만 건을 건너뛰고 다음 1,000건을 조회합니다.
+
+DBMS와 실행 계획에 따라 다르지만 OFFSET이 커질수록 앞부분의 데이터를 처리하는 비용이 증가할 수 있습니다.
+
+반면 마지막으로 조회한 ID를 알고 있다면 다음과 같이 조회할 수 있습니다.
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+WHERE id > 900000
+ORDER BY id
+LIMIT 1000;
+```
+
+적절한 인덱스가 있다면 이러한 방식은 큰 OFFSET을 사용하는 조회보다 효율적일 수 있습니다.
+
+#### 2. 처리 중 데이터가 변경되면 누락이 발생할 수 있다
+
+다음 데이터를 조회한다고 가정하겠습니다.
+
+| id | status |
+|---:|---|
+| 1 | READY |
+| 2 | READY |
+| 3 | READY |
+| 4 | READY |
+| 5 | READY |
+| 6 | READY |
+| 7 | READY |
+| 8 | READY |
+
+Page Size는 4입니다.
+
+첫 번째 페이지를 조회합니다.
+
+```sql
+SELECT *
+FROM customers
+WHERE status = 'READY'
+ORDER BY id
+LIMIT 4 OFFSET 0;
+```
+
+1~4번 데이터를 가져옵니다.
+
+이후 Writer가 처리한 데이터의 상태를 변경했다고 가정하겠습니다.
+
+```sql
+UPDATE customers
+SET status = 'DONE'
+WHERE id IN (1, 2, 3, 4);
+```
+
+이제 READY 상태인 데이터는 5~8번뿐입니다.
+
+그런데 두 번째 페이지에서 다음 SQL을 실행하면 어떻게 될까요?
+
+```sql
+SELECT *
+FROM customers
+WHERE status = 'READY'
+ORDER BY id
+LIMIT 4 OFFSET 4;
+```
+
+현재 READY 데이터는 4건뿐이므로 앞의 4건을 건너뛰면 조회 결과가 없습니다.
+
+따라서 5~8번 데이터가 처리되지 않는 문제가 발생할 수 있습니다.
+
+#### 3. 정렬 기준이 불명확하면 중복과 누락이 발생할 수 있다
+
+Paging 방식은 정렬 기준이 중요합니다.
+
+예를 들어 다음 SQL을 사용한다고 가정하겠습니다.
+
+```sql
+SELECT *
+FROM customers
+WHERE status = 'READY'
+LIMIT 1000 OFFSET 1000;
+```
+
+ORDER BY가 없습니다.
+
+이 경우 데이터베이스가 결과 행의 순서를 항상 동일하게 반환한다고 보장할 수 없습니다.
+
+따라서 서로 다른 페이지에서 동일한 행이 중복 조회되거나 일부 행이 누락될 수 있습니다.
+
+실무에서는 정렬 기준을 명확하게 정의하는 것이 중요합니다.
+
+---
+
+### Cursor와 Paging의 동시 데이터 변경 문제
+
+Cursor 방식과 Paging 방식은 데이터를 조회하는 과정에서 다른 트랜잭션에 의해 데이터가 변경될 수 있다는 공통적인 문제가 있습니다.
+
+하지만 영향을 받는 방식은 다를 수 있습니다.
+
+#### Cursor 방식
+
+Cursor는 일반적으로 하나의 SQL 실행 결과를 순차적으로 소비합니다.
+
+따라서 읽기 도중 데이터가 변경되더라도 기존 커서가 어떤 데이터를 반환할지는 데이터베이스의 트랜잭션 격리 수준과 커서 구현 방식에 영향을 받습니다.
+
+Cursor 방식이라고 해서 전체 조회 결과가 항상 동일한 스냅샷으로 고정되는 것은 아닙니다.
+
+#### Paging 방식
+
+Paging은 여러 번의 SQL을 실행합니다.
+
+따라서 첫 번째 페이지를 조회한 시점과 두 번째 페이지를 조회한 시점 사이에 데이터가 변경될 수 있습니다.
+
+특히 OFFSET 기반 Paging은 데이터의 추가·삭제·상태 변경에 영향을 받을 수 있습니다.
+
+반면 고유한 정렬 키를 사용하는 방식은 이러한 문제의 일부를 줄일 수 있습니다.
+
+하지만 Keyset Paging을 사용하더라도 다음과 같은 문제는 여전히 고려해야 합니다.
+
+- 조회 중 새 데이터가 추가되는 경우
+- 정렬 키가 변경되는 경우
+- 조회 조건에 포함된 값이 변경되는 경우
+- 트랜잭션마다 서로 다른 데이터가 보이는 경우
+
+따라서 데이터 정합성이 중요한 배치에서는 **Cursor와 Paging 중 하나를 선택하는 것만으로 일관성이 보장된다고 생각해서는 안 됩니다.**
+
+필요하다면 처리 대상 데이터를 먼저 확정하거나, 기준 시각과 최대 ID를 고정하는 방식 등을 고려해야 합니다.
+
+---
+
+### Spring Batch 6.x에서 Cursor Reader 설정하기
+
+Spring Batch 6.x에서는 `JdbcCursorItemReaderBuilder`를 이용하여 Cursor 기반 Reader를 구성할 수 있습니다.
+
+다음은 Customer 테이블을 읽는 예제입니다.
+
+```java
+@Bean
+@StepScope
+public JdbcCursorItemReader<Customer> customerCursorReader(
+        DataSource dataSource
+) {
+
+    return new JdbcCursorItemReaderBuilder<Customer>()
+            .name("customerCursorReader")
+            .dataSource(dataSource)
+            .sql("""
+                    SELECT
+                        id,
+                        name
+                    FROM customers
+                    WHERE status = 'READY'
+                    ORDER BY id
+                    """)
+            .rowMapper((rs, rowNum) ->
+                    new Customer(
+                            rs.getLong("id"),
+                            rs.getString("name")
+                    )
+            )
+            .fetchSize(500)
+            .saveState(true)
+            .build();
+}
+```
+
+여기서 Customer는 id와 name을 인자로 받는 생성자가 있다고 가정합니다.
+
+주요 설정은 다음과 같습니다.
+
+| 설정 | 역할 |
+|---|---|
+| name() | Reader 이름 |
+| dataSource() | 데이터베이스 연결 |
+| sql() | 실행할 SQL |
+| rowMapper() | ResultSet을 객체로 변환 |
+| fetchSize() | JDBC Fetch Size 힌트 |
+| saveState() | 재시작 상태 저장 |
+
+JdbcCursorItemReader는 SQL을 실행하여 ResultSet을 생성한 뒤, read()가 호출될 때마다 다음 행을 Customer 객체로 변환하여 반환합니다.
+
+여기서 `fetchSize(500)`은 드라이버에 전달되는 설정입니다.
+
+실제로 서버 측 Cursor Fetch가 활성화되는지 확인하려면 사용하는 JDBC 드라이버의 설정도 함께 확인해야 합니다.
+
+---
+
+### Spring Batch 6.x에서 Paging Reader 설정하기
+
+이번에는 동일한 데이터를 Paging 방식으로 조회하겠습니다.
+
+Spring Batch는 `JdbcPagingItemReaderBuilder`를 제공합니다.
+
+```java
+@Bean
+@StepScope
+public JdbcPagingItemReader<Customer> customerPagingReader(
+        DataSource dataSource
+) {
+
+    return new JdbcPagingItemReaderBuilder<Customer>()
+            .name("customerPagingReader")
+            .dataSource(dataSource)
+            .selectClause("SELECT id, name")
+            .fromClause("FROM customers")
+            .whereClause("WHERE status = 'READY'")
+            .sortKeys(
+                    Map.of("id", Order.ASCENDING)
+            )
+            .pageSize(500)
+            .rowMapper((rs, rowNum) ->
+                    new Customer(
+                            rs.getLong("id"),
+                            rs.getString("name")
+                    )
+            )
+            .saveState(true)
+            .build();
+}
+```
+
+이 예제에서는 다음 패키지의 타입을 사용합니다.
+
+```java
+import org.springframework.batch.infrastructure.item.database.JdbcPagingItemReader;
+import org.springframework.batch.infrastructure.item.database.Order;
+import org.springframework.batch.infrastructure.item.database.builder.JdbcPagingItemReaderBuilder;
+```
+
+주요 설정은 다음과 같습니다.
+
+| 설정 | 역할 |
+|---|---|
+| selectClause() | SELECT 절 |
+| fromClause() | FROM 절 |
+| whereClause() | WHERE 절 |
+| sortKeys() | 정렬 키 지정 |
+| pageSize() | 한 번에 조회할 데이터 개수 |
+| rowMapper() | 조회 결과를 객체로 변환 |
+| saveState() | 재시작 상태 저장 |
+
+여기서는 정렬 키를 id로 지정했습니다.
+
+```java
+.sortKeys(
+        Map.of("id", Order.ASCENDING)
+)
+```
+
+이 설정이 중요한 이유는 JdbcPagingItemReader가 페이지 조회와 재시작에 정렬 키를 활용하기 때문입니다.
+
+따라서 정렬 키는 가능한 한 고유한 값을 사용하는 것이 좋습니다.
+
+예를 들어 Primary Key인 id를 사용하는 방식이 적절합니다.
+
+---
+
+### JdbcCursorItemReader와 JdbcPagingItemReader 비교
+
+두 Reader를 비교하면 다음과 같습니다.
+
+| 구분 | JdbcCursorItemReader | JdbcPagingItemReader |
+|---|---|---|
+| 접근 기술 | JDBC | JDBC |
+| 기본 조회 방식 | ResultSet Cursor | 페이지 단위 SQL |
+| SQL 실행 | 일반적으로 Cursor를 열 때 실행 | 페이지가 필요할 때 반복 실행 |
+| 반환 단위 | Item 하나 | Item 하나 |
+| JDBC 설정 | Fetch Size | Page Size |
+| 정렬 기준 | 쿼리 목적에 따라 설정 | 고유한 Sort Key 중요 |
+| Connection | Cursor 유지 동안 점유 | 쿼리 및 트랜잭션 범위에 따라 사용 |
+| 메모리 사용 | JDBC 드라이버 및 Fetch 설정에 영향 | 페이지 크기에 영향 |
+| 재시작 | 현재 읽기 위치 기반 | 정렬 키와 읽기 위치 활용 |
+| 주요 주의사항 | 장시간 Connection 유지 | 조회 간 데이터 변경 |
+
+두 방식 모두 장점과 단점이 있습니다.
+
+Cursor 방식은 하나의 ResultSet을 순차적으로 소비하므로 여러 페이지 쿼리를 반복 생성하지 않아도 됩니다.
+
+반면 Connection과 Cursor를 오래 유지해야 할 수 있습니다.
+
+Paging 방식은 데이터를 일정한 크기로 나누어 조회할 수 있으므로 조회 단위를 제어하기 쉽습니다.
+
+하지만 페이지마다 SQL이 반복 실행되며, 데이터 변경과 정렬 기준에 대한 고려가 필요합니다.
+
+---
+
+### JDBC와 JPA의 Cursor 및 Paging 방식
+
+Spring Batch는 JDBC 외에도 JPA 기반 Reader를 제공합니다.
+
+#### JpaCursorItemReader
+
+JpaCursorItemReader는 JPA의 결과 스트림을 이용하여 데이터를 순차적으로 읽습니다.
+
+개념적으로 다음과 같습니다.
+
+```java
+query.getResultStream();
+```
+
+JPA를 사용하므로 SQL 대신 JPQL을 이용할 수 있습니다.
+
+하지만 실제 데이터베이스에서 데이터를 어떻게 가져오는지는 JPA 구현체와 JDBC 드라이버 설정에 영향을 받습니다.
+
+따라서 JPA의 getResultStream()을 사용한다고 해서 항상 메모리 사용량이 최소화되는 것은 아닙니다.
+
+#### JpaPagingItemReader
+
+JpaPagingItemReader는 JPQL을 이용하여 데이터를 페이지 단위로 조회합니다.
+
+JPA에서는 일반적으로 다음 메서드를 통해 Paging을 구현합니다.
+
+```java
+query.setFirstResult(offset);
+
+query.setMaxResults(pageSize);
+```
+
+여기서 setFirstResult()는 조회를 시작할 위치를 나타냅니다.
+
+setMaxResults()는 조회할 최대 결과 수를 지정합니다.
+
+즉, JpaPagingItemReader는 JPA의 Paging 기능을 기반으로 데이터를 조회합니다.
+
+#### JPA Paging의 영속성 컨텍스트
+
+JPA를 사용하는 경우에는 데이터 조회뿐 아니라 영속성 컨텍스트도 고려해야 합니다.
+
+예를 들어 JPA Entity를 대량으로 조회하면 EntityManager의 영속성 컨텍스트에 많은 객체가 관리될 수 있습니다.
+
+이러한 구조는 메모리 사용량 증가로 이어질 수 있습니다.
+
+Spring Batch의 JpaPagingItemReader는 페이지를 읽은 뒤 영속성 컨텍스트를 정리하여 메모리 사용량을 관리하도록 설계되어 있습니다.
+
+따라서 반환된 Entity는 Detached 상태가 될 수 있습니다.
+
+이후 Entity의 변경 사항을 데이터베이스에 반영해야 한다면 별도의 영속화 전략이 필요합니다.
+
+---
+
+### Cursor와 Paging의 전체 구조
+
+지금까지 살펴본 내용을 하나의 구조로 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Step"] --> B{"데이터 조회 방식"}
+
+    B --> C["Cursor Based"]
+    B --> D["Paging Based"]
+
+    C --> E{"접근 기술"}
+    D --> F{"접근 기술"}
+
+    E --> G["JdbcCursorItemReader"]
+    E --> H["JpaCursorItemReader"]
+
+    F --> I["JdbcPagingItemReader"]
+    F --> J["JpaPagingItemReader"]
+
+    G --> K["Java Object"]
+    H --> K
+    I --> K
+    J --> K
+
+    K --> L["Input Chunk"]
+
+    L --> M["ItemProcessor"]
+
+    M --> N["ItemWriter"]
+
+    N --> O["Database / External System"]
+```
+
+여기서 중요한 것은 네 가지 Reader가 데이터를 조회하는 방식은 다르지만, 최종적으로 Java 객체를 하나씩 반환한다는 공통점을 가진다는 것입니다.
+
+따라서 이후의 Chunk 처리 구조에서는 동일한 ItemReader 인터페이스를 기반으로 사용할 수 있습니다.
+
+---
+
+### 실무에서의 활용
+
+Cursor와 Paging은 단순히 성능의 차이만으로 선택하는 것이 아닙니다.
+
+실제 운영 환경에서는 데이터량, 동시 실행 Job 수, 데이터 변경 가능성, DBMS 특성, 재시작 요구사항, 메모리 제한 등을 함께 고려해야 합니다.
+
+#### 1. Cursor 방식의 실제 스트리밍 여부 확인
+
+Cursor 방식이라고 해서 항상 메모리 효율적인 스트리밍이 이루어지는 것은 아닙니다.
+
+JDBC 드라이버가 전체 결과를 클라이언트 메모리에 적재한다면 Fetch Size를 설정하더라도 기대한 효과가 발생하지 않을 수 있습니다.
+
+따라서 운영 환경에서는 다음 사항을 확인하는 것이 좋습니다.
+
+- JDBC 드라이버가 서버 측 Cursor를 지원하는지
+- Fetch Size가 실제로 적용되는지
+- Auto Commit 설정이 스트리밍 동작에 영향을 주는지
+- ResultSet의 데이터가 어떻게 버퍼링되는지
+
+특히 PostgreSQL과 MySQL은 Cursor 기반 Fetch에 필요한 설정이 다릅니다.
+
+#### 2. DB Connection Pool의 크기 고려
+
+Cursor 방식에서는 Reader가 Connection을 오래 점유할 수 있습니다.
+
+예를 들어 Connection Pool 크기가 20이고 동시에 15개의 Cursor 기반 Job이 실행된다면 Reader만으로 상당수의 Connection을 점유할 수 있습니다.
+
+여기에 Writer나 다른 서비스의 DB 작업이 추가되면 Connection 부족 문제가 발생할 수 있습니다.
+
+따라서 동시 실행할 Job 수와 Reader 및 Writer의 Connection 사용 구조를 함께 고려해야 합니다.
+
+#### 3. Fetch Size와 Chunk Size를 독립적으로 조절
+
+Fetch Size와 Chunk Size는 서로 다른 설정입니다.
+
+Fetch Size는 JDBC 데이터 전송 방식에 영향을 줍니다.
+
+Chunk Size는 Spring Batch의 처리 및 커밋 단위를 결정합니다.
+
+따라서 두 값이 반드시 같아야 하는 것은 아닙니다.
+
+예를 들어 다음과 같은 설정이 가능합니다.
+
+```text
+Fetch Size = 1000
+
+Chunk Size = 100
+```
+
+이 경우 JDBC 드라이버는 Fetch Size를 참고하여 데이터를 가져오고, Spring Batch는 최대 100개의 Item을 하나의 Chunk로 처리합니다.
+
+성능 최적화가 필요하다면 두 값을 독립적인 변수로 측정하는 것이 좋습니다.
+
+#### 4. Paging의 Sort Key는 고유한 값을 사용
+
+Spring Batch의 JdbcPagingItemReader에서는 Sort Key가 중요합니다.
+
+특히 재시작 시 마지막으로 처리한 정렬 키를 기반으로 다음 데이터를 찾는 데 사용됩니다.
+
+정렬 키가 중복된다면 일부 데이터가 누락되거나 중복 처리될 가능성이 있습니다.
+
+따라서 가능하면 Primary Key 또는 고유성이 보장된 정렬 키를 사용해야 합니다.
+
+#### 5. 처리 대상이 변경되는 배치에서는 OFFSET 주의
+
+배치가 조회한 데이터의 상태를 변경하는 경우가 있습니다.
+
+예를 들어 READY 상태인 데이터를 읽고 DONE 상태로 변경하는 작업입니다.
+
+이때 다음 페이지에서도 READY 조건을 사용한다면 조회 대상 집합이 계속 변경됩니다.
+
+단순 OFFSET Paging에서는 일부 데이터가 누락될 수 있습니다.
+
+따라서 이러한 작업에서는 고유 정렬 키를 기반으로 조회하거나 처리 대상 데이터를 먼저 확정하는 전략을 고려해야 합니다.
+
+#### 6. 데이터베이스의 인덱스 설계
+
+Paging 방식에서는 정렬 조건과 조회 조건에 적절한 인덱스가 중요합니다.
+
+예를 들어 다음 SQL을 사용한다고 가정하겠습니다.
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+WHERE status = 'READY'
+ORDER BY id;
+```
+
+이 경우 status와 id를 고려한 인덱스가 도움이 될 수 있습니다.
+
+```sql
+CREATE INDEX idx_customers_status_id
+ON customers(status, id);
+```
+
+다만 실제 인덱스의 효과는 데이터 분포와 선택도, 실행 계획에 따라 달라집니다.
+
+따라서 인덱스를 추가한 뒤에는 실행 계획과 실제 조회 성능을 확인해야 합니다.
+
+#### 7. 매우 큰 OFFSET은 피하는 것이 좋다
+
+OFFSET 기반 Paging에서는 뒤쪽 데이터를 조회할수록 비용이 커질 수 있습니다.
+
+예를 들어 다음과 같은 SQL입니다.
+
+```sql
+SELECT *
+FROM customers
+ORDER BY id
+LIMIT 1000 OFFSET 900000;
+```
+
+적절한 인덱스가 있더라도 많은 행을 건너뛰는 과정에서 비용이 발생할 수 있습니다.
+
+따라서 대용량 데이터를 순차적으로 조회할 때는 Keyset Paging과 같은 방식도 고려할 수 있습니다.
+
+#### 8. JPA Paging의 영속성 컨텍스트 관리
+
+JPA를 이용하여 대량의 Entity를 조회하면 영속성 컨텍스트가 메모리 사용량에 영향을 줄 수 있습니다.
+
+JpaPagingItemReader는 페이지 처리 후 영속성 컨텍스트를 정리하여 이러한 문제를 완화합니다.
+
+하지만 반환된 Entity가 Detached 상태가 될 수 있으므로 Lazy Loading이나 변경 감지에 의존하는 비즈니스 로직은 주의해야 합니다.
+
+특히 조회한 Entity를 수정하여 저장하는 작업에서는 영속성 컨텍스트의 상태와 저장 전략을 함께 설계해야 합니다.
+
+#### 9. 대량 데이터 처리 시 Reader와 Writer의 병목 구분
+
+배치 처리 속도가 느리다고 해서 Reader가 반드시 병목인 것은 아닙니다.
+
+예를 들어 다음과 같은 상황을 생각해 보겠습니다.
+
+```text
+Reader: 1,000건 조회에 0.2초
+
+Processor: 1,000건 처리에 2초
+
+Writer: 1,000건 저장에 5초
+```
+
+이 경우 실제 병목은 Writer일 가능성이 높습니다.
+
+따라서 Reader의 Fetch Size나 Page Size만 조정하더라도 전체 처리 속도가 크게 개선되지 않을 수 있습니다.
+
+실무에서는 Reader, Processor, Writer의 처리 시간을 각각 측정하는 것이 좋습니다.
+
+#### 10. 대용량 배치의 트랜잭션 범위를 관리
+
+Chunk Size가 너무 크다면 하나의 트랜잭션에서 많은 데이터를 처리하게 됩니다.
+
+예를 들어 Chunk Size를 100,000으로 설정한다면 한 번의 Chunk에서 매우 많은 데이터를 읽고 처리할 수 있습니다.
+
+이 경우 메모리 사용량 증가와 긴 트랜잭션 유지 시간이 문제가 될 수 있습니다.
+
+반대로 Chunk Size가 지나치게 작다면 커밋 횟수가 증가하여 오버헤드가 커질 수 있습니다.
+
+따라서 Chunk Size는 데이터의 크기와 DB 저장 비용, 트랜잭션 유지 시간 등을 고려하여 조절해야 합니다.
+
+#### 11. 데이터 변경이 빈번한 테이블에서는 처리 대상 고정
+
+배치 처리 중 다른 트랜잭션에서 데이터를 추가하거나 수정할 수 있습니다.
+
+이 경우 Cursor와 Paging 모두 조회 일관성에 영향을 받을 수 있습니다.
+
+따라서 정산이나 대량 데이터 이관과 같이 처리 대상이 명확해야 하는 작업에서는 다음과 같은 조건을 사용하는 방법을 고려할 수 있습니다.
+
+```sql
+SELECT
+    id,
+    name
+FROM customers
+WHERE id <= :maxId
+ORDER BY id;
+```
+
+배치 시작 시점의 최대 ID를 확정하고 해당 범위까지만 처리하는 방식입니다.
+
+이러한 방식은 배치 실행 중 새로 추가되는 데이터가 처리 대상에 포함되는 문제를 줄이는 데 도움이 됩니다.
+
+다만 기존 데이터의 수정이나 삭제까지 막아주는 것은 아니므로 추가적인 정합성 정책이 필요할 수 있습니다.
+
+#### 12. 재시작 시 동일한 데이터가 처리되는지 검증
+
+Spring Batch는 ExecutionContext를 통해 Reader의 상태를 저장하고 복원할 수 있습니다.
+
+하지만 저장된 읽기 위치만으로 모든 재시작 문제가 해결되는 것은 아닙니다.
+
+특히 Paging 방식에서는 조회 대상의 정렬 순서가 변경되면 이전 위치가 가리키는 데이터가 달라질 수 있습니다.
+
+따라서 재시작을 지원하는 배치에서는 다음 조건을 확인해야 합니다.
+
+- 처리 대상 데이터가 변경되는지
+- 정렬 키가 고유한지
+- 정렬 키가 실행 도중 변경될 수 있는지
+- Writer가 멱등성 있게 동작하는지
+- 실패한 Chunk를 재처리해도 중복 저장되지 않는지
+
+이러한 사항을 검증해야 안정적인 재시작 구조를 구성할 수 있습니다.
+
+---
+
+### Cursor와 Paging은 언제 선택해야 할까?
+
+Cursor와 Paging 중 어떤 방식이 더 좋은지는 상황에 따라 달라집니다.
+
+#### Cursor가 적합할 수 있는 경우
+
+다음과 같은 상황에서는 Cursor 방식을 고려할 수 있습니다.
+
+- 대량의 데이터를 순차적으로 읽어야 하는 경우
+- JDBC 드라이버가 효율적인 스트리밍을 지원하는 경우
+- 긴 Connection 점유가 허용되는 경우
+- 반복적인 페이지 SQL 실행 비용을 줄이고 싶은 경우
+- 하나의 ResultSet을 순차적으로 소비하는 구조가 적합한 경우
+
+#### Paging이 적합할 수 있는 경우
+
+다음과 같은 상황에서는 Paging 방식을 고려할 수 있습니다.
+
+- 데이터를 일정한 크기로 나누어 조회해야 하는 경우
+- 장시간 Cursor를 유지하기 어려운 경우
+- 조회 범위를 명확하게 관리해야 하는 경우
+- 적절한 정렬 키와 인덱스를 사용할 수 있는 경우
+- 페이지별 조회 비용을 제어하고 싶은 경우
+
+#### 선택 기준 비교
+
+| 고려사항 | Cursor | Paging |
+|---|---|---|
+| 긴 Connection 유지 허용 | 적합할 수 있음 | 상대적으로 부담이 적을 수 있음 |
+| 대량 순차 조회 | 적합 | 적합 |
+| JDBC 스트리밍 지원 | 중요 | 상대적으로 영향이 적음 |
+| 조회 대상 변경 가능성 | 격리 수준과 커서 동작 확인 | 정렬 및 조회 조건 주의 |
+| DB Connection Pool 제약 | 장시간 점유 주의 | 트랜잭션 구조에 따라 유리할 수 있음 |
+| 재시작 | 위치 복원 비용 고려 | 정렬 키의 안정성 중요 |
+| 메모리 최적화 | 드라이버 설정 중요 | Page Size 설정 중요 |
+| 쿼리 실행 횟수 | 상대적으로 적음 | 페이지마다 반복 |
+| 인덱스 활용 | 조회 SQL에 따라 결정 | 정렬 및 조회 조건이 중요 |
+
+중요한 것은 특정 방식을 무조건 선택하는 것이 아니라 실제 운영 환경에서 조회 시간, 메모리 사용량, Connection 사용량, 재시작 비용을 측정하여 결정하는 것입니다.
+
+---
+
+### 정리
+
+Spring Batch는 대용량 데이터베이스 처리를 위해 Cursor 기반과 Paging 기반의 ItemReader를 제공합니다.
+
+Cursor 방식은 JDBC ResultSet의 커서를 순차적으로 이동하면서 데이터를 읽는 방식입니다.
+
+일반적으로 SQL을 실행하여 ResultSet을 생성한 뒤 read()를 호출할 때마다 다음 행을 Java 객체로 변환하여 반환합니다.
+
+이때 Fetch Size를 설정하여 JDBC 드라이버의 데이터 전송 방식을 조절할 수 있습니다.
+
+다만 Fetch Size는 드라이버에 전달되는 힌트이며, 실제 서버 측 스트리밍 여부는 JDBC 드라이버와 DBMS 설정에 따라 달라집니다.
+
+또한 Cursor 방식은 ResultSet을 유지하는 동안 Connection을 점유할 수 있으므로 Connection Pool과 Timeout 설정을 함께 고려해야 합니다.
+
+Paging 방식은 전체 데이터를 일정한 크기로 나누어 여러 번 조회하는 방식입니다.
+
+설정한 Page Size만큼 데이터를 가져온 뒤 read()를 호출할 때마다 하나의 객체를 반환합니다.
+
+현재 페이지의 데이터를 모두 소비하면 다음 페이지를 조회합니다.
+
+이때 Page Size와 Chunk Size는 서로 다른 역할을 합니다.
+
+Page Size는 한 번의 조회에서 가져올 데이터 개수를 의미하고, Chunk Size는 Spring Batch에서 데이터를 처리하고 커밋하는 단위를 의미합니다.
+
+또한 일반적인 OFFSET Paging과 Spring Batch의 JdbcPagingItemReader는 구분해야 합니다.
+
+JdbcPagingItemReader는 PagingQueryProvider를 이용하여 데이터베이스에 맞는 SQL을 생성하며, 정렬 키를 기반으로 후속 데이터와 재시작 위치를 관리합니다.
+
+따라서 고유한 Sort Key를 지정하는 것이 중요합니다.
+
+Spring Batch는 이러한 두 가지 데이터 조회 방식을 JDBC와 JPA 모두에서 사용할 수 있도록 다음 구현체를 제공합니다.
+
+- JdbcCursorItemReader
+- JdbcPagingItemReader
+- JpaCursorItemReader
+- JpaPagingItemReader
+
+각 구현체는 데이터를 조회하는 기술과 방식은 다르지만 최종적으로 ItemReader 인터페이스를 통해 하나의 Java 객체를 반환합니다.
+
+따라서 이후 ItemProcessor와 ItemWriter의 Chunk 처리 구조는 동일하게 적용할 수 있습니다.
+
+실무에서는 Cursor와 Paging 중 하나가 항상 더 빠르거나 메모리 효율적이라고 판단해서는 안 됩니다.
+
+**데이터베이스 종류, JDBC 드라이버, Fetch Size, Page Size, Chunk Size, 인덱스, Connection 유지 시간, 데이터 변경 가능성, 재시작 요구사항을 종합적으로 고려해야 합니다.**
+
+#### 한 줄 요약
+
+**Cursor Based는 ResultSet의 커서를 이동하며 데이터를 순차적으로 읽는 방식이고, Paging Based는 데이터를 일정한 크기로 나누어 여러 SQL로 조회하는 방식으로, Spring Batch에서는 데이터의 규모와 DB 환경, 메모리 사용량, Connection 관리, 정렬 키 및 재시작 요구사항에 따라 적절한 ItemReader를 선택해야 합니다.**
+
+## DB - JdbcCursorItemReader 
+
+
+### Spring Batch JdbcCursorItemReader의 개념과 내부 동작 및 Cursor 기반 데이터베이스 처리
+
+Spring Batch는 데이터베이스에 저장된 데이터를 대량으로 읽고 처리하기 위해 다양한 ItemReader 구현체를 제공합니다.
+
+대표적으로 다음 네 가지 구현체가 있습니다.
+
+| 구현체 | 접근 기술 | 데이터 조회 방식 |
+|---|---|---|
+| JdbcCursorItemReader | JDBC | Cursor |
+| JdbcPagingItemReader | JDBC | Paging |
+| JpaCursorItemReader | JPA | Cursor |
+| JpaPagingItemReader | JPA | Paging |
+
+이 중 `JdbcCursorItemReader`는 JDBC의 `ResultSet`을 이용하여 데이터베이스의 조회 결과를 순차적으로 읽는 ItemReader입니다.
+
+일반적인 웹 애플리케이션에서는 데이터베이스에서 조회한 결과를 List 형태로 반환하는 경우가 많습니다.
+
+예를 들어 다음과 같습니다.
+
+```java
+List<Customer> customers = jdbcTemplate.query(
+        "SELECT * FROM customer",
+        customerRowMapper
+);
+```
+
+이 방식은 조회 결과 전체를 List에 담아 반환합니다.
+
+하지만 조회 결과가 수십만 건 또는 수백만 건이라면 많은 Java 객체가 메모리에 생성될 수 있습니다.
+
+따라서 대량의 데이터를 처리할 때는 모든 결과를 한 번에 List로 반환하는 대신, 데이터를 순차적으로 읽는 방식이 필요합니다.
+
+`JdbcCursorItemReader`는 이러한 요구사항을 해결하기 위해 JDBC Cursor를 활용합니다.
+
+예를 들어 데이터베이스에 다음과 같은 데이터가 있다고 가정하겠습니다.
+
+| ID | FIRST_NAME | LAST_NAME |
+|---:|---|---|
+| 1 | Alice | Kim |
+| 2 | Bob | Lee |
+| 3 | Charlie | Park |
+| 4 | David | Choi |
+| 5 | Emma | Jung |
+
+JdbcCursorItemReader는 SQL을 실행하여 ResultSet을 생성합니다.
+
+이후 `read()`가 호출될 때마다 ResultSet의 커서를 다음 행으로 이동시키고, 해당 데이터를 Java 객체로 변환합니다.
+
+```text
+Database
+    │
+    ▼
+SQL 실행
+    │
+    ▼
+ResultSet 생성
+    │
+    ▼
+Cursor 이동
+    │
+    ├── read() → Customer 1
+    │
+    ├── read() → Customer 2
+    │
+    ├── read() → Customer 3
+    │
+    ├── read() → Customer 4
+    │
+    └── read() → Customer 5
+```
+
+이렇게 읽은 객체는 Spring Batch의 Chunk 처리 구조로 전달됩니다.
+
+이번에는 JdbcCursorItemReader의 기본 개념부터 내부 클래스 구조, 주요 API, 실제 SQL 실행 과정, RowMapper를 이용한 객체 변환, Chunk 처리, Connection 관리와 재시작, 멀티스레드 환경에서의 주의사항까지 자세히 살펴보겠습니다.
+
+---
+
+### 개념
+
+#### JdbcCursorItemReader란?
+
+`JdbcCursorItemReader<T>`는 JDBC 기반 Cursor 방식으로 데이터베이스의 데이터를 읽어 Java 객체로 반환하는 ItemReader 구현체입니다.
+
+일반적으로 다음과 같은 과정을 수행합니다.
+
+1. DataSource에서 Connection을 획득합니다.
+2. PreparedStatement를 생성합니다.
+3. SQL을 실행합니다.
+4. ResultSet을 생성합니다.
+5. ResultSet의 커서를 이동하며 데이터를 읽습니다.
+6. RowMapper를 이용하여 Java 객체로 변환합니다.
+7. 변환한 객체를 하나씩 반환합니다.
+8. 처리가 완료되면 JDBC 리소스를 정리합니다.
+
+핵심은 **SQL을 한 번 실행하여 ResultSet을 생성한 다음, 해당 ResultSet을 유지하면서 데이터를 순차적으로 읽는다는 점**입니다.
+
+Paging 방식처럼 데이터를 읽을 때마다 새로운 페이지 조회 SQL을 실행하는 구조와 다릅니다.
+
+#### 주요 특징
+
+| 특징 | 설명 |
+|---|---|
+| 처리 방식 | Cursor Based |
+| 데이터 접근 | JDBC |
+| 데이터 소스 | DataSource |
+| SQL 실행 | PreparedStatement |
+| 결과 관리 | ResultSet |
+| 객체 변환 | RowMapper |
+| 반환 단위 | Item 하나 |
+| Fetch Size | JDBC 드라이버의 데이터 Fetch 힌트 |
+| 상태 관리 | ExecutionContext |
+| 재시작 지원 | 지원 |
+| 스레드 안전성 | 보장하지 않음 |
+
+JdbcCursorItemReader는 Cursor를 이용한 순차 처리를 지원하지만, **실제 데이터가 서버에서 스트리밍되는 방식과 메모리 사용량은 JDBC 드라이버 설정에 따라 달라질 수 있습니다.**
+
+---
+
+### 왜 JdbcCursorItemReader를 사용하는가?
+
+#### 1. 대용량 데이터의 메모리 사용량을 관리하기 위해
+
+일반적인 JDBC 조회에서는 모든 결과를 List로 변환할 수 있습니다.
+
+```java
+List<Customer> customers = jdbcTemplate.query(
+        sql,
+        rowMapper
+);
+```
+
+이 경우 조회 결과가 100만 건이면 최대 100만 개의 Customer 객체가 List에 포함될 수 있습니다.
+
+반면 JdbcCursorItemReader는 `read()`가 호출될 때마다 하나의 Customer 객체를 반환합니다.
+
+```java
+Customer customer = reader.read();
+```
+
+따라서 전체 조회 결과를 하나의 Java List로 구성하지 않고 순차적으로 처리할 수 있습니다.
+
+다만 JDBC 드라이버가 ResultSet을 실제로 스트리밍하는지 여부는 별도로 확인해야 합니다.
+
+#### 2. SQL 실행과 Item 소비를 분리하기 위해
+
+JdbcCursorItemReader는 Reader가 열리는 단계에서 SQL을 실행합니다.
+
+이후 `read()` 호출에서는 이미 생성된 ResultSet을 사용합니다.
+
+```text
+Reader.open()
+    │
+    ▼
+SQL 실행
+    │
+    ▼
+ResultSet 생성
+    │
+    ▼
+Reader.read()
+    │
+    ▼
+ResultSet.next()
+    │
+    ▼
+Customer 반환
+```
+
+따라서 각 Item을 읽을 때마다 동일한 SQL을 다시 실행할 필요가 없습니다.
+
+#### 3. JDBC 기반 데이터 접근을 Spring Batch와 통합하기 위해
+
+JdbcCursorItemReader는 JDBC의 Connection, PreparedStatement, ResultSet 처리를 Spring Batch의 ItemReader 구조로 연결합니다.
+
+개발자는 다음 설정에 집중할 수 있습니다.
+
+- 어떤 DataSource를 사용할 것인가?
+- 어떤 SQL을 실행할 것인가?
+- 어떤 조건으로 데이터를 조회할 것인가?
+- 조회 결과를 어떤 Java 객체에 매핑할 것인가?
+- 몇 개의 데이터를 하나의 Chunk로 처리할 것인가?
+
+이러한 설정을 통해 JDBC 기반 데이터 조회를 Spring Batch의 Chunk 처리 과정에 연결할 수 있습니다.
+
+---
+
+### JdbcCursorItemReader의 클래스 구조
+
+JdbcCursorItemReader는 다음과 같은 상속 구조를 가집니다.
+
+```mermaid
+classDiagram
+    class ItemReader {
+        <<interface>>
+        +read() T
+    }
+
+    class ItemStream {
+        <<interface>>
+        +open(ExecutionContext)
+        +update(ExecutionContext)
+        +close()
+    }
+
+    class AbstractItemCountingItemStreamItemReader {
+        -int currentItemCount
+        -int maxItemCount
+        +read() T
+        +open(ExecutionContext)
+        +update(ExecutionContext)
+        +close()
+    }
+
+    class AbstractCursorItemReader {
+        -ResultSet rs
+        +doOpen()
+        +doRead() T
+        +doClose()
+        +initializeConnection()
+        +applyStatementSettings()
+    }
+
+    class JdbcCursorItemReader {
+        -String sql
+        -RowMapper rowMapper
+        +openCursor(Connection)
+        +readCursor(ResultSet, int) T
+    }
+
+    ItemReader <|.. AbstractItemCountingItemStreamItemReader
+    ItemStream <|.. AbstractItemCountingItemStreamItemReader
+
+    AbstractItemCountingItemStreamItemReader <|-- AbstractCursorItemReader
+    AbstractCursorItemReader <|-- JdbcCursorItemReader
+```
+
+여기서 중요한 상위 클래스는 두 가지입니다.
+
+`AbstractItemCountingItemStreamItemReader`는 읽은 Item의 개수와 재시작 상태를 관리합니다.
+
+`AbstractCursorItemReader`는 JDBC Cursor의 생성, 읽기, 종료와 같은 공통 기능을 제공합니다.
+
+JdbcCursorItemReader는 이러한 기능을 상속받아 실제 SQL 실행과 RowMapper 기반 객체 변환을 수행합니다.
+
+---
+
+### JdbcCursorItemReader의 주요 API
+
+Spring Batch는 JdbcCursorItemReader를 생성하기 위해 `JdbcCursorItemReaderBuilder`를 제공합니다.
+
+대표적인 설정은 다음과 같습니다.
+
+```java
+return new JdbcCursorItemReaderBuilder<Customer>()
+        .name("customerCursorReader")
+        .dataSource(dataSource)
+        .sql("""
+                SELECT
+                    id,
+                    first_name,
+                    last_name,
+                    birth_date
+                FROM customer
+                WHERE first_name LIKE ?
+                ORDER BY last_name, first_name, id
+                """)
+        .queryArguments("A%")
+        .beanRowMapper(Customer.class)
+        .fetchSize(10)
+        .saveState(true)
+        .build();
+```
+
+각 API의 역할은 다음과 같습니다.
+
+| API | 설명 |
+|---|---|
+| `name()` | Reader 이름 지정 |
+| `dataSource()` | DB 접근을 위한 DataSource 설정 |
+| `sql()` | 실행할 SQL 지정 |
+| `queryArguments()` | SQL 바인딩 파라미터 설정 |
+| `rowMapper()` | RowMapper 직접 등록 |
+| `beanRowMapper()` | BeanPropertyRowMapper 자동 생성 |
+| `fetchSize()` | JDBC Fetch Size 설정 |
+| `maxItemCount()` | Reader가 읽을 최대 Item 수 제한 |
+| `currentItemCount()` | 읽기 시작 위치 지정 |
+| `maxRows()` | JDBC Statement의 최대 반환 행 수 설정 |
+| `queryTimeout()` | SQL 실행 대기 시간 설정 |
+| `saveState()` | ExecutionContext 상태 저장 여부 |
+| `verifyCursorPosition()` | RowMapper 실행 후 커서 위치 검증 |
+| `driverSupportsAbsolute()` | ResultSet.absolute() 지원 여부 설정 |
+| `useSharedExtendedConnection()` | Step 처리와 Cursor Connection 공유 여부 |
+| `build()` | JdbcCursorItemReader 생성 |
+
+각 설정을 구체적으로 살펴보겠습니다.
+
+---
+
+### name()
+
+`name()`은 Reader의 이름을 지정하는 API입니다.
+
+```java
+.name("customerCursorReader")
+```
+
+이 이름은 ExecutionContext에 저장되는 상태 정보를 구분하는 데 사용됩니다.
+
+예를 들어 배치가 50건을 읽은 뒤 중단되었다면 현재 읽기 위치를 저장할 수 있습니다.
+
+```text
+ExecutionContext
+
+customerCursorReader.read.count = 50
+```
+
+Reader의 이름이 동일하면 상태 정보의 키가 충돌할 수 있습니다.
+
+따라서 재시작 가능한 배치에서는 Reader마다 고유한 이름을 지정하는 것이 좋습니다.
+
+---
+
+### dataSource()
+
+`dataSource()`는 데이터베이스에 접근할 DataSource를 설정합니다.
+
+```java
+.dataSource(dataSource)
+```
+
+JdbcCursorItemReader는 DataSource를 통해 Connection을 획득합니다.
+
+일반적인 Spring Boot 환경에서는 HikariCP를 사용하여 Connection Pool을 구성할 수 있습니다.
+
+```text
+JdbcCursorItemReader
+        │
+        ▼
+DataSource
+        │
+        ▼
+HikariCP
+        │
+        ▼
+Connection 획득
+        │
+        ▼
+Database
+```
+
+이때 JdbcCursorItemReader가 사용하는 Connection은 기본적으로 Step의 다른 트랜잭션 처리와 분리되어 있습니다.
+
+Connection 관리 방식은 이후 별도로 살펴보겠습니다.
+
+---
+
+### sql()
+
+`sql()`은 Reader가 실행할 SQL을 지정하는 API입니다.
+
+```java
+.sql("""
+        SELECT
+            id,
+            first_name,
+            last_name,
+            birth_date
+        FROM customer
+        WHERE first_name LIKE ?
+        ORDER BY last_name, first_name, id
+        """)
+```
+
+JdbcCursorItemReader는 이 SQL을 이용하여 PreparedStatement를 생성합니다.
+
+그리고 SQL을 실행하여 ResultSet을 획득합니다.
+
+여기서 `?`는 바인딩 파라미터입니다.
+
+실제 값은 `queryArguments()`를 통해 전달할 수 있습니다.
+
+---
+
+### queryArguments()
+
+`queryArguments()`는 SQL의 바인딩 파라미터를 설정합니다.
+
+```java
+.queryArguments("A%")
+```
+
+앞서 작성한 SQL에는 다음 조건이 있습니다.
+
+```sql
+WHERE first_name LIKE ?
+```
+
+여기에 다음 값을 전달합니다.
+
+```text
+A%
+```
+
+실제 SQL 실행에서는 다음과 같은 조건으로 조회하게 됩니다.
+
+```sql
+WHERE first_name LIKE 'A%'
+```
+
+즉, first_name이 A로 시작하는 고객을 조회합니다.
+
+다만 실제 구현에서는 문자열을 SQL에 직접 이어 붙이는 것이 아니라 PreparedStatement의 바인딩 기능을 사용합니다.
+
+조건이 여러 개라면 다음과 같이 작성할 수 있습니다.
+
+```java
+.sql("""
+        SELECT
+            id,
+            first_name,
+            last_name,
+            birth_date
+        FROM customer
+        WHERE first_name LIKE ?
+          AND id > ?
+        ORDER BY id
+        """)
+.queryArguments("A%", 100L)
+```
+
+각 파라미터는 SQL의 물음표 순서에 맞게 전달됩니다.
+
+복잡한 조건에서 명시적인 JDBC 타입 지정이 필요하다면 타입 배열을 함께 전달하는 오버로드를 사용할 수도 있습니다.
+
+---
+
+### rowMapper()
+
+`rowMapper()`는 ResultSet의 한 행을 Java 객체로 변환할 RowMapper를 지정합니다.
+
+RowMapper는 Spring JDBC에서 제공하는 인터페이스입니다.
+
+```java
+public interface RowMapper<T> {
+
+    T mapRow(
+            ResultSet rs,
+            int rowNum
+    ) throws SQLException;
+}
+```
+
+여기서 ResultSet은 현재 행의 데이터를 제공합니다.
+
+rowNum은 RowMapper에 전달되는 행 번호입니다.
+
+예를 들어 다음과 같이 작성할 수 있습니다.
+
+```java
+.rowMapper((rs, rowNum) -> {
+
+    Customer customer = new Customer();
+
+    customer.setId(
+            rs.getLong("id")
+    );
+
+    customer.setFirstName(
+            rs.getString("first_name")
+    );
+
+    customer.setLastName(
+            rs.getString("last_name")
+    );
+
+    customer.setBirthDate(
+            rs.getDate("birth_date").toLocalDate()
+    );
+
+    return customer;
+})
+```
+
+이렇게 하면 각 컬럼을 직접 읽어 객체의 필드에 설정할 수 있습니다.
+
+#### RowMapper의 역할
+
+```text
+ResultSet 현재 행
+
+ID = 20
+FIRST_NAME = Alice20
+LAST_NAME = Family020
+BIRTH_DATE = 1990-01-01
+
+        │
+        ▼
+
+RowMapper.mapRow()
+
+        │
+        ▼
+
+Customer {
+    id = 20
+    firstName = "Alice20"
+    lastName = "Family020"
+    birthDate = 1990-01-01
+}
+```
+
+RowMapper는 이미 생성된 ResultSet의 현재 행을 객체로 변환합니다.
+
+**ResultSet을 생성하거나 커서를 이동하는 역할까지 RowMapper가 담당하는 것은 아닙니다.**
+
+일반적인 JdbcCursorItemReader에서는 Reader가 `ResultSet.next()`를 호출하여 다음 행으로 이동한 후 RowMapper를 실행합니다.
+
+---
+
+### beanRowMapper()
+
+`beanRowMapper()`는 직접 RowMapper를 작성하지 않고 Java 클래스만 지정하여 객체를 매핑하는 API입니다.
+
+```java
+.beanRowMapper(Customer.class)
+```
+
+내부적으로는 Spring JDBC의 `BeanPropertyRowMapper`를 사용합니다.
+
+BeanPropertyRowMapper는 SQL 조회 결과의 컬럼명과 Java 객체의 프로퍼티 이름을 비교하여 값을 설정합니다.
+
+예를 들어 다음과 같습니다.
+
+| SQL 컬럼 | Java 프로퍼티 |
+|---|---|
+| id | id |
+| first_name | firstName |
+| last_name | lastName |
+| birth_date | birthDate |
+
+BeanPropertyRowMapper는 일반적인 밑줄 표기법과 Camel Case 프로퍼티 이름을 연결할 수 있습니다.
+
+따라서 `first_name` 컬럼은 `firstName` 프로퍼티와 매핑될 수 있습니다.
+
+#### 자동 매핑의 조건
+
+자동 매핑을 사용하려면 일반적으로 다음 조건이 필요합니다.
+
+- 객체를 생성할 수 있어야 합니다.
+- 매핑할 프로퍼티가 존재해야 합니다.
+- 필요한 Setter 또는 적절한 프로퍼티 접근 방법이 있어야 합니다.
+- SQL 컬럼과 Java 프로퍼티의 이름이 대응해야 합니다.
+- JDBC 값이 대상 Java 타입으로 변환 가능해야 합니다.
+
+예를 들어 기본 생성자와 Setter를 가진 JavaBean은 이러한 자동 매핑에 적합합니다.
+
+#### RowMapper와 BeanPropertyRowMapper 비교
+
+| 구분 | RowMapper | BeanPropertyRowMapper |
+|---|---|---|
+| 객체 매핑 | 직접 구현 | 자동 매핑 |
+| 설정 방식 | RowMapper 객체 전달 | 클래스 타입 전달 |
+| 코드량 | 상대적으로 많음 | 상대적으로 적음 |
+| 복잡한 변환 | 유연함 | 별도 변환 필요 가능 |
+| 필드명 불일치 | 직접 처리 가능 | Alias 등으로 조정 |
+| 타입 변환 | 직접 제어 가능 | 기본 변환 규칙 사용 |
+| 주요 활용 | 복잡한 DTO 변환 | 단순한 JavaBean 매핑 |
+
+단순한 조회 결과라면 beanRowMapper를 사용하는 것이 편리합니다.
+
+하지만 금액 변환, 복잡한 날짜 처리, 여러 컬럼 조합, Null 처리 등의 규칙이 필요하다면 직접 RowMapper를 구현하는 것이 더 명확할 수 있습니다.
+
+---
+
+### fetchSize()
+
+`fetchSize()`는 JDBC 드라이버에 데이터를 가져오는 크기를 알려주는 설정입니다.
+
+```java
+.fetchSize(10)
+```
+
+예를 들어 데이터베이스에 100개의 행이 있다고 가정하겠습니다.
+
+Fetch Size가 10이고 JDBC 드라이버가 이를 지원한다면 데이터베이스에서 여러 행을 묶어 가져올 수 있습니다.
+
+```text
+Database
+
+Item 1
+Item 2
+Item 3
+...
+Item 100
+
+       │
+       │ Fetch Size = 10
+       ▼
+
+JDBC Buffer
+
+Item 1
+Item 2
+...
+Item 10
+```
+
+이후 Reader는 ResultSet에서 하나씩 데이터를 읽습니다.
+
+```text
+read() → Item 1
+
+read() → Item 2
+
+read() → Item 3
+
+...
+
+read() → Item 10
+```
+
+추가 데이터가 필요하면 JDBC 드라이버가 다음 행들을 가져올 수 있습니다.
+
+하지만 여기서 중요한 점이 있습니다.
+
+**`fetchSize(10)`을 설정했다고 해서 반드시 10개의 행이 한 번의 네트워크 요청으로 전송되는 것은 아닙니다.**
+
+Fetch Size는 JDBC 드라이버에 전달되는 힌트입니다.
+
+실제 데이터 전송 방식은 DBMS와 JDBC 드라이버 설정에 따라 달라집니다.
+
+#### Fetch Size와 Chunk Size는 같아야 할까?
+
+Fetch Size와 Chunk Size를 동일하게 설정하는 예제도 있지만 반드시 같아야 하는 것은 아닙니다.
+
+두 값의 역할이 다르기 때문입니다.
+
+| 구분 | Fetch Size | Chunk Size |
+|---|---|---|
+| 설정 대상 | JDBC 드라이버 | Spring Batch Step |
+| 주요 목적 | 데이터 전송 효율성 | 처리 및 커밋 단위 |
+| 데이터 기준 | ResultSet Fetch | Item 개수 |
+| 트랜잭션 커밋 | 직접 결정하지 않음 | Chunk 커밋에 영향 |
+| 반드시 동일해야 하는가? | 아니요 | 아니요 |
+
+예를 들어 다음과 같이 설정할 수 있습니다.
+
+```text
+Fetch Size = 100
+
+Chunk Size = 10
+```
+
+JDBC 드라이버는 Fetch Size를 참고하여 데이터를 가져옵니다.
+
+Spring Batch는 최대 10개의 Item을 하나의 Chunk로 처리합니다.
+
+따라서 하나의 JDBC Fetch 구간에서 가져온 데이터가 여러 Chunk에 걸쳐 처리될 수 있습니다.
+
+실무에서는 두 값을 무조건 동일하게 설정하기보다 실제 성능을 측정하여 결정하는 것이 좋습니다.
+
+---
+
+### maxItemCount(), currentItemCount(), maxRows()
+
+세 API는 비슷해 보이지만 각각 다른 역할을 수행합니다.
+
+#### maxItemCount()
+
+Reader가 반환할 최대 Item 수를 설정합니다.
+
+```java
+.maxItemCount(50)
+```
+
+예를 들어 SQL 조회 결과가 100건이라고 가정하겠습니다.
+
+maxItemCount를 50으로 설정하면 Reader의 읽기 개수를 제한할 수 있습니다.
+
+이는 ItemReader의 읽기 상태를 기준으로 적용되는 설정입니다.
+
+#### currentItemCount()
+
+Reader의 현재 Item 위치를 설정합니다.
+
+```java
+.currentItemCount(20)
+```
+
+이 설정은 읽기 시작 위치 또는 재시작 위치와 관련됩니다.
+
+중요한 것은 currentItemCount가 데이터베이스 테이블의 ID를 의미하지 않는다는 점입니다.
+
+```text
+currentItemCount = 20
+
+≠
+
+WHERE id > 20
+```
+
+currentItemCount는 Reader가 반환하는 Item의 순서를 기준으로 동작합니다.
+
+따라서 SQL 결과의 정렬 순서와 데이터 변경 여부가 중요합니다.
+
+#### maxRows()
+
+JDBC Statement에 설정할 최대 조회 행 수를 지정합니다.
+
+```java
+.maxRows(50)
+```
+
+이는 JDBC의 `Statement.setMaxRows()` 설정과 연결됩니다.
+
+따라서 ResultSet이 반환할 최대 행 수를 제한하기 위한 설정입니다.
+
+#### 세 API 비교
+
+| API | 적용 계층 | 의미 |
+|---|---|---|
+| maxItemCount | ItemReader | 읽을 최대 Item 수 |
+| currentItemCount | ItemReader | 현재 읽기 위치 |
+| maxRows | JDBC Statement | 반환할 최대 ResultSet 행 수 |
+
+특히 `maxRows`는 Fetch Size와 다른 개념입니다.
+
+Fetch Size는 데이터를 가져오는 방식에 대한 힌트입니다.
+
+maxRows는 SQL 조회 결과의 행 수를 제한하는 설정입니다.
+
+---
+
+### JdbcCursorItemReader의 내부 동작 원리
+
+이제 실제 Spring Batch가 JdbcCursorItemReader를 실행하는 과정을 살펴보겠습니다.
+
+전체 흐름은 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Step 시작"] --> B["ItemStream.open()"]
+
+    B --> C["JdbcCursorItemReader.doOpen()"]
+
+    C --> D["DataSource에서 Connection 획득"]
+
+    D --> E["PreparedStatement 생성"]
+
+    E --> F["Fetch Size 등 Statement 설정"]
+
+    F --> G["SQL 실행"]
+
+    G --> H["ResultSet 생성"]
+
+    H --> I["JdbcCursorItemReader.read()"]
+
+    I --> J["doRead()"]
+
+    J --> K["ResultSet.next()"]
+
+    K --> L{"다음 행 존재?"}
+
+    L -->|"예"| M["readCursor()"]
+
+    M --> N["RowMapper.mapRow()"]
+
+    N --> O["Customer 객체 반환"]
+
+    O --> P["Chunk에 추가"]
+
+    P --> Q{"Chunk 완료?"}
+
+    Q -->|"아니요"| I
+    Q -->|"예"| R["ItemWriter 실행"]
+
+    R --> S["ExecutionContext 업데이트 및 Commit"]
+
+    S --> I
+
+    L -->|"아니요"| T["null 반환"]
+
+    T --> U["남은 Chunk 처리"]
+
+    U --> V["ItemStream.close()"]
+
+    V --> W["JDBC 리소스 해제"]
+```
+
+이 과정에서 가장 중요한 메서드는 다음과 같습니다.
+
+- `open()`
+- `doOpen()`
+- `read()`
+- `doRead()`
+- `readCursor()`
+- `update()`
+- `close()`
+
+각 메서드의 역할을 자세히 살펴보겠습니다.
+
+---
+
+### 1. open(): Reader 초기화
+
+Spring Batch는 Step이 시작되면 등록된 ItemStream의 `open()`을 호출합니다.
+
+JdbcCursorItemReader는 상위 클래스에서 ItemStream 기능을 상속받습니다.
+
+```java
+reader.open(executionContext);
+```
+
+이때 내부적으로 `doOpen()`이 호출됩니다.
+
+`doOpen()`에서는 JDBC Cursor를 사용하기 위한 초기화 작업을 수행합니다.
+
+```text
+open()
+   │
+   ▼
+doOpen()
+   │
+   ├── initializeConnection()
+   │
+   └── openCursor()
+```
+
+주요 작업은 다음과 같습니다.
+
+1. DataSource에서 Connection을 획득합니다.
+2. 필요한 Connection 설정을 적용합니다.
+3. PreparedStatement를 생성합니다.
+4. SQL 파라미터를 설정합니다.
+5. Fetch Size 등 JDBC 옵션을 적용합니다.
+6. SQL을 실행하여 ResultSet을 생성합니다.
+
+이 단계가 완료되면 데이터를 읽을 준비가 끝납니다.
+
+여기서 주의할 부분은 **ItemStream의 open()이 read()보다 먼저 호출된다는 점**입니다.
+
+일반적인 Spring Batch Step에서는 Reader가 정상적으로 열려야 데이터를 읽기 시작할 수 있습니다.
+
+---
+
+### 2. initializeConnection(): Connection 획득
+
+JdbcCursorItemReader는 DataSource로부터 Connection을 획득합니다.
+
+개념적으로 다음과 같습니다.
+
+```java
+Connection connection =
+        dataSource.getConnection();
+```
+
+Spring Boot에서 HikariCP를 사용한다면 Connection Pool에서 사용 가능한 Connection을 가져옵니다.
+
+```text
+JdbcCursorItemReader
+        │
+        ▼
+DataSource
+        │
+        ▼
+HikariCP Connection Pool
+        │
+        ▼
+Connection 획득
+```
+
+여기서 한 가지 주의해야 할 점이 있습니다.
+
+JdbcCursorItemReader가 Connection을 획득할 때 Auto Commit을 항상 false로 설정하는 것은 아닙니다.
+
+`connectionAutoCommit()`을 명시적으로 설정하지 않았다면 기본적으로 DataSource 또는 Connection의 기존 설정을 따릅니다.
+
+따라서 특정 데이터베이스에서 서버 측 커서 스트리밍을 사용하기 위해 Auto Commit 변경이 필요하다면 명시적으로 설정해야 할 수 있습니다.
+
+```java
+.connectionAutoCommit(false)
+```
+
+다만 해당 설정이 실제로 필요한지는 JDBC 드라이버와 데이터베이스의 커서 동작 조건을 확인하여 결정해야 합니다.
+
+---
+
+### 3. openCursor(): PreparedStatement와 ResultSet 생성
+
+Connection을 획득한 후에는 SQL 실행을 준비합니다.
+
+```java
+PreparedStatement statement =
+        connection.prepareStatement(sql);
+```
+
+이후 SQL 파라미터를 바인딩합니다.
+
+```java
+statement.setString(
+        1,
+        "A%"
+);
+```
+
+다음으로 Fetch Size와 같은 Statement 설정을 적용합니다.
+
+```java
+statement.setFetchSize(10);
+```
+
+SQL을 실행합니다.
+
+```java
+ResultSet rs =
+        statement.executeQuery();
+```
+
+이렇게 하면 ResultSet을 획득합니다.
+
+```text
+Connection
+    │
+    ▼
+PreparedStatement
+    │
+    ▼
+SQL 실행
+    │
+    ▼
+ResultSet
+```
+
+이후 Reader는 ResultSet의 커서를 이동하며 데이터를 읽습니다.
+
+---
+
+### 4. read(): Item 하나 읽기
+
+초기화가 완료되면 Spring Batch는 Reader의 read()를 호출합니다.
+
+```java
+Customer customer = reader.read();
+```
+
+JdbcCursorItemReader는 상위 클래스의 읽기 기능을 이용하며 내부적으로 `doRead()`를 실행합니다.
+
+```text
+read()
+   │
+   ▼
+doRead()
+```
+
+`doRead()`는 ResultSet에서 다음 데이터를 읽고 객체로 변환하는 과정을 담당합니다.
+
+---
+
+### 5. doRead(): ResultSet 커서 이동
+
+ResultSet에서 다음 데이터를 읽을 때는 `next()`를 사용합니다.
+
+```java
+rs.next();
+```
+
+다음 행이 존재하면 true를 반환합니다.
+
+더 이상 행이 없다면 false를 반환합니다.
+
+예를 들어 다음과 같은 ResultSet이 있다고 가정하겠습니다.
+
+```text
+ResultSet
+
+ID   FIRST_NAME
+----------------
+20   Alice20
+40   Alice40
+60   Alice60
+80   Alice80
+100  Alice100
+```
+
+첫 번째 next() 호출에서 첫 번째 행으로 이동합니다.
+
+```text
+ID   FIRST_NAME
+----------------
+20   Alice20    ← Cursor
+40   Alice40
+60   Alice60
+80   Alice80
+100  Alice100
+```
+
+두 번째 next() 호출에서는 다음 행으로 이동합니다.
+
+```text
+ID   FIRST_NAME
+----------------
+20   Alice20
+40   Alice40    ← Cursor
+60   Alice60
+80   Alice80
+100  Alice100
+```
+
+이러한 과정을 반복합니다.
+
+마지막 행까지 읽은 뒤 next()가 false를 반환하면 Reader는 더 이상 읽을 데이터가 없다고 판단합니다.
+
+최종적으로 `read()`가 null을 반환합니다.
+
+---
+
+### 6. readCursor(): ResultSet을 객체로 변환
+
+커서가 다음 행으로 이동한 후에는 해당 데이터를 Java 객체로 변환해야 합니다.
+
+이때 `readCursor()`가 사용됩니다.
+
+JdbcCursorItemReader의 readCursor()는 RowMapper를 이용하여 현재 ResultSet의 행을 Java 객체로 변환합니다.
+
+개념적으로 다음과 같습니다.
+
+```java
+Customer customer =
+        rowMapper.mapRow(
+                resultSet,
+                rowNumber
+        );
+```
+
+예를 들어 현재 ResultSet이 다음 값을 가지고 있다고 가정하겠습니다.
+
+```text
+ID = 20
+
+FIRST_NAME = Alice20
+
+LAST_NAME = Family020
+
+BIRTH_DATE = 1990-01-01
+```
+
+RowMapper는 다음 Customer 객체를 생성합니다.
+
+```java
+Customer customer = new Customer();
+
+customer.setId(20L);
+
+customer.setFirstName("Alice20");
+
+customer.setLastName("Family020");
+
+customer.setBirthDate(
+        LocalDate.of(1990, 1, 1)
+);
+```
+
+이 객체는 JdbcCursorItemReader로 반환됩니다.
+
+그리고 Reader는 Step에 하나의 Item을 반환합니다.
+
+---
+
+### 7. update(): ExecutionContext 상태 저장
+
+JdbcCursorItemReader는 ItemStream을 구현하므로 읽기 상태를 ExecutionContext에 저장할 수 있습니다.
+
+Spring Batch는 체크포인트를 저장하는 시점에 ItemStream의 update()를 호출합니다.
+
+```java
+reader.update(executionContext);
+```
+
+이때 Reader가 현재까지 읽은 Item의 개수 등을 저장합니다.
+
+예를 들어 다음과 같습니다.
+
+```text
+ExecutionContext
+
+customerCursorReader.read.count = 30
+```
+
+이 값은 재시작 시 이전에 처리한 위치를 복원하는 데 활용됩니다.
+
+여기서 중요한 점은 `update()`가 호출된다고 해서 그 순간마다 즉시 데이터베이스에 독립적으로 커밋된다고 이해해서는 안 된다는 것입니다.
+
+ExecutionContext의 상태 저장은 Spring Batch의 Step 실행 및 체크포인트 관리와 연결됩니다.
+
+따라서 정상적으로 커밋된 상태를 기준으로 재시작 위치를 복원하게 됩니다.
+
+---
+
+### 8. close(): JDBC 리소스 정리
+
+Step 실행이 종료되면 Spring Batch는 ItemStream의 close()를 호출합니다.
+
+```java
+reader.close();
+```
+
+이때 내부적으로 `doClose()`가 호출됩니다.
+
+주요 작업은 다음과 같습니다.
+
+```text
+close()
+   │
+   ▼
+doClose()
+   │
+   ├── ResultSet 종료
+   │
+   ├── PreparedStatement 종료
+   │
+   └── Connection 반환
+```
+
+여기서 Connection을 닫는다는 것은 Connection Pool 환경에서 반드시 물리적 DB 연결을 제거한다는 의미는 아닙니다.
+
+HikariCP를 사용하는 경우 일반적으로 Connection이 Pool로 반환됩니다.
+
+따라서 다른 작업에서 해당 Connection을 재사용할 수 있습니다.
+
+---
+
+### JdbcCursorItemReader의 전체 호출 순서
+
+지금까지 살펴본 내부 실행 과정을 Sequence Diagram으로 정리하면 다음과 같습니다.
+
+```mermaid
+sequenceDiagram
+    participant Step
+    participant Reader as JdbcCursorItemReader
+    participant DataSource
+    participant Connection
+    participant Statement as PreparedStatement
+    participant ResultSet
+    participant Mapper as RowMapper
+
+    Step->>Reader: open(ExecutionContext)
+
+    Reader->>DataSource: getConnection()
+    DataSource-->>Reader: Connection
+
+    Reader->>Connection: prepareStatement(SQL)
+    Connection-->>Reader: PreparedStatement
+
+    Reader->>Statement: queryArguments 바인딩
+
+    Reader->>Statement: setFetchSize()
+
+    Reader->>Statement: executeQuery()
+    Statement-->>Reader: ResultSet
+
+    loop 각 Item 읽기
+        Step->>Reader: read()
+
+        Reader->>ResultSet: next()
+
+        ResultSet-->>Reader: true
+
+        Reader->>Mapper: mapRow(ResultSet, rowNum)
+
+        Mapper-->>Reader: Customer
+
+        Reader-->>Step: Customer
+    end
+
+    Step->>Reader: update(ExecutionContext)
+
+    Step->>Reader: close()
+
+    Reader->>ResultSet: close()
+    Reader->>Statement: close()
+    Reader->>Connection: close()
+```
+
+실제 실행에서는 Chunk마다 읽기와 쓰기, 체크포인트 저장이 반복되므로 위 그림은 JDBC 초기화와 Item 읽기, 리소스 종료의 관계를 이해하기 위한 흐름입니다.
+
+---
+
+### 예제: JdbcCursorItemReader를 이용한 데이터베이스 조회
+
+이번에는 JdbcCursorItemReader를 이용하여 Customer 테이블에서 데이터를 읽고 Chunk 단위로 출력하는 예제를 구현하겠습니다.
+
+#### 구현 요구사항
+
+다음과 같은 작업을 수행하겠습니다.
+
+1. Customer 테이블을 생성합니다.
+2. Customer 데이터를 100건 입력합니다.
+3. firstName이 A로 시작하는 고객만 조회합니다.
+4. lastName, firstName 순서로 정렬합니다.
+5. JdbcCursorItemReader를 이용하여 데이터를 읽습니다.
+6. BeanPropertyRowMapper로 Customer 객체를 생성합니다.
+7. Fetch Size를 10으로 설정합니다.
+8. Chunk Size를 10으로 설정합니다.
+9. ItemWriter에서 조회 결과를 출력합니다.
+
+예제는 Spring Batch 6.x와 Spring Boot 4.x의 패키지 구조를 기준으로 작성합니다.
+
+#### 프로젝트 구조
+
+```text
+src
+ └── main
+     ├── java
+     │   └── com/example/batch
+     │       ├── BatchApplication.java
+     │       ├── Customer.java
+     │       └── CustomerBatchConfig.java
+     │
+     └── resources
+         ├── application.properties
+         ├── schema.sql
+         └── data.sql
+```
+
+---
+
+### 1. 의존성 설정
+
+Spring Batch와 JDBC를 사용하기 위한 의존성을 추가합니다.
+
+```gradle
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-batch-jdbc'
+
+    runtimeOnly 'com.h2database:h2'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}
+```
+
+각 의존성의 역할은 다음과 같습니다.
+
+| 의존성 | 역할 |
+|---|---|
+| spring-boot-starter-batch-jdbc | Spring Batch와 JDBC 기반 JobRepository |
+| h2 | 예제용 데이터베이스 |
+| spring-boot-starter-test | 테스트 환경 구성 |
+
+운영 환경에서는 H2 대신 PostgreSQL, MySQL, MSSQL 등 실제 사용하는 데이터베이스의 JDBC 드라이버를 적용하면 됩니다.
+
+---
+
+### 2. Customer 테이블 생성
+
+`src/main/resources/schema.sql` 파일을 생성합니다.
+
+```sql
+CREATE TABLE customer (
+    id BIGINT PRIMARY KEY,
+    first_name VARCHAR(100) NOT NULL,
+    last_name VARCHAR(100) NOT NULL,
+    birth_date DATE
+);
+```
+
+Customer 테이블은 다음 필드를 가집니다.
+
+| 컬럼 | 타입 | 설명 |
+|---|---|---|
+| id | BIGINT | 고객 식별자 |
+| first_name | VARCHAR | 이름 |
+| last_name | VARCHAR | 성 |
+| birth_date | DATE | 생년월일 |
+
+---
+
+### 3. Customer 데이터 100건 생성
+
+`src/main/resources/data.sql` 파일을 생성합니다.
+
+100개의 INSERT 문을 직접 작성하는 대신 H2에서 제공하는 `SYSTEM_RANGE()`를 이용하겠습니다.
+
+```sql
+INSERT INTO customer (
+    id,
+    first_name,
+    last_name,
+    birth_date
+)
+SELECT
+    X,
+    CASE
+        WHEN MOD(X, 20) = 0
+        THEN CONCAT('Alice', X)
+        ELSE CONCAT('User', X)
+    END,
+    CONCAT(
+        'Family',
+        LPAD(CAST(X AS VARCHAR), 3, '0')
+    ),
+    DATE '1990-01-01'
+FROM SYSTEM_RANGE(1, 100);
+```
+
+이 SQL은 1부터 100까지의 고객 데이터를 생성합니다.
+
+20의 배수에 해당하는 고객은 이름이 Alice로 시작하도록 구성했습니다.
+
+따라서 다음 5개의 고객이 조회 대상이 됩니다.
+
+| ID | FIRST_NAME | LAST_NAME |
+|---:|---|---|
+| 20 | Alice20 | Family020 |
+| 40 | Alice40 | Family040 |
+| 60 | Alice60 | Family060 |
+| 80 | Alice80 | Family080 |
+| 100 | Alice100 | Family100 |
+
+전체 데이터는 100건이지만 `A%` 조건을 만족하는 고객은 5건입니다.
+
+---
+
+### 4. Customer 클래스 생성
+
+조회 결과를 매핑할 Customer 클래스를 생성합니다.
+
+```java
+package com.example.batch;
+
+import java.time.LocalDate;
+
+public class Customer {
+
+    private Long id;
+
+    private String firstName;
+
+    private String lastName;
+
+    private LocalDate birthDate;
+
+    public Customer() {
+    }
+
+    public Long getId() {
+        return id;
+    }
+
+    public void setId(Long id) {
+        this.id = id;
+    }
+
+    public String getFirstName() {
+        return firstName;
+    }
+
+    public void setFirstName(String firstName) {
+        this.firstName = firstName;
+    }
+
+    public String getLastName() {
+        return lastName;
+    }
+
+    public void setLastName(String lastName) {
+        this.lastName = lastName;
+    }
+
+    public LocalDate getBirthDate() {
+        return birthDate;
+    }
+
+    public void setBirthDate(LocalDate birthDate) {
+        this.birthDate = birthDate;
+    }
+
+    @Override
+    public String toString() {
+        return "Customer{" +
+                "id=" + id +
+                ", firstName='" + firstName + '\'' +
+                ", lastName='" + lastName + '\'' +
+                ", birthDate=" + birthDate +
+                '}';
+    }
+}
+```
+
+Customer 클래스에는 기본 생성자와 Setter가 존재합니다.
+
+따라서 BeanPropertyRowMapper를 이용하여 조회 결과를 자동으로 매핑할 수 있습니다.
+
+다만 `LocalDate` 매핑은 Spring JDBC와 사용하는 JDBC 드라이버의 날짜 타입 지원에 영향을 받을 수 있습니다.
+
+H2와 현대적인 Spring JDBC 환경에서는 일반적인 DATE → LocalDate 변환을 지원합니다.
+
+---
+
+### 5. JdbcCursorItemReader Bean 생성
+
+이제 JdbcCursorItemReader를 생성하겠습니다.
+
+```java
+@Bean
+@StepScope
+public JdbcCursorItemReader<Customer> customerCursorReader(
+        DataSource dataSource
+) {
+
+    return new JdbcCursorItemReaderBuilder<Customer>()
+            .name("customerCursorReader")
+            .dataSource(dataSource)
+            .sql("""
+                    SELECT
+                        id,
+                        first_name,
+                        last_name,
+                        birth_date
+                    FROM customer
+                    WHERE first_name LIKE ?
+                    ORDER BY
+                        last_name,
+                        first_name,
+                        id
+                    """)
+            .queryArguments("A%")
+            .beanRowMapper(Customer.class)
+            .fetchSize(10)
+            .saveState(true)
+            .build();
+}
+```
+
+여기서 중요한 설정을 살펴보겠습니다.
+
+#### DataSource 설정
+
+```java
+.dataSource(dataSource)
+```
+
+Spring Boot가 구성한 DataSource를 전달합니다.
+
+#### SQL 설정
+
+```java
+.sql("""
+        SELECT
+            id,
+            first_name,
+            last_name,
+            birth_date
+        FROM customer
+        WHERE first_name LIKE ?
+        ORDER BY
+            last_name,
+            first_name,
+            id
+        """)
+```
+
+Customer 테이블에서 이름이 특정 문자열로 시작하는 고객을 조회합니다.
+
+정렬 기준도 명확하게 지정했습니다.
+
+#### 파라미터 설정
+
+```java
+.queryArguments("A%")
+```
+
+이름이 A로 시작하는 고객을 조회합니다.
+
+#### BeanPropertyRowMapper 설정
+
+```java
+.beanRowMapper(Customer.class)
+```
+
+조회 결과의 컬럼을 Customer 객체의 프로퍼티에 자동으로 매핑합니다.
+
+#### Fetch Size 설정
+
+```java
+.fetchSize(10)
+```
+
+JDBC 드라이버에 Fetch Size를 10으로 전달합니다.
+
+#### 상태 저장 설정
+
+```java
+.saveState(true)
+```
+
+ExecutionContext에 읽기 상태를 저장합니다.
+
+---
+
+### 6. Job과 Step 구성
+
+이제 Reader를 이용하여 Job과 Step을 구성하겠습니다.
+
+```java
+package com.example.batch;
+
+import javax.sql.DataSource;
+
+import org.springframework.batch.core.configuration.annotation.StepScope;
+
+import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.builder.JobBuilder;
+
+import org.springframework.batch.core.repository.JobRepository;
+
+import org.springframework.batch.core.step.Step;
+import org.springframework.batch.core.step.builder.StepBuilder;
+
+import org.springframework.batch.infrastructure.item.ItemWriter;
+
+import org.springframework.batch.infrastructure.item.database.JdbcCursorItemReader;
+
+import org.springframework.batch.infrastructure.item.database.builder.JdbcCursorItemReaderBuilder;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import org.springframework.transaction.PlatformTransactionManager;
+
+@Configuration
+public class CustomerBatchConfig {
+
+    @Bean
+    public Job customerJob(
+            JobRepository jobRepository,
+            Step customerStep
+    ) {
+
+        return new JobBuilder(
+                "customerJob",
+                jobRepository
+        )
+                .start(customerStep)
+                .build();
+    }
+
+    @Bean
+    public Step customerStep(
+            JobRepository jobRepository,
+            PlatformTransactionManager transactionManager,
+            JdbcCursorItemReader<Customer> customerCursorReader,
+            ItemWriter<Customer> customerWriter
+    ) {
+
+        return new StepBuilder(
+                "customerStep",
+                jobRepository
+        )
+                .<Customer, Customer>chunk(10)
+                .transactionManager(transactionManager)
+                .reader(customerCursorReader)
+                .writer(customerWriter)
+                .build();
+    }
+
+    @Bean
+    @StepScope
+    public JdbcCursorItemReader<Customer> customerCursorReader(
+            DataSource dataSource
+    ) {
+
+        return new JdbcCursorItemReaderBuilder<Customer>()
+                .name("customerCursorReader")
+                .dataSource(dataSource)
+                .sql("""
+                        SELECT
+                            id,
+                            first_name,
+                            last_name,
+                            birth_date
+                        FROM customer
+                        WHERE first_name LIKE ?
+                        ORDER BY
+                            last_name,
+                            first_name,
+                            id
+                        """)
+                .queryArguments("A%")
+                .beanRowMapper(Customer.class)
+                .fetchSize(10)
+                .saveState(true)
+                .build();
+    }
+
+    @Bean
+    public ItemWriter<Customer> customerWriter() {
+
+        return chunk -> {
+
+            System.out.println(
+                    "WRITE CHUNK SIZE: " + chunk.size()
+            );
+
+            for (Customer customer : chunk) {
+
+                System.out.println(
+                        "WRITE: " + customer
+                );
+            }
+        };
+    }
+}
+```
+
+여기서 Step의 Chunk Size는 10입니다.
+
+```java
+.<Customer, Customer>chunk(10)
+```
+
+Reader는 Item을 최대 10개씩 읽어 하나의 Chunk로 구성합니다.
+
+ItemWriter는 Chunk에 포함된 Customer 객체를 출력합니다.
+
+---
+
+### 7. Spring Boot 설정
+
+`application.properties` 파일을 생성합니다.
+
+```properties
+spring.application.name=spring-batch-jdbc-cursor
+
+spring.datasource.url=jdbc:h2:mem:batchdb
+spring.datasource.driver-class-name=org.h2.Driver
+spring.datasource.username=sa
+spring.datasource.password=
+
+spring.sql.init.mode=always
+
+spring.batch.jdbc.initialize-schema=always
+spring.batch.job.enabled=true
+```
+
+이 설정에서는 H2 데이터베이스를 사용합니다.
+
+`spring.sql.init.mode=always`는 schema.sql과 data.sql을 실행하여 예제 테이블 및 데이터를 초기화하기 위한 설정입니다.
+
+`spring.batch.jdbc.initialize-schema=always`는 Spring Batch가 사용하는 JDBC 메타데이터 테이블을 초기화하기 위한 설정입니다.
+
+두 설정은 서로 다른 목적을 가집니다.
+
+#### Spring Boot 실행 클래스
+
+```java
+package com.example.batch;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BatchApplication {
+
+    public static void main(String[] args) {
+
+        SpringApplication.run(
+                BatchApplication.class,
+                args
+        );
+    }
+}
+```
+
+#### 실행 명령어
+
+```bash
+./gradlew bootRun
+```
+
+이 명령은 Gradle의 bootRun 작업을 실행합니다.
+
+Spring Boot 애플리케이션이 시작되고 Job이 실행되면 Customer 데이터를 조회합니다.
+
+---
+
+### 8. 실행 결과
+
+Customer 테이블에는 총 100건의 데이터가 존재합니다.
+
+하지만 SQL 조건은 다음과 같습니다.
+
+```sql
+WHERE first_name LIKE 'A%'
+```
+
+따라서 조회 대상은 5건입니다.
+
+예상 출력은 다음과 같습니다.
+
+```text
+WRITE CHUNK SIZE: 5
+
+WRITE: Customer{id=20, firstName='Alice20', lastName='Family020', birthDate=1990-01-01}
+
+WRITE: Customer{id=40, firstName='Alice40', lastName='Family040', birthDate=1990-01-01}
+
+WRITE: Customer{id=60, firstName='Alice60', lastName='Family060', birthDate=1990-01-01}
+
+WRITE: Customer{id=80, firstName='Alice80', lastName='Family080', birthDate=1990-01-01}
+
+WRITE: Customer{id=100, firstName='Alice100', lastName='Family100', birthDate=1990-01-01}
+```
+
+여기서 중요한 점이 있습니다.
+
+Chunk Size는 10입니다.
+
+하지만 실제 조회 결과는 5건뿐입니다.
+
+따라서 마지막 Chunk는 5건으로 구성됩니다.
+
+| 항목 | 값 |
+|---|---:|
+| 전체 Customer 데이터 | 100건 |
+| SQL 조건에 일치하는 데이터 | 5건 |
+| Fetch Size | 10 |
+| Chunk Size | 10 |
+| Writer 처리 건수 | 5건 |
+| 데이터가 포함된 Chunk | 1개 |
+
+**Chunk Size는 실제 조회한 데이터가 반드시 10건이어야 한다는 의미가 아닙니다.**
+
+Chunk Size보다 적은 데이터가 남아 있더라도 마지막 Chunk를 처리할 수 있습니다.
+
+---
+
+### RowMapper를 직접 구현하는 방법
+
+앞에서는 BeanPropertyRowMapper를 사용했습니다.
+
+이번에는 직접 RowMapper를 구현하는 방법을 살펴보겠습니다.
+
+#### CustomerRowMapper 생성
+
+```java
+package com.example.batch;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+
+import org.springframework.jdbc.core.RowMapper;
+
+public class CustomerRowMapper
+        implements RowMapper<Customer> {
+
+    @Override
+    public Customer mapRow(
+            ResultSet rs,
+            int rowNum
+    ) throws SQLException {
+
+        Customer customer = new Customer();
+
+        customer.setId(
+                rs.getLong("id")
+        );
+
+        customer.setFirstName(
+                rs.getString("first_name")
+        );
+
+        customer.setLastName(
+                rs.getString("last_name")
+        );
+
+        if (rs.getDate("birth_date") != null) {
+
+            customer.setBirthDate(
+                    rs.getDate("birth_date").toLocalDate()
+            );
+        }
+
+        return customer;
+    }
+}
+```
+
+이제 Builder에서 다음과 같이 설정합니다.
+
+```java
+.rowMapper(
+        new CustomerRowMapper()
+)
+```
+
+BeanPropertyRowMapper를 사용하는 방식과 비교하면 다음과 같습니다.
+
+#### 자동 매핑
+
+```java
+.beanRowMapper(Customer.class)
+```
+
+#### 직접 매핑
+
+```java
+.rowMapper(
+        new CustomerRowMapper()
+)
+```
+
+두 방식은 같은 역할을 수행하지만 매핑 규칙을 적용하는 방법이 다릅니다.
+
+실무에서 특정 컬럼의 Null 처리나 타입 변환 규칙이 복잡하다면 직접 RowMapper를 구현하는 방식이 더 명확할 수 있습니다.
+
+---
+
+### JdbcCursorItemReader의 스레드 안전성
+
+JdbcCursorItemReader는 **Thread-Safe하지 않습니다.**
+
+이 특징은 멀티스레드 환경에서 중요한 문제가 될 수 있습니다.
+
+#### 단일 스레드 환경
+
+하나의 스레드만 Reader의 read()를 호출한다고 가정하겠습니다.
+
+```text
+Thread 1
+    │
+    ▼
+read()
+    │
+    ▼
+ResultSet.next()
+    │
+    ▼
+Customer 1
+    │
+    ▼
+read()
+    │
+    ▼
+ResultSet.next()
+    │
+    ▼
+Customer 2
+```
+
+이 경우 하나의 스레드가 Reader의 상태와 ResultSet의 커서 위치를 순차적으로 관리합니다.
+
+따라서 동시에 여러 스레드가 커서에 접근하는 문제는 발생하지 않습니다.
+
+#### 멀티스레드 환경
+
+이번에는 여러 스레드가 동일한 Reader를 공유한다고 가정하겠습니다.
+
+```mermaid
+flowchart TD
+    A["Thread 1"] --> C["JdbcCursorItemReader"]
+    B["Thread 2"] --> C
+
+    C --> D["공유 ResultSet"]
+
+    D --> E["Cursor Position"]
+
+    E --> F["데이터 중복 또는 누락 가능성"]
+```
+
+Thread 1과 Thread 2가 동시에 read()를 호출하면 공유된 Reader 상태와 ResultSet 커서에 경쟁적으로 접근할 수 있습니다.
+
+그 결과 다음과 같은 문제가 발생할 수 있습니다.
+
+- 동일한 데이터가 중복 처리되는 문제
+- 일부 데이터가 누락되는 문제
+- Reader의 현재 읽기 위치와 실제 Cursor 위치가 일치하지 않는 문제
+- ResultSet 접근 과정에서 예외가 발생하는 문제
+- ExecutionContext의 재시작 상태가 예상과 달라지는 문제
+
+다만 경쟁 상태가 반드시 두 스레드가 동일한 첫 번째 행을 읽는 형태로 발생하는 것은 아닙니다.
+
+실제 문제는 스레드 실행 순서와 JDBC 드라이버의 ResultSet 구현에 따라 달라질 수 있습니다.
+
+핵심은 **JdbcCursorItemReader가 공유된 커서와 읽기 상태에 대한 동시 접근을 안전하게 보장하지 않는다는 점**입니다.
+
+---
+
+### SynchronizedItemStreamReader를 이용한 동기화
+
+Spring Batch는 스레드 안전성이 보장되지 않는 Reader를 동기화하기 위해 `SynchronizedItemStreamReader`를 제공합니다.
+
+이 클래스는 내부 Reader의 read() 호출을 동기화하는 역할을 담당합니다.
+
+```text
+Thread 1 ──┐
+           │
+           ▼
+        synchronized
+           │
+           ▼
+        Reader.read()
+           ▲
+           │
+Thread 2 ──┘
+```
+
+한 스레드가 read()를 실행하는 동안 다른 스레드는 동일한 read()에 동시에 진입하지 않도록 제한합니다.
+
+#### Builder를 이용한 설정
+
+```java
+@Bean
+@StepScope
+public SynchronizedItemStreamReader<Customer> synchronizedCustomerReader(
+        JdbcCursorItemReader<Customer> customerCursorReader
+) {
+
+    return new SynchronizedItemStreamReaderBuilder<Customer>()
+            .delegate(customerCursorReader)
+            .build();
+}
+```
+
+여기서 delegate는 실제 데이터를 읽는 JdbcCursorItemReader입니다.
+
+SynchronizedItemStreamReader는 delegate의 read() 호출을 동기화합니다.
+
+하지만 여기서 중요한 문제가 있습니다.
+
+**read()만 동기화한다고 해서 멀티스레드 환경의 재시작 안정성과 전체 데이터 처리의 정확성이 자동으로 보장되는 것은 아닙니다.**
+
+여러 스레드가 서로 다른 Item을 읽고 처리하는 과정에서 완료 순서가 달라질 수 있기 때문입니다.
+
+특히 일부 Item의 재처리가 문제가 되는 배치에서는 SynchronizedItemStreamReader를 사용하더라도 재시작 가능성이 제한될 수 있습니다.
+
+따라서 대용량 데이터를 병렬로 처리하려는 목적이라면 하나의 Cursor Reader를 공유하기보다 Partitioning 등을 이용하여 처리 범위를 분리하는 방법도 고려해야 합니다.
+
+---
+
+### JdbcCursorItemReader의 Connection과 트랜잭션
+
+JdbcCursorItemReader는 기본적으로 Cursor를 위한 별도의 Connection을 사용합니다.
+
+이는 중요한 특징입니다.
+
+예를 들어 다음과 같은 Step이 있다고 가정하겠습니다.
+
+```text
+JdbcCursorItemReader
+        │
+        ▼
+ItemProcessor
+        │
+        ▼
+JdbcBatchItemWriter
+```
+
+Reader는 데이터를 조회합니다.
+
+Writer는 데이터베이스에 데이터를 저장하거나 업데이트합니다.
+
+이때 Reader와 Writer가 반드시 동일한 Connection을 사용하는 것은 아닙니다.
+
+기본적인 구조는 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Step"] --> B["JdbcCursorItemReader"]
+    A --> C["ItemWriter"]
+
+    B --> D["Cursor Connection"]
+
+    C --> E["Chunk Transaction Connection"]
+
+    D --> F["Database"]
+    E --> F
+```
+
+Cursor Connection은 ResultSet을 유지하기 위해 사용됩니다.
+
+반면 Writer는 Chunk 트랜잭션에 참여하는 Connection을 사용할 수 있습니다.
+
+따라서 Writer의 트랜잭션이 롤백되더라도 Reader가 사용하던 Cursor 자체가 동일하게 롤백된다고 이해해서는 안 됩니다.
+
+Spring Batch는 이러한 차이를 고려하여 Chunk의 버퍼링과 재시작 상태를 관리합니다.
+
+---
+
+### useSharedExtendedConnection()
+
+JdbcCursorItemReader는 다음 옵션을 제공합니다.
+
+```java
+.useSharedExtendedConnection(false)
+```
+
+기본값은 false입니다.
+
+false인 경우 Cursor는 기본적으로 별도의 Connection에서 열립니다.
+
+반면 true로 설정하면 Cursor Connection을 Step의 다른 처리와 공유할 수 있습니다.
+
+```java
+.useSharedExtendedConnection(true)
+```
+
+하지만 이 옵션을 사용하려면 추가적인 조건이 필요합니다.
+
+대표적으로 다음 사항을 고려해야 합니다.
+
+- ExtendedConnectionDataSourceProxy 사용
+- JDBC 드라이버의 HOLD_CURSORS_OVER_COMMIT 지원
+- DBMS의 Cursor 유지 기능
+- 트랜잭션 및 Connection 관리 정책
+
+따라서 단순히 Connection을 하나만 사용하고 싶다는 이유로 true로 변경하는 것은 적절하지 않습니다.
+
+특히 운영 환경에서는 DBMS와 JDBC 드라이버의 지원 여부를 확인해야 합니다.
+
+---
+
+### ExecutionContext를 이용한 재시작
+
+JdbcCursorItemReader는 읽은 Item의 위치를 ExecutionContext에 저장할 수 있습니다.
+
+예를 들어 총 100개의 데이터를 읽는다고 가정하겠습니다.
+
+Chunk Size는 10입니다.
+
+```text
+Chunk 1
+Item 1 ~ 10
+COMMIT
+
+Chunk 2
+Item 11 ~ 20
+COMMIT
+
+Chunk 3
+Item 21 ~ 30
+ERROR
+```
+
+Chunk 1과 Chunk 2는 정상적으로 완료되었습니다.
+
+따라서 마지막으로 커밋된 읽기 위치는 20입니다.
+
+재시작 시 Reader는 이전 상태를 복원할 수 있습니다.
+
+```text
+ExecutionContext
+
+read.count = 20
+       │
+       ▼
+Reader 재시작
+       │
+       ▼
+ResultSet 위치 복원
+       │
+       ▼
+Item 21부터 다시 읽기
+```
+
+여기서 중요한 것은 **JdbcCursorItemReader의 재시작이 반드시 SQL에 OFFSET을 추가해서 실행되는 방식은 아니라는 점**입니다.
+
+일반적으로 SQL을 다시 실행하여 ResultSet을 열고 저장된 읽기 위치까지 커서를 이동합니다.
+
+JDBC 드라이버가 지원하는 경우 `ResultSet.absolute()`를 이용하여 이동할 수도 있습니다.
+
+그렇지 않은 경우에는 ResultSet.next()를 반복하여 해당 위치로 이동할 수 있습니다.
+
+---
+
+### driverSupportsAbsolute()
+
+JdbcCursorItemReader는 다음 옵션을 제공합니다.
+
+```java
+.driverSupportsAbsolute(true)
+```
+
+이 옵션은 JDBC 드라이버가 `ResultSet.absolute()`를 지원하는지 설정합니다.
+
+`ResultSet.absolute()`는 지정된 행 번호로 커서를 이동시키는 기능입니다.
+
+예를 들어 다음과 같습니다.
+
+```java
+resultSet.absolute(1000);
+```
+
+이를 지원하는 ResultSet에서는 특정 위치로 이동하는 작업이 효율적일 수 있습니다.
+
+Spring Batch는 재시작 시 이러한 기능을 활용할 수 있습니다.
+
+하지만 모든 JDBC 드라이버와 ResultSet 설정이 absolute()를 지원하는 것은 아닙니다.
+
+따라서 사용 중인 JDBC 드라이버의 기능을 확인한 뒤 설정해야 합니다.
+
+---
+
+### JdbcCursorItemReader의 주요 설정 비교
+
+지금까지 살펴본 API를 한 번 더 정리하겠습니다.
+
+| API | 주요 목적 | 주의사항 |
+|---|---|---|
+| name | 상태 정보 식별 | 고유한 이름 권장 |
+| dataSource | DB Connection 획득 | Pool 사용량 고려 |
+| sql | 조회 SQL | 안정적인 정렬 필요 |
+| queryArguments | 파라미터 바인딩 | 순서 및 타입 확인 |
+| rowMapper | 직접 객체 변환 | Cursor 이동 금지 |
+| beanRowMapper | 자동 객체 변환 | 프로퍼티 매핑 규칙 확인 |
+| fetchSize | JDBC Fetch 힌트 | 드라이버마다 동작 다름 |
+| maxItemCount | 읽기 개수 제한 | SQL LIMIT와 구분 |
+| currentItemCount | 현재 읽기 위치 | 테이블 ID가 아님 |
+| maxRows | ResultSet 행 수 제한 | Fetch Size와 구분 |
+| queryTimeout | SQL 실행 시간 제한 | Socket Timeout과 구분 |
+| saveState | 재시작 상태 저장 | 상태 정보 일관성 중요 |
+| driverSupportsAbsolute | 커서 위치 복원 최적화 | 드라이버 지원 확인 |
+| verifyCursorPosition | 커서 위치 검증 | RowMapper의 Cursor 변경 감지 |
+| useSharedExtendedConnection | Connection 공유 | DBMS 및 Proxy 조건 필요 |
+
+---
+
+### 실무에서의 활용
+
+JdbcCursorItemReader를 운영 환경에서 사용할 때는 단순히 Cursor로 데이터를 읽는 것뿐 아니라 Connection 사용량, SQL 정렬, Fetch Size, 재시작, 스레드 안전성 등을 함께 고려해야 합니다.
+
+#### 1. Fetch Size와 Chunk Size를 독립적으로 최적화
+
+Fetch Size와 Chunk Size는 목적이 다릅니다.
+
+Fetch Size는 JDBC 데이터 전송에 영향을 줍니다.
+
+Chunk Size는 처리 및 커밋 단위에 영향을 줍니다.
+
+따라서 두 값을 무조건 동일하게 설정하기보다 각각의 성능을 측정하는 것이 좋습니다.
+
+예를 들어 다음과 같은 조합을 비교할 수 있습니다.
+
+| Fetch Size | Chunk Size |
+|---:|---:|
+| 100 | 100 |
+| 500 | 100 |
+| 1000 | 100 |
+| 1000 | 500 |
+
+이때 전체 처리 시간뿐 아니라 Heap 사용량, GC 횟수, DB Connection 점유 시간, Writer 처리 시간 등을 함께 비교하는 것이 좋습니다.
+
+#### 2. JDBC 드라이버의 실제 Cursor 동작 확인
+
+JdbcCursorItemReader를 사용한다고 해서 자동으로 서버 측 Cursor가 활성화되는 것은 아닙니다.
+
+PostgreSQL과 MySQL 등은 JDBC 드라이버의 스트리밍 관련 설정이 다릅니다.
+
+예를 들어 PostgreSQL에서는 서버 측 Cursor Fetch를 위해 Auto Commit 관련 조건을 고려해야 합니다.
+
+MySQL에서는 드라이버의 Cursor Fetch 설정이 중요합니다.
+
+따라서 사용하는 DBMS와 JDBC 드라이버에 맞는 설정을 적용해야 합니다.
+
+#### 3. 장시간 Connection 점유에 따른 Pool 부족 방지
+
+Cursor Reader는 ResultSet을 유지하는 동안 Connection을 점유할 수 있습니다.
+
+예를 들어 HikariCP의 최대 Connection 수가 10개라고 가정하겠습니다.
+
+동시에 여러 Cursor Reader가 실행된다면 Connection Pool의 가용 Connection이 감소할 수 있습니다.
+
+이후 Writer나 다른 애플리케이션에서 Connection을 요청할 때 대기 시간이 증가할 수 있습니다.
+
+따라서 다음 요소를 함께 고려해야 합니다.
+
+- 동시에 실행하는 Job 수
+- Cursor Reader가 점유하는 Connection 수
+- Writer의 Connection 사용량
+- HikariCP 최대 Pool 크기
+- Connection 획득 대기 시간
+- SQL 및 트랜잭션 실행 시간
+
+#### 4. SQL의 정렬 순서를 안정적으로 유지
+
+JdbcCursorItemReader는 재시작 시 저장된 읽기 위치를 이용할 수 있습니다.
+
+하지만 이전 실행과 재시작 실행의 SQL 결과 순서가 달라지면 문제가 발생할 수 있습니다.
+
+예를 들어 다음 SQL을 사용한다고 가정하겠습니다.
+
+```sql
+SELECT *
+FROM customer;
+```
+
+ORDER BY가 없습니다.
+
+이 경우 SQL 결과의 순서는 보장되지 않습니다.
+
+따라서 재시작 시 이전에 읽었던 위치가 같은 Customer를 의미한다고 보장할 수 없습니다.
+
+가능하다면 다음과 같이 고유한 정렬 기준을 지정하는 것이 좋습니다.
+
+```sql
+SELECT *
+FROM customer
+ORDER BY id;
+```
+
+다만 ORDER BY를 설정하더라도 실행 중 데이터가 추가되거나 삭제되면 위치 기반 재시작에 영향을 줄 수 있습니다.
+
+#### 5. RowMapper에서 ResultSet.next()를 호출하지 않기
+
+RowMapper는 현재 ResultSet의 행을 Java 객체로 변환하는 역할을 담당합니다.
+
+따라서 RowMapper 내부에서 ResultSet.next()를 호출해서는 안 됩니다.
+
+잘못된 예제는 다음과 같습니다.
+
+```java
+.rowMapper((rs, rowNum) -> {
+
+    rs.next();
+
+    Customer customer = new Customer();
+
+    customer.setId(
+            rs.getLong("id")
+    );
+
+    return customer;
+})
+```
+
+이 경우 Reader가 관리하는 Cursor 위치와 실제 ResultSet 위치가 달라질 수 있습니다.
+
+따라서 일부 데이터가 누락되거나 예외가 발생할 수 있습니다.
+
+`verifyCursorPosition()`은 이러한 문제를 검증하는 데 도움이 됩니다.
+
+#### 6. 재시작 시 데이터 정합성 검증
+
+JdbcCursorItemReader는 현재 읽기 위치를 저장할 수 있지만 입력 데이터 자체를 고정하지는 않습니다.
+
+예를 들어 READY 상태의 데이터를 조회한 뒤 DONE으로 변경하는 배치가 있다고 가정하겠습니다.
+
+```sql
+SELECT *
+FROM customer
+WHERE status = 'READY'
+ORDER BY id;
+```
+
+이후 Writer가 다음과 같이 상태를 변경합니다.
+
+```sql
+UPDATE customer
+SET status = 'DONE'
+WHERE id = ?;
+```
+
+배치가 재시작될 때는 READY 상태의 데이터 집합이 이전 실행과 달라져 있을 수 있습니다.
+
+이 경우 기존에 저장한 Item 위치를 그대로 적용하면 일부 데이터가 누락될 가능성이 있습니다.
+
+따라서 조회 대상이 변경되는 배치에서는 단순한 위치 기반 재시작에 의존하지 않도록 주의해야 합니다.
+
+#### 7. 처리 대상 데이터의 범위를 미리 확정
+
+정산이나 데이터 이관처럼 처리 대상이 명확해야 하는 작업에서는 배치 시작 시 처리 범위를 확정하는 방법을 고려할 수 있습니다.
+
+예를 들어 다음과 같습니다.
+
+```sql
+SELECT *
+FROM customer
+WHERE id <= ?
+ORDER BY id;
+```
+
+여기서 최대 ID는 배치 시작 시점에 확정한 값입니다.
+
+이렇게 하면 실행 중 새로 추가된 데이터가 처리 대상에 포함되는 문제를 줄일 수 있습니다.
+
+다만 기존 행의 수정이나 삭제까지 방지하는 것은 아니므로 추가적인 데이터 정합성 정책이 필요할 수 있습니다.
+
+#### 8. 멀티스레드 환경에서는 Reader 공유를 신중하게 결정
+
+JdbcCursorItemReader는 Thread-Safe하지 않습니다.
+
+따라서 여러 스레드가 하나의 Reader를 공유하도록 구성하면 Cursor 위치와 상태 정보에 경쟁 조건이 발생할 수 있습니다.
+
+SynchronizedItemStreamReader를 이용하여 read()를 동기화할 수 있지만, 병렬 처리와 재시작 안정성을 모두 자동으로 해결하지는 않습니다.
+
+대량 데이터의 병렬 처리가 필요하다면 Partitioning을 이용하여 각 Step이 독립적인 Reader와 조회 범위를 가지도록 설계하는 방법이 더 적합할 수 있습니다.
+
+#### 9. SQL 조회 성능과 RowMapper 처리 성능을 분리하여 측정
+
+배치 처리 속도가 느리다고 해서 SQL이 반드시 병목인 것은 아닙니다.
+
+예를 들어 다음과 같은 상황이 있을 수 있습니다.
+
+```text
+SQL 실행: 0.5초
+
+10000건 Fetch: 1초
+
+RowMapper 변환: 3초
+
+ItemProcessor: 5초
+
+ItemWriter: 10초
+```
+
+이 경우 실제 병목은 Writer일 가능성이 높습니다.
+
+따라서 Reader의 Fetch Size만 조정해도 전체 처리 시간이 크게 개선되지 않을 수 있습니다.
+
+실무에서는 SQL 실행 시간, 데이터 Fetch 시간, 객체 매핑 시간, Processor 처리 시간, Writer 처리 시간을 구분하여 측정하는 것이 좋습니다.
+
+#### 10. Connection Timeout과 Query Timeout 구분
+
+Cursor Reader는 Connection을 오래 유지할 수 있으므로 Timeout 설정이 중요합니다.
+
+하지만 다음 개념을 구분해야 합니다.
+
+| Timeout | 설명 |
+|---|---|
+| Connection Timeout | Connection 획득 또는 연결 대기 |
+| Socket Timeout | 네트워크 I/O 응답 대기 |
+| Query Timeout | SQL 실행 대기 |
+| Transaction Timeout | 트랜잭션 실행 시간 제한 |
+
+예를 들어 다음 설정은 SQL 실행 시간 제한과 관련됩니다.
+
+```java
+.queryTimeout(60)
+```
+
+하지만 이 값을 60으로 설정한다고 해서 배치 전체 실행 시간이 60초로 제한되는 것은 아닙니다.
+
+실제 동작은 JDBC 드라이버와 데이터베이스 설정에 따라 달라질 수 있습니다.
+
+#### 11. Reader와 Writer의 Connection 공유 여부 확인
+
+JdbcCursorItemReader는 기본적으로 Cursor를 별도의 Connection에서 열 수 있습니다.
+
+따라서 Writer에서 데이터를 수정하더라도 Reader의 조회 결과와 항상 동일한 트랜잭션 관점을 공유하지는 않습니다.
+
+이러한 차이는 다음과 같은 작업에서 중요할 수 있습니다.
+
+- 조회한 주문의 상태를 변경하는 작업
+- 정산 대상 거래를 처리 완료 상태로 변경하는 작업
+- 조회 중 다른 트랜잭션에서 데이터를 수정하는 작업
+- 실패한 Chunk를 재처리하는 작업
+
+따라서 Reader와 Writer의 트랜잭션 경계와 DB 격리 수준을 함께 고려해야 합니다.
+
+#### 12. 대용량 처리에서는 재시작 비용도 측정
+
+Cursor Reader는 재시작 시 SQL을 다시 실행하고 이전 읽기 위치까지 이동해야 할 수 있습니다.
+
+예를 들어 100만 건 중 90만 건까지 처리한 뒤 실패했다고 가정하겠습니다.
+
+재시작할 때 이전 위치까지 커서를 이동해야 한다면 상당한 비용이 발생할 수 있습니다.
+
+`driverSupportsAbsolute()`를 활용하면 일부 JDBC 드라이버에서 위치 이동을 최적화할 수 있습니다.
+
+하지만 이 기능의 실제 성능과 지원 여부는 DBMS 및 JDBC 드라이버에 따라 달라집니다.
+
+따라서 매우 큰 데이터 집합에서는 재시작 시간도 성능 측정 대상에 포함하는 것이 좋습니다.
+
+---
+
+### JdbcCursorItemReader와 JdbcPagingItemReader의 차이
+
+두 Reader는 모두 JDBC 기반으로 데이터를 읽지만 조회 방식이 다릅니다.
+
+| 구분 | JdbcCursorItemReader | JdbcPagingItemReader |
+|---|---|---|
+| 조회 방식 | Cursor | Paging |
+| SQL 실행 | 일반적으로 Cursor를 열 때 실행 | 페이지마다 실행 |
+| 결과 관리 | ResultSet | 페이지별 결과 |
+| 데이터 반환 | Item 하나 | Item 하나 |
+| 주요 설정 | Fetch Size | Page Size |
+| Connection | Cursor 유지 동안 점유 | 페이지 조회 및 트랜잭션에 따라 사용 |
+| 메모리 사용 | JDBC Fetch 구현에 영향 | Page Size에 영향 |
+| 재시작 | 현재 읽기 위치 복원 | 정렬 키와 읽기 위치 활용 |
+| 멀티스레드 | 공유 Reader 사용 주의 | 구성과 상태 관리에 따라 주의 |
+| 주요 위험 | 긴 Connection 점유 | 조회 대상 변경 및 정렬 문제 |
+
+Cursor 방식은 하나의 ResultSet을 순차적으로 소비하는 데 적합합니다.
+
+Paging 방식은 데이터를 일정한 크기로 나누어 여러 번 조회하는 데 적합합니다.
+
+어느 방식이 더 유리한지는 데이터량, SQL 실행 비용, DB Connection 제약, 데이터 변경 가능성, 재시작 요구사항에 따라 달라집니다.
+
+---
+
+### 전체 구조 정리
+
+지금까지 살펴본 JdbcCursorItemReader의 처리 과정을 하나의 구조로 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Job"] --> B["Step"]
+
+    B --> C["ItemStream.open()"]
+
+    C --> D["JdbcCursorItemReader"]
+
+    D --> E["DataSource"]
+
+    E --> F["Connection"]
+
+    F --> G["PreparedStatement"]
+
+    G --> H["SQL 실행"]
+
+    H --> I["ResultSet"]
+
+    I --> J["ResultSet.next()"]
+
+    J --> K["RowMapper"]
+
+    K --> L["Customer 객체"]
+
+    L --> M["Input Chunk"]
+
+    M --> N["ItemProcessor"]
+
+    N --> O["ItemWriter"]
+
+    O --> P["Transaction Commit"]
+
+    P --> Q["ExecutionContext 상태 저장"]
+
+    Q --> R{"다음 Item 존재?"}
+
+    R -->|"예"| J
+
+    R -->|"아니요"| S["ItemStream.close()"]
+
+    S --> T["JDBC 리소스 해제"]
+```
+
+이 구조에서 중요한 역할을 다시 정리하면 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| JdbcCursorItemReader | Cursor 기반 데이터 조회 |
+| DataSource | DB Connection 제공 |
+| Connection | 데이터베이스 연결 |
+| PreparedStatement | SQL 실행 준비 |
+| ResultSet | SQL 조회 결과 관리 |
+| RowMapper | ResultSet의 행을 객체로 변환 |
+| ItemStream | Reader의 열기, 상태 저장, 종료 |
+| ExecutionContext | 재시작 상태 관리 |
+| Chunk | Item 처리 및 트랜잭션 단위 |
+| ItemWriter | 최종 데이터 처리 |
+
+핵심은 JdbcCursorItemReader가 JDBC Cursor의 생성부터 종료까지 관리하면서, `read()` 호출마다 ResultSet의 다음 행을 Java 객체로 변환하여 반환한다는 점입니다.
+
+---
+
+### 정리
+
+Spring Batch의 `JdbcCursorItemReader`는 JDBC의 ResultSet을 이용하여 데이터베이스 데이터를 Cursor 방식으로 읽는 ItemReader 구현체입니다.
+
+JdbcCursorItemReader는 Reader가 열리는 과정에서 DataSource로부터 Connection을 획득하고 PreparedStatement를 생성합니다.
+
+이후 SQL을 실행하여 ResultSet을 생성합니다.
+
+Step에서 `read()`가 호출되면 ResultSet의 `next()`를 이용하여 다음 행으로 이동합니다.
+
+그리고 RowMapper를 이용하여 현재 행을 Java 객체로 변환한 뒤 하나의 Item으로 반환합니다.
+
+이러한 과정이 Chunk Size만큼 반복되면 ItemWriter에서 데이터를 처리합니다.
+
+또한 JdbcCursorItemReader는 ItemStream을 기반으로 동작하므로 open(), update(), close()를 통해 리소스와 상태 정보를 관리할 수 있습니다.
+
+ExecutionContext에는 현재 읽기 위치가 저장되며, 배치가 실패한 경우 저장된 위치를 이용하여 재시작할 수 있습니다.
+
+JdbcCursorItemReader는 `JdbcCursorItemReaderBuilder`를 통해 간단하게 생성할 수 있습니다.
+
+대표적인 설정에는 DataSource, SQL, Query Arguments, RowMapper, Fetch Size, Max Item Count, Current Item Count 등이 있습니다.
+
+특히 BeanPropertyRowMapper를 사용하면 별도의 RowMapper를 직접 구현하지 않고도 SQL 조회 결과를 JavaBean에 자동으로 매핑할 수 있습니다.
+
+하지만 실제 운영 환경에서는 몇 가지 중요한 사항을 고려해야 합니다.
+
+첫 번째로 JdbcCursorItemReader는 Thread-Safe하지 않습니다.
+
+따라서 여러 스레드가 동일한 Reader를 공유하는 경우 Cursor 상태에 대한 동시 접근 문제가 발생할 수 있습니다.
+
+두 번째로 Fetch Size는 Chunk Size와 다른 개념입니다.
+
+Fetch Size는 JDBC 드라이버의 데이터 전송에 영향을 주고, Chunk Size는 Spring Batch의 처리 및 커밋 단위를 결정합니다.
+
+따라서 두 값이 반드시 같아야 하는 것은 아닙니다.
+
+세 번째로 JdbcCursorItemReader는 기본적으로 Cursor를 위한 별도의 Connection을 사용하며, ResultSet을 유지하는 동안 Connection을 점유할 수 있습니다.
+
+따라서 Connection Pool과 Timeout, 트랜잭션 관리 정책을 함께 고려해야 합니다.
+
+네 번째로 재시작 시에는 SQL의 정렬 순서와 조회 대상 데이터의 안정성이 중요합니다.
+
+ExecutionContext에 읽기 위치가 저장되어 있더라도 SQL 결과 순서가 변경되면 데이터가 중복 처리되거나 누락될 수 있습니다.
+
+따라서 안정적인 대용량 배치를 구축하려면 단순히 JdbcCursorItemReader의 API를 설정하는 것뿐 아니라 **JDBC Cursor의 내부 동작, Connection 관리, Fetch Size, 트랜잭션 경계, 재시작 정책을 함께 이해해야 합니다.**
+
+#### 한 줄 요약
+
+**JdbcCursorItemReader는 DataSource에서 Connection을 획득하여 SQL을 실행하고 ResultSet의 Cursor를 순차적으로 이동하면서 RowMapper를 통해 각 행을 Java 객체로 변환하여 반환하는 Spring Batch의 JDBC 기반 ItemReader이며, 대용량 데이터 처리 시 Fetch Size, Connection 점유, 스레드 안전성, 재시작 정합성을 함께 고려해야 합니다.**
