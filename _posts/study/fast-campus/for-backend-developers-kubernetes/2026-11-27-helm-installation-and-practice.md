@@ -8850,3 +8850,2074 @@ helm get manifest my-release \
 #### 한 줄 요약
 
 > Helm Rollback은 이전 Release Revision에 저장된 Chart와 Kubernetes 리소스 구성을 다시 적용하는 기능이다. Rollback을 실행하면 과거 Revision의 설정을 기반으로 새로운 Revision이 생성되며, Helm은 이 변경 이력을 기본적으로 Kubernetes Secret에 저장하여 추적하고 관리한다.
+
+## Helm 차트 삭제
+
+### Helm Uninstall 완벽 이해: Release 삭제, --keep-history, Rollback 복구 및 Kubernetes 리소스 정리
+
+Helm은 Kubernetes 애플리케이션을 Chart라는 패키지로 설치하고, Release라는 단위로 관리하는 패키지 관리자이다.
+
+Helm을 사용하면 애플리케이션 설치뿐 아니라 Upgrade, Rollback, Uninstall 등의 작업을 수행할 수 있다.
+
+예를 들어 WordPress를 Kubernetes에 설치한다고 가정하자.
+
+WordPress를 실행하기 위해서는 Deployment, Service, Secret, ConfigMap, PersistentVolumeClaim 등의 리소스가 필요할 수 있다.
+
+MariaDB를 함께 사용한다면 StatefulSet과 데이터베이스 전용 Service, Secret, PVC 등도 추가된다.
+
+이러한 리소스들은 모두 Kubernetes에서 독립적인 객체로 관리된다.
+
+Helm을 사용하지 않는다면 애플리케이션을 제거할 때 관련 리소스를 하나씩 확인하고 삭제해야 할 수 있다.
+
+하지만 Helm은 Chart를 통해 설치한 리소스들을 Release 단위로 관리하기 때문에 하나의 명령어로 애플리케이션 제거 작업을 수행할 수 있다.
+
+```bash
+helm uninstall my-release
+```
+
+이 명령어는 `my-release`라는 이름의 Helm Release를 제거한다.
+
+그런데 여기서 중요한 질문이 있다.
+
+**Helm Release를 삭제하면 Kubernetes에 생성된 모든 데이터와 리소스가 완전히 사라지는 것일까?**
+
+또한 Release를 삭제한 이후에도 이전에 설치한 애플리케이션을 복구할 수 있을까?
+
+이 질문을 이해하려면 Helm의 삭제 동작과 Release 이력 관리 방식을 알아야 한다.
+
+특히 Helm은 `--keep-history` 옵션을 제공하는데, 이 옵션을 사용하면 Kubernetes 리소스를 제거하면서도 Release의 변경 이력을 보존할 수 있다.
+
+이번에는 Helm Uninstall의 개념과 내부 동작, Release 이력 보존, Rollback을 통한 복구, 완전한 삭제 시 주의사항까지 자세히 살펴본다.
+
+---
+
+### Helm Uninstall이란?
+
+Helm Uninstall은 기존에 설치한 Release를 Kubernetes 클러스터에서 제거하는 명령어이다.
+
+기본적인 문법은 다음과 같다.
+
+```bash
+helm uninstall RELEASE_NAME [FLAGS]
+```
+
+여러 Release를 한 번에 삭제할 수도 있다.
+
+```bash
+helm uninstall RELEASE_NAME1 RELEASE_NAME2
+```
+
+각 요소의 의미는 다음과 같다.
+
+| 구성 요소 | 의미 |
+|---|---|
+| `helm` | Helm CLI |
+| `uninstall` | 기존 Release 삭제 |
+| `RELEASE_NAME` | 삭제할 Release 이름 |
+| `FLAGS` | 삭제 과정에서 적용할 추가 옵션 |
+
+예를 들어 다음과 같이 WordPress를 설치했다고 가정하자.
+
+```bash
+helm install my-release bitnami/wordpress \
+  --namespace wordpress-lab
+```
+
+Helm은 Chart와 Values를 바탕으로 여러 Kubernetes 리소스를 생성한다.
+
+```mermaid
+flowchart TD
+    A["Helm Release: my-release"] --> B["WordPress Deployment"]
+    A --> C["MariaDB StatefulSet"]
+    A --> D["Service"]
+    A --> E["Secret"]
+    A --> F["ConfigMap"]
+    A --> G["PersistentVolumeClaim"]
+
+    B --> H["WordPress Pod"]
+    C --> I["MariaDB Pod"]
+```
+
+이 상태에서 다음 명령어를 실행한다.
+
+```bash
+helm uninstall my-release \
+  --namespace wordpress-lab
+```
+
+Helm은 해당 Release가 관리하는 Kubernetes 리소스를 삭제하도록 API Server에 요청한다.
+
+Deployment와 StatefulSet 등이 삭제되면 Kubernetes Controller와 Garbage Collector에 의해 관련 Pod도 정리된다.
+
+다만 실제 삭제 대상과 보존 여부는 리소스의 생성 방식, 소유 관계, 삭제 정책 등에 따라 달라질 수 있다.
+
+따라서 Helm Uninstall은 **Release가 관리하는 애플리케이션 리소스를 제거하기 위한 기능**이라고 이해하는 것이 정확하다.
+
+---
+
+### Helm Delete와 Helm Uninstall의 차이
+
+기존 Helm 사용 방법을 살펴보면 다음과 같은 명령어를 발견할 수 있다.
+
+```bash
+helm delete my-release
+```
+
+또는 다음과 같이 작성할 수도 있다.
+
+```bash
+helm uninstall my-release
+```
+
+두 명령어는 어떤 차이가 있을까?
+
+Helm 2에서는 Release를 삭제할 때 `helm delete`를 사용했다.
+
+Helm 3에서는 일반적인 패키지 관리자의 용어와 일관성을 맞추기 위해 명령어 이름을 `helm uninstall`로 변경했다.
+
+하지만 기존 사용자와의 호환성을 위해 `delete`를 별칭으로 유지했다.
+
+현재 Helm 4에서도 이러한 별칭을 사용할 수 있다.
+
+대표적인 명령어는 다음과 같다.
+
+```bash
+helm uninstall my-release
+```
+
+```bash
+helm delete my-release
+```
+
+```bash
+helm del my-release
+```
+
+```bash
+helm un my-release
+```
+
+이들은 모두 Release 제거를 수행하는 명령어이다.
+
+| 명령어 | 역할 |
+|---|---|
+| `helm uninstall` | Release 제거를 위한 기본 명령어 |
+| `helm delete` | Uninstall의 별칭 |
+| `helm del` | Uninstall의 축약 별칭 |
+| `helm un` | Uninstall의 축약 별칭 |
+
+새로운 스크립트나 운영 자동화에서는 의미가 명확한 `helm uninstall`을 사용하는 것이 좋다.
+
+공식 문서에서도 Release 제거를 위한 기본 명령어로 `helm uninstall`을 사용한다.
+
+---
+
+### Helm Uninstall이 필요한 이유
+
+Kubernetes 애플리케이션은 일반적으로 하나의 리소스로 구성되지 않는다.
+
+예를 들어 WordPress를 설치하면 다음과 같은 리소스가 생성될 수 있다.
+
+```text
+WordPress Application
+│
+├── Deployment
+│   └── WordPress Pod
+│
+├── StatefulSet
+│   └── MariaDB Pod
+│
+├── Service
+│   ├── WordPress Service
+│   └── MariaDB Service
+│
+├── Secret
+│   ├── WordPress Credentials
+│   └── MariaDB Credentials
+│
+├── ConfigMap
+│
+└── PersistentVolumeClaim
+```
+
+이러한 리소스를 모두 직접 삭제하려면 어떤 리소스가 해당 애플리케이션과 관련되어 있는지 파악해야 한다.
+
+예를 들어 다음과 같은 명령어가 필요할 수 있다.
+
+```bash
+kubectl delete deployment my-release-wordpress \
+  -n wordpress-lab
+```
+
+```bash
+kubectl delete statefulset my-release-mariadb \
+  -n wordpress-lab
+```
+
+```bash
+kubectl delete service my-release-wordpress \
+  -n wordpress-lab
+```
+
+```bash
+kubectl delete service my-release-mariadb \
+  -n wordpress-lab
+```
+
+이 외에도 Secret, ConfigMap, PVC 등을 확인해야 한다.
+
+문제는 리소스를 하나라도 빠뜨릴 수 있다는 것이다.
+
+예를 들어 Deployment만 삭제했다면 Service나 ConfigMap이 계속 남아 있을 수 있다.
+
+또한 애플리케이션을 설치할 때 생성한 리소스를 모두 기억하고 있어야 한다.
+
+Helm은 이러한 작업을 Release 단위로 관리한다.
+
+```mermaid
+flowchart TD
+    A["helm uninstall my-release"] --> B["Helm Release 조회"]
+    B --> C["Release Manifest 확인"]
+
+    C --> D["Kubernetes API Server"]
+
+    D --> E["Deployment 삭제"]
+    D --> F["StatefulSet 삭제"]
+    D --> G["Service 삭제"]
+    D --> H["Secret 삭제"]
+    D --> I["ConfigMap 삭제"]
+
+    E --> J["관련 Pod 정리"]
+    F --> J
+```
+
+Helm은 Release에 기록된 리소스 구성을 바탕으로 삭제 작업을 수행한다.
+
+따라서 여러 Kubernetes 리소스를 하나의 애플리케이션 단위로 관리할 수 있다.
+
+---
+
+### Helm Uninstall의 주요 옵션
+
+Helm Uninstall은 여러 가지 옵션을 제공한다.
+
+전체 옵션을 확인하려면 다음 명령어를 사용한다.
+
+```bash
+helm uninstall --help
+```
+
+대표적인 옵션은 다음과 같다.
+
+| 옵션 | 설명 |
+|---|---|
+| `-n`, `--namespace` | Release가 설치된 Namespace 지정 |
+| `--keep-history` | 리소스를 삭제하되 Release 이력 보존 |
+| `--dry-run` | 실제 삭제 없이 제거 작업 모의 실행 |
+| `--wait` | 삭제 작업의 완료를 기다림 |
+| `--timeout` | Kubernetes 작업의 제한 시간 지정 |
+| `--cascade` | Kubernetes 종속 리소스 삭제 방식 지정 |
+| `--no-hooks` | Uninstall Hook 실행 생략 |
+| `--ignore-not-found` | Release가 없어도 성공으로 처리 |
+| `--description` | Uninstall 작업에 설명 추가 |
+
+이 중에서 중요한 옵션은 `--keep-history`이다.
+
+일반적인 Uninstall과 `--keep-history`를 사용한 Uninstall은 Release 정보를 처리하는 방식이 다르다.
+
+---
+
+### 일반 Uninstall과 --keep-history의 차이
+
+Helm은 기본적으로 Release를 제거하면서 Release의 변경 이력도 삭제한다.
+
+반면 `--keep-history`를 사용하면 Kubernetes 리소스는 삭제하지만 Release 이력은 보존한다.
+
+두 가지를 비교하면 다음과 같다.
+
+| 구분 | 일반 Uninstall | `--keep-history` |
+|---|---|---|
+| Release 관리 리소스 삭제 | 수행 | 수행 |
+| Deployment 삭제 | 일반적으로 수행 | 일반적으로 수행 |
+| Service 삭제 | 일반적으로 수행 | 일반적으로 수행 |
+| 애플리케이션 Secret 삭제 | 일반적으로 수행 | 일반적으로 수행 |
+| Release History 보존 | 보존하지 않음 | 보존 |
+| Release Secret | 기본적으로 삭제 | 보존 |
+| Release 상태 | 기록 제거 | `uninstalled` |
+| `helm history` 조회 | 불가능 | 가능 |
+| Rollback 복구 | 기존 이력으로는 불가능 | 보존된 Revision을 활용할 수 있음 |
+
+단, 표의 리소스 삭제는 Helm이 해당 리소스를 관리하고 있으며 별도의 보존 정책이 적용되지 않은 일반적인 상황을 의미한다.
+
+PVC, PV, CRD 등 일부 리소스는 삭제 후에도 남을 수 있다.
+
+`--keep-history`는 삭제할 Kubernetes 리소스의 종류를 바꾸는 옵션이 아니라 **Release 이력을 보존하는 옵션**이다.
+
+두 동작을 그림으로 표현하면 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["Helm Release"] --> B{"Uninstall 방식"}
+
+    B --> C["helm uninstall"]
+    B --> D["helm uninstall --keep-history"]
+
+    C --> E["관리 리소스 삭제"]
+    C --> F["Release History 삭제"]
+
+    D --> G["관리 리소스 삭제"]
+    D --> H["Release History 보존"]
+
+    H --> I["Revision 조회 가능"]
+    I --> J["Rollback 복구 가능"]
+```
+
+---
+
+### 실습 환경 확인하기
+
+이번에는 WordPress를 설치하고 Upgrade한 상태에서 Uninstall을 진행한다고 가정하자.
+
+기존 환경은 다음과 같다.
+
+| 항목 | 설정 |
+|---|---|
+| Chart | WordPress |
+| Release Name | `my-release` |
+| Namespace | `wordpress-lab` |
+| 현재 Revision | 2 |
+| WordPress Replica | 3 |
+| MariaDB | 사용 중 |
+
+Revision별 설정은 다음과 같다.
+
+**Revision 1**
+
+```yaml
+replicaCount: 1
+```
+
+**Revision 2**
+
+```yaml
+replicaCount: 3
+```
+
+현재 Release는 Revision 2이며 WordPress Pod 3개를 실행하도록 설정되어 있다.
+
+실제 Pod 수량이 3개 모두 Ready 상태가 되려면 스토리지와 클러스터 자원이 적절하게 구성되어 있어야 한다.
+
+이제 현재 상태를 확인한 뒤 삭제와 복구를 진행해보자.
+
+---
+
+### 현재 Helm Release 확인하기
+
+먼저 설치되어 있는 Release를 조회한다.
+
+```bash
+helm list \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME         NAMESPACE      REVISION   STATUS     CHART
+my-release   wordpress-lab  2          deployed   wordpress-<version>
+```
+
+현재 Revision은 2이다.
+
+Release 이름은 `my-release`이며 Namespace는 `wordpress-lab`이다.
+
+실제 배포 중인 Release만 확인하려면 다음 명령어를 사용할 수도 있다.
+
+```bash
+helm list \
+  -n wordpress-lab \
+  --deployed
+```
+
+`--deployed`는 현재 배포 상태의 Release만 조회하는 옵션이다.
+
+다음으로 Release의 변경 이력을 확인한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+REVISION   STATUS       DESCRIPTION
+1          superseded   Install complete
+2          deployed     Upgrade complete
+```
+
+현재 Revision 2가 배포 중이고 Revision 1은 이전 이력으로 보존되어 있다.
+
+이 두 Revision을 보존한 상태로 Release를 삭제해보자.
+
+---
+
+### Kubernetes에서 현재 실행 중인 리소스 확인하기
+
+Release를 삭제하기 전에 실제 Kubernetes 리소스를 조회한다.
+
+먼저 Deployment를 확인한다.
+
+```bash
+kubectl get deployments \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME                   READY   UP-TO-DATE   AVAILABLE
+my-release-wordpress   3/3     3            3
+```
+
+WordPress Deployment는 Replica 3개를 사용하고 있다.
+
+Pod도 확인한다.
+
+```bash
+kubectl get pods \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME                                    READY   STATUS
+my-release-wordpress-xxxxxxxxxx-aaaaa  1/1     Running
+my-release-wordpress-xxxxxxxxxx-bbbbb  1/1     Running
+my-release-wordpress-xxxxxxxxxx-ccccc  1/1     Running
+my-release-mariadb-0                    1/1     Running
+```
+
+WordPress Pod는 3개이며 MariaDB Pod는 1개이다.
+
+Service도 확인한다.
+
+```bash
+kubectl get services \
+  -n wordpress-lab
+```
+
+ConfigMap과 Secret도 확인한다.
+
+```bash
+kubectl get configmaps \
+  -n wordpress-lab
+```
+
+```bash
+kubectl get secrets \
+  -n wordpress-lab
+```
+
+PVC도 확인한다.
+
+```bash
+kubectl get pvc \
+  -n wordpress-lab
+```
+
+이처럼 다양한 Kubernetes 리소스가 존재하는 상태에서 Helm Uninstall을 수행할 예정이다.
+
+---
+
+### --keep-history를 사용하여 Release 삭제하기
+
+먼저 Release의 변경 이력을 보존하면서 애플리케이션을 삭제해보자.
+
+다음 명령어를 실행한다.
+
+```bash
+helm uninstall my-release \
+  -n wordpress-lab \
+  --keep-history
+```
+
+명령어를 분석하면 다음과 같다.
+
+```text
+helm uninstall my-release -n wordpress-lab --keep-history
+│    │        │         │                  │
+│    │        │         │                  └── Release 이력 보존
+│    │        │         │
+│    │        │         └── Namespace 지정
+│    │        │
+│    │        └── 삭제할 Release
+│    │
+│    └── Uninstall 실행
+│
+└── Helm CLI
+```
+
+정상적으로 수행되면 다음과 유사한 메시지가 출력된다.
+
+```text
+release "my-release" uninstalled
+```
+
+여기서 중요한 점은 두 가지이다.
+
+첫 번째로 Helm이 관리하던 애플리케이션 리소스가 삭제 대상이 된다.
+
+두 번째로 Release의 변경 이력은 보존된다.
+
+즉 애플리케이션은 제거되지만 Helm에서 이전 배포에 대한 정보를 조회할 수 있다.
+
+---
+
+### Uninstall 이후 Kubernetes 리소스 확인하기
+
+이제 Kubernetes 리소스를 다시 조회해보자.
+
+```bash
+kubectl get deployments \
+  -n wordpress-lab
+```
+
+WordPress Deployment가 제거되었다면 해당 리소스가 조회되지 않는다.
+
+Pod도 확인한다.
+
+```bash
+kubectl get pods \
+  -n wordpress-lab
+```
+
+삭제 처리가 완료된 상태라면 WordPress와 MariaDB Pod가 더 이상 존재하지 않을 수 있다.
+
+Service도 확인한다.
+
+```bash
+kubectl get services \
+  -n wordpress-lab
+```
+
+WordPress와 MariaDB를 위해 생성되었던 Service가 삭제되었는지 확인한다.
+
+ConfigMap도 확인한다.
+
+```bash
+kubectl get configmaps \
+  -n wordpress-lab
+```
+
+애플리케이션 인증 정보 Secret도 삭제되었을 수 있다.
+
+```bash
+kubectl get secrets \
+  -n wordpress-lab
+```
+
+다만 여기서는 Helm Release Secret이 남아 있다는 점이 중요하다.
+
+또한 PVC와 PV 등 일부 리소스는 보존 정책에 따라 남을 수 있으므로 따로 확인해야 한다.
+
+---
+
+### Uninstall 이후 Helm List 확인하기
+
+Release를 삭제했으므로 현재 배포된 Release 목록에서는 더 이상 나타나지 않아야 한다.
+
+다음 명령어를 실행한다.
+
+```bash
+helm list \
+  -n wordpress-lab \
+  --deployed
+```
+
+`my-release`는 더 이상 배포 중인 Release가 아니므로 표시되지 않는다.
+
+그런데 `--keep-history`를 사용했으므로 Release 정보 자체는 보존되어 있다.
+
+삭제된 Release를 확인하려면 다음 명령어를 사용한다.
+
+```bash
+helm list \
+  -n wordpress-lab \
+  --uninstalled
+```
+
+출력 예시:
+
+```text
+NAME         NAMESPACE      REVISION   STATUS        CHART
+my-release   wordpress-lab  2          uninstalled   wordpress-<version>
+```
+
+여기서 중요한 필드는 `STATUS`이다.
+
+기존에는 다음 상태였다.
+
+```text
+STATUS: deployed
+```
+
+Uninstall 이후에는 다음 상태로 변경되었다.
+
+```text
+STATUS: uninstalled
+```
+
+즉 Helm은 애플리케이션이 제거되었다는 사실을 Release 정보에 기록한다.
+
+Helm 4에서는 기본 `helm list`가 보존된 여러 상태의 Release를 표시할 수 있으므로, 삭제 여부를 확인할 때는 `--deployed`와 `--uninstalled`를 명시적으로 사용하는 것이 정확하다.
+
+---
+
+### Helm History로 삭제된 Release 확인하기
+
+Release를 삭제했지만 `--keep-history`를 사용했기 때문에 이전 Revision을 조회할 수 있다.
+
+다음 명령어를 실행한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+REVISION   STATUS        DESCRIPTION
+1          superseded    Install complete
+2          uninstalled   Uninstallation complete
+```
+
+여기서 Revision 2의 상태가 `uninstalled`로 변경되었다.
+
+하지만 Revision 1과 Revision 2의 이력은 남아 있다.
+
+이것은 Helm이 설치 당시의 Chart와 Values, Manifest 등의 정보를 Release Storage에 저장하고 있기 때문이다.
+
+이러한 정보는 이후 특정 Revision의 배포 구성을 다시 적용하는 데 활용될 수 있다.
+
+Helm 공식 문서에서도 `--keep-history`로 삭제한 Release의 이력을 조회하고 Rollback을 통해 복구할 수 있다고 설명한다.
+
+---
+
+### --keep-history는 새로운 Revision을 생성할까?
+
+여기서 한 가지 구분해야 할 점이 있다.
+
+앞서 Upgrade와 Rollback은 새로운 Revision을 생성한다고 설명했다.
+
+그렇다면 Uninstall도 새로운 Revision을 생성할까?
+
+일반적인 `helm uninstall --keep-history`는 기존 Release의 마지막 Revision을 `uninstalled` 상태로 변경하고 이력을 보존한다.
+
+이번 예제에서는 다음과 같다.
+
+```text
+Revision 1: superseded
+Revision 2: deployed
+```
+
+Uninstall 이후에는 다음과 같은 상태가 된다.
+
+```text
+Revision 1: superseded
+Revision 2: uninstalled
+```
+
+즉 이 예제에서는 Uninstall을 수행했다고 해서 반드시 Revision 3이 생성되는 것은 아니다.
+
+반면 이후 Rollback을 수행하면 새로운 Revision 3이 생성될 수 있다.
+
+| 작업 | Revision | 상태 |
+|---|---:|---|
+| Install | 1 | superseded |
+| Upgrade | 2 | deployed |
+| Uninstall --keep-history | 2 | uninstalled |
+| Rollback to 2 | 3 | deployed |
+
+이 차이를 이해하면 Helm History를 더 정확하게 분석할 수 있다.
+
+---
+
+### Helm Release Secret 확인하기
+
+Helm 3 이후에는 기본적으로 Kubernetes Secret에 Release 정보를 저장한다.
+
+따라서 `--keep-history`로 삭제한 Release는 Release Secret이 보존된다.
+
+다음 명령어를 실행한다.
+
+```bash
+kubectl get secrets \
+  -n wordpress-lab \
+  -l owner=helm
+```
+
+출력 예시:
+
+```text
+NAME                                TYPE
+sh.helm.release.v1.my-release.v1    helm.sh/release.v1
+sh.helm.release.v1.my-release.v2    helm.sh/release.v1
+```
+
+이 두 Secret은 각각 Revision 1과 Revision 2에 대한 정보를 저장한다.
+
+구조적으로 표현하면 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["wordpress-lab Namespace"] --> B["Release Secret v1"]
+    A --> C["Release Secret v2"]
+
+    B --> D["Revision 1 정보"]
+    C --> E["Revision 2 정보"]
+
+    D --> F["Chart / Values / Manifest"]
+    E --> G["Chart / Values / Manifest"]
+
+    H["WordPress 리소스"] --> I["Uninstall로 제거"]
+    J["MariaDB 리소스"] --> I
+```
+
+애플리케이션 리소스는 삭제되었지만 Release의 변경 이력은 남아 있다.
+
+이것이 `--keep-history`의 핵심 동작이다.
+
+---
+
+### Helm Secret에는 어떤 정보가 저장될까?
+
+Release Secret의 기본적인 이름 규칙은 다음과 같다.
+
+```text
+sh.helm.release.v1.<release-name>.v<revision>
+```
+
+예를 들어 다음 Secret은 Revision 2에 해당한다.
+
+```text
+sh.helm.release.v1.my-release.v2
+```
+
+Secret의 메타데이터를 확인한다.
+
+```bash
+kubectl get secret \
+  sh.helm.release.v1.my-release.v2 \
+  -n wordpress-lab \
+  -o yaml
+```
+
+주요 정보는 다음과 같은 형태이다.
+
+```yaml
+apiVersion: v1
+kind: Secret
+
+metadata:
+  name: sh.helm.release.v1.my-release.v2
+  namespace: wordpress-lab
+
+  labels:
+    name: my-release
+    owner: helm
+    status: uninstalled
+    version: "2"
+
+type: helm.sh/release.v1
+
+data:
+  release: <encoded-release-data>
+```
+
+여기서 `status: uninstalled`는 해당 Release가 제거된 상태라는 의미이다.
+
+`version: "2"`는 Release Revision이다.
+
+`data.release`에는 Helm이 직렬화하고 압축 및 인코딩한 Release 정보가 저장된다.
+
+이 정보에는 Chart, Values, Manifest 등의 데이터가 포함될 수 있다.
+
+따라서 Kubernetes Secret을 조회할 권한이 있는 사용자는 적절한 처리를 통해 Release에 포함된 정보를 확인할 수 있다.
+
+운영 환경에서는 Release Secret에 민감한 값이 포함될 수 있다는 점을 고려하여 RBAC와 저장 시 암호화를 적절하게 구성해야 한다.
+
+---
+
+### --keep-history를 사용하면 Rollback으로 복구할 수 있을까?
+
+`--keep-history`를 사용하여 Release를 제거했지만 이전 Revision이 남아 있다면 Rollback으로 다시 배포 구성을 복구할 수 있다.
+
+앞서 다음과 같은 상태로 Release를 삭제했다고 가정하자.
+
+```text
+Release: my-release
+Status: uninstalled
+Last Revision: 2
+```
+
+현재 Kubernetes에는 WordPress와 MariaDB의 실행 리소스가 제거된 상태이다.
+
+하지만 Helm Release Storage에는 Revision 1과 Revision 2의 배포 정보가 남아 있다.
+
+따라서 Revision 2를 이용해 복구를 시도할 수 있다.
+
+```bash
+helm rollback my-release 2 \
+  -n wordpress-lab
+```
+
+이 명령어는 Revision 2에 저장된 배포 구성을 다시 적용한다.
+
+Helm은 새로운 Revision을 생성하여 복구 작업을 기록한다.
+
+```mermaid
+flowchart TD
+    A["Revision 1"] --> B["Install"]
+    B --> C["replicaCount: 1"]
+
+    D["Revision 2"] --> E["Upgrade"]
+    E --> F["replicaCount: 3"]
+
+    G["Uninstall --keep-history"] --> H["리소스 삭제"]
+    G --> I["Revision 1, 2 보존"]
+
+    I --> J["Rollback to Revision 2"]
+    J --> K["Revision 3 생성"]
+
+    K --> L["WordPress 리소스 복구"]
+    K --> M["MariaDB 리소스 복구"]
+```
+
+단, 복구가 실제로 성공하려면 과거 Manifest가 현재 Kubernetes 환경에서도 적용 가능해야 한다.
+
+예를 들어 다음과 같은 문제가 있다면 Rollback이 실패하거나 애플리케이션이 정상적으로 실행되지 않을 수 있다.
+
+- 과거 컨테이너 이미지가 삭제됨
+- 필요한 Secret이나 외부 인증 정보가 더 이상 유효하지 않음
+- 기존 PVC 또는 스토리지 구성이 달라짐
+- Kubernetes API에서 특정 필드 변경을 허용하지 않음
+- 보존된 리소스와 이름 또는 소유권 충돌이 발생함
+- 클러스터에 필요한 CPU나 Memory가 부족함
+
+따라서 `--keep-history`는 복구 가능성을 제공하지만, 모든 데이터와 실행 환경을 보장하는 백업 기능은 아니다.
+
+---
+
+### Helm Rollback으로 삭제된 WordPress 복구하기
+
+이제 실제 복구 과정을 살펴보자.
+
+먼저 현재 Release 상태를 확인한다.
+
+```bash
+helm status my-release \
+  -n wordpress-lab
+```
+
+`--keep-history`를 사용했다면 다음과 같은 상태 정보를 확인할 수 있다.
+
+```text
+STATUS: uninstalled
+```
+
+다음으로 보존된 Revision을 확인한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+REVISION   STATUS        DESCRIPTION
+1          superseded    Install complete
+2          uninstalled   Uninstallation complete
+```
+
+이제 Revision 2로 Rollback을 수행한다.
+
+```bash
+helm rollback my-release 2 \
+  -n wordpress-lab \
+  --wait \
+  --timeout 5m
+```
+
+각 옵션의 의미는 다음과 같다.
+
+| 옵션 | 설명 |
+|---|---|
+| `my-release` | 복구할 Release |
+| `2` | 복구 대상으로 사용할 Revision |
+| `-n wordpress-lab` | Release Namespace |
+| `--wait` | 관련 Kubernetes 리소스의 준비 상태 확인 |
+| `--timeout 5m` | 작업 제한 시간 지정 |
+
+Rollback이 정상적으로 완료되면 Revision 2의 Manifest를 기반으로 Kubernetes 리소스가 다시 생성될 수 있다.
+
+`--wait`를 사용했더라도 실제 애플리케이션의 모든 기능이 정상적이라는 사실까지 보장되지는 않는다.
+
+따라서 이후 Kubernetes 리소스의 상태를 별도로 확인해야 한다.
+
+---
+
+### Rollback 이후 새로운 Revision 확인하기
+
+Rollback이 완료되었다면 History를 다시 조회한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+REVISION   STATUS       DESCRIPTION
+1          superseded   Install complete
+2          uninstalled  Uninstallation complete
+3          deployed     Rolled back to 2
+```
+
+이제 Revision 3이 생성되었다.
+
+여기서 중요한 점은 다음과 같다.
+
+**삭제된 Revision 2를 다시 활성화한 것이 아니라, Revision 2의 설정을 기반으로 Revision 3을 새로 생성한 것이다.**
+
+현재 Release는 Revision 3이다.
+
+```bash
+helm list \
+  -n wordpress-lab \
+  --deployed
+```
+
+출력 예시:
+
+```text
+NAME         NAMESPACE      REVISION   STATUS
+my-release   wordpress-lab  3          deployed
+```
+
+이제 새로운 Revision에 대한 Secret도 생성될 수 있다.
+
+```bash
+kubectl get secrets \
+  -n wordpress-lab \
+  -l owner=helm,name=my-release
+```
+
+출력 예시:
+
+```text
+NAME
+sh.helm.release.v1.my-release.v1
+sh.helm.release.v1.my-release.v2
+sh.helm.release.v1.my-release.v3
+```
+
+이처럼 Helm은 복구 작업도 Release Revision으로 관리한다.
+
+---
+
+### 복구된 Kubernetes 리소스 확인하기
+
+Rollback이 수행되었다면 WordPress와 MariaDB의 리소스가 복구되었는지 확인해야 한다.
+
+먼저 Deployment를 조회한다.
+
+```bash
+kubectl get deployments \
+  -n wordpress-lab
+```
+
+Revision 2의 Replica 설정은 3이었다.
+
+따라서 복구된 Deployment에도 다음 설정이 적용될 수 있다.
+
+```yaml
+spec:
+  replicas: 3
+```
+
+실제 Deployment의 Replica 수량을 확인하려면 다음과 같이 실행한다.
+
+```bash
+kubectl get deployment my-release-wordpress \
+  -n wordpress-lab \
+  -o jsonpath='{.spec.replicas}{"\n"}'
+```
+
+출력:
+
+```text
+3
+```
+
+이는 Kubernetes에 저장된 Deployment의 원하는 Replica 수량이다.
+
+하지만 실제로 세 개의 Pod가 모두 정상적으로 실행되는지는 별도로 확인해야 한다.
+
+```bash
+kubectl get pods \
+  -n wordpress-lab
+```
+
+스토리지와 컨테이너 이미지 등의 조건이 충족된다면 다음과 같은 결과가 나타날 수 있다.
+
+```text
+NAME                                    READY   STATUS
+my-release-wordpress-xxxxxxxxxx-aaaaa  1/1     Running
+my-release-wordpress-xxxxxxxxxx-bbbbb  1/1     Running
+my-release-wordpress-xxxxxxxxxx-ccccc  1/1     Running
+my-release-mariadb-0                    1/1     Running
+```
+
+WordPress Pod 3개와 MariaDB Pod 1개가 복구된 상태이다.
+
+다만 WordPress의 다중 Replica 구성에는 공유 스토리지 등의 추가 조건이 필요할 수 있다.
+
+---
+
+### Rollback 이후 Values 확인하기
+
+복구한 Release에 어떤 설정이 적용되었는지 확인하려면 `helm get values`를 사용한다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 3 \
+  --all \
+  -o yaml
+```
+
+많은 설정이 출력될 수 있으므로 yq를 이용하여 Replica 값만 추출할 수 있다.
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --revision 3 \
+  --all \
+  -o yaml |
+  yq '.replicaCount'
+```
+
+출력:
+
+```text
+3
+```
+
+이것은 Revision 3이 Revision 2의 Replica 설정을 복구했다는 의미이다.
+
+Revision별 Values를 비교하면 다음과 같다.
+
+| Revision | 상태 | replicaCount |
+|---|---|---:|
+| 1 | superseded | 1 |
+| 2 | uninstalled | 3 |
+| 3 | deployed | 3 |
+
+이처럼 삭제한 Release를 이전 Revision의 정보로 복구한 뒤에도 Helm은 새로운 변경 이력을 유지한다.
+
+---
+
+### 이번에는 --keep-history 없이 삭제하기
+
+이제 다시 복구된 WordPress Release를 완전히 제거해보자.
+
+현재 상태는 다음과 같다.
+
+```text
+Release: my-release
+Revision: 3
+Status: deployed
+```
+
+이번에는 `--keep-history`를 사용하지 않는다.
+
+```bash
+helm uninstall my-release \
+  -n wordpress-lab
+```
+
+정상적으로 삭제되면 다음과 같은 메시지가 출력된다.
+
+```text
+release "my-release" uninstalled
+```
+
+이 명령어는 Release가 관리하는 Kubernetes 리소스를 제거하고, Release의 이력도 삭제한다.
+
+이번에는 이전과 달리 Helm Release Secret이 기본적으로 제거된다.
+
+따라서 Helm이 기존 Release의 Revision을 조회할 수 없게 된다.
+
+---
+
+### 일반 Uninstall 이후 Helm History 확인하기
+
+이제 Release 목록을 조회해보자.
+
+```bash
+helm list \
+  -n wordpress-lab
+```
+
+`my-release`에 관한 Release 기록은 더 이상 조회되지 않는다.
+
+이번에는 `--keep-history`를 사용하지 않았기 때문에 삭제 상태의 Release 정보도 보존되지 않았다.
+
+다음 명령어를 실행한다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+이 경우 일반적으로 Release를 찾을 수 없다는 오류가 발생한다.
+
+```text
+Error: release: not found
+```
+
+실제 오류 메시지의 표현은 Helm 버전에 따라 달라질 수 있다.
+
+이제 Helm은 이전 Revision의 정보를 조회할 수 없다.
+
+따라서 기존 Release History를 이용한 Rollback도 수행할 수 없다.
+
+---
+
+### Helm Release Secret이 삭제되었는지 확인하기
+
+다음 명령어를 실행한다.
+
+```bash
+kubectl get secrets \
+  -n wordpress-lab \
+  -l owner=helm,name=my-release
+```
+
+Release 정보가 완전히 삭제되었다면 `my-release`에 해당하는 Secret이 조회되지 않는다.
+
+이전에는 다음과 같은 Secret이 존재했다.
+
+```text
+sh.helm.release.v1.my-release.v1
+sh.helm.release.v1.my-release.v2
+sh.helm.release.v1.my-release.v3
+```
+
+일반 Uninstall 이후에는 해당 Release의 이력이 삭제된다.
+
+이것은 Helm이 과거 Revision의 Chart와 Values, Manifest를 더 이상 조회할 수 없다는 의미이다.
+
+하지만 반드시 구분해야 할 점이 있다.
+
+**Helm Release Secret이 삭제되었다고 해서 Kubernetes에 존재했던 모든 데이터가 완전히 삭제되었다는 의미는 아니다.**
+
+일부 PVC나 PV, 외부 데이터베이스, Object Storage 등의 데이터는 여전히 남아 있을 수 있다.
+
+---
+
+### Helm Uninstall은 모든 Kubernetes 리소스를 삭제할까?
+
+Helm Uninstall을 이해할 때 가장 중요한 주의사항이다.
+
+Helm Uninstall은 해당 Release가 관리하는 리소스를 제거한다.
+
+하지만 Kubernetes 클러스터에 존재하는 모든 관련 데이터를 무조건 삭제하는 기능은 아니다.
+
+특히 다음과 같은 리소스는 별도의 확인이 필요하다.
+
+| 리소스 | Uninstall 이후 동작 |
+|---|---|
+| Deployment | 일반적으로 삭제 |
+| Service | 일반적으로 삭제 |
+| ConfigMap | 일반적으로 삭제 |
+| 일반적인 애플리케이션 Secret | Helm 관리 대상이면 일반적으로 삭제 |
+| Helm Release Secret | 기본 삭제, `--keep-history`면 보존 |
+| StatefulSet | 일반적으로 삭제 |
+| StatefulSet이 생성한 PVC | 보존 정책에 따라 남을 수 있음 |
+| PersistentVolume | Reclaim Policy에 따라 처리 |
+| CRD | Chart의 `crds/`에서 설치한 경우 보존 |
+| Hook으로 생성한 리소스 | Hook 삭제 정책에 따라 남을 수 있음 |
+| `resource-policy: keep` 리소스 | Helm이 삭제하지 않도록 처리 |
+| Namespace | 일반적으로 삭제하지 않음 |
+| 외부 데이터베이스 | Helm에서 직접 관리하지 않으면 삭제되지 않음 |
+| Object Storage 데이터 | 별도 삭제 절차 필요 |
+
+이러한 차이를 이해하지 못하면 두 가지 문제가 발생할 수 있다.
+
+첫 번째는 애플리케이션을 제거했는데도 사용하지 않는 리소스가 남아 비용을 발생시키는 문제이다.
+
+두 번째는 반대로 삭제해도 데이터가 남을 것이라고 예상했지만 실제로 데이터가 삭제되는 문제이다.
+
+따라서 Uninstall 이전에 어떤 리소스를 보존해야 하는지 명확하게 확인해야 한다.
+
+Helm 공식 문서에서도 Hook 리소스와 `helm.sh/resource-policy: keep`이 설정된 리소스는 일반적인 삭제 대상과 다르게 처리될 수 있다고 설명한다.
+
+---
+
+### PersistentVolumeClaim은 어떻게 처리될까?
+
+WordPress와 MariaDB는 데이터를 저장하기 위해 PVC를 사용할 수 있다.
+
+예를 들어 다음과 같은 구성을 생각해보자.
+
+```mermaid
+flowchart TD
+    A["WordPress Pod"] --> B["WordPress PVC"]
+    C["MariaDB Pod"] --> D["MariaDB PVC"]
+
+    B --> E["PersistentVolume"]
+    D --> F["PersistentVolume"]
+
+    E --> G["Storage Backend"]
+    F --> G
+```
+
+Helm Uninstall을 수행하면 WordPress Deployment와 MariaDB StatefulSet이 삭제될 수 있다.
+
+하지만 PVC의 삭제 여부는 PVC가 어떻게 생성되었는지에 따라 달라진다.
+
+예를 들어 Helm Chart의 일반 Template으로 생성된 PVC라면 Helm이 직접 관리하는 삭제 대상일 수 있다.
+
+반면 StatefulSet의 `volumeClaimTemplates`를 통해 생성된 PVC는 기본적으로 StatefulSet 삭제 이후에도 남을 수 있다.
+
+따라서 다음 명령어로 반드시 확인해야 한다.
+
+```bash
+kubectl get pvc \
+  -n wordpress-lab
+```
+
+PVC가 남아 있다면 상세 정보를 확인한다.
+
+```bash
+kubectl describe pvc <pvc-name> \
+  -n wordpress-lab
+```
+
+PV의 Reclaim Policy도 확인해야 한다.
+
+```bash
+kubectl get pv
+```
+
+대표적인 Reclaim Policy는 다음과 같다.
+
+| Reclaim Policy | 설명 |
+|---|---|
+| `Delete` | PVC 해제 이후 스토리지 삭제 작업이 수행될 수 있음 |
+| `Retain` | PV 및 실제 데이터의 보존을 위해 관리자가 별도 처리 |
+| `Recycle` | 과거에 사용되던 정책으로 현재는 일반적으로 사용하지 않음 |
+
+데이터베이스와 같이 중요한 데이터를 저장하는 경우에는 Helm Uninstall 이전에 PVC와 PV의 정책을 확인해야 한다.
+
+---
+
+### --keep-history와 resource-policy: keep의 차이
+
+두 기능은 이름이 비슷하지만 역할이 완전히 다르다.
+
+`--keep-history`는 Helm Release 이력을 보존한다.
+
+반면 `helm.sh/resource-policy: keep`은 특정 Kubernetes 리소스를 삭제하지 않도록 하는 Annotation이다.
+
+예를 들어 다음과 같은 Secret이 있다고 가정하자.
+
+```yaml
+apiVersion: v1
+kind: Secret
+
+metadata:
+  name: application-secret
+
+  annotations:
+    helm.sh/resource-policy: keep
+
+type: Opaque
+
+stringData:
+  example: "example-value"
+```
+
+이 리소스에는 다음 Annotation이 지정되어 있다.
+
+```yaml
+helm.sh/resource-policy: keep
+```
+
+이 Annotation은 Helm이 해당 리소스를 삭제 대상으로 처리할 때 보존하도록 지정하는 역할을 한다.
+
+두 기능을 비교하면 다음과 같다.
+
+| 구분 | `--keep-history` | `resource-policy: keep` |
+|---|---|---|
+| 적용 대상 | Helm Release | 개별 Kubernetes 리소스 |
+| 설정 위치 | Helm CLI 옵션 | 리소스 Annotation |
+| 주요 목적 | Revision 이력 보존 | 특정 리소스 보존 |
+| Deployment 보존 | 직접적인 목적 아님 | 적용 대상이면 보존 가능 |
+| Release Secret 보존 | 보존 | 별개 |
+| Rollback 정보 유지 | 가능 | 보장하지 않음 |
+
+즉 다음 명령어를 실행했다고 해서 애플리케이션의 PVC가 무조건 보존되는 것은 아니다.
+
+```bash
+helm uninstall my-release \
+  --keep-history
+```
+
+이 명령어는 Release 이력을 보존하는 것이다.
+
+반대로 특정 PVC에 `resource-policy: keep`을 설정했다고 해서 Release History가 보존되는 것도 아니다.
+
+두 기능의 목적과 적용 범위를 명확하게 구분해야 한다.
+
+---
+
+### Namespace까지 삭제하면 어떻게 될까?
+
+Helm Release 정보는 일반적으로 Namespace에 속한 Kubernetes Secret에 저장된다.
+
+예를 들어 다음과 같은 구조를 생각해보자.
+
+```text
+wordpress-lab Namespace
+│
+├── WordPress Deployment
+├── MariaDB StatefulSet
+├── Service
+├── ConfigMap
+├── Application Secret
+│
+└── Helm Release Secret
+    ├── Revision 1
+    └── Revision 2
+```
+
+`--keep-history`를 사용하여 Uninstall을 수행하면 애플리케이션 리소스는 제거되지만 Release Secret은 남을 수 있다.
+
+```text
+wordpress-lab Namespace
+│
+└── Helm Release Secret
+    ├── Revision 1
+    └── Revision 2
+```
+
+그런데 여기서 Namespace 자체를 삭제한다면 어떻게 될까?
+
+```bash
+kubectl delete namespace wordpress-lab
+```
+
+Namespace가 삭제되면 그 안에 존재하는 Namespace 범위의 리소스들도 삭제 대상이 된다.
+
+따라서 Helm Release Secret 역시 삭제된다.
+
+```mermaid
+flowchart TD
+    A["wordpress-lab Namespace"] --> B["Release Secret v1"]
+    A --> C["Release Secret v2"]
+
+    D["kubectl delete namespace"] --> A
+
+    A --> E["Namespace 리소스 삭제"]
+    E --> F["Release History 손실"]
+```
+
+이 경우 기존 Helm Release Storage를 이용한 Rollback은 불가능해진다.
+
+즉 `--keep-history`는 Namespace가 삭제되는 상황까지 대비한 백업 방식이 아니다.
+
+또한 Namespace 삭제가 모든 클러스터 범위 리소스나 외부 데이터를 삭제한다는 의미도 아니다.
+
+PV나 외부 스토리지 등은 별도의 정책에 따라 남을 수 있다.
+
+---
+
+### --keep-history는 백업 기능일까?
+
+`--keep-history`는 Release 이력을 보존하므로 장애 복구에 활용할 수 있다.
+
+하지만 이를 일반적인 백업 시스템과 동일하게 생각해서는 안 된다.
+
+Helm Release History에는 Chart, Values, Manifest 등의 정보가 포함될 수 있다.
+
+반면 애플리케이션의 실제 데이터까지 모두 저장되지는 않는다.
+
+예를 들어 WordPress를 삭제했다고 가정하자.
+
+Helm Release History에는 다음과 같은 정보가 남을 수 있다.
+
+```text
+Helm Release History
+├── Chart
+├── Values
+├── Manifest
+├── Revision
+└── Metadata
+```
+
+하지만 다음 데이터는 별도 관리 대상이다.
+
+```text
+Application Data
+├── MariaDB 데이터
+├── WordPress 업로드 파일
+├── 외부 Object Storage
+├── 사용자 생성 데이터
+└── 외부 시스템 상태
+```
+
+따라서 WordPress의 Release를 복구하더라도 MariaDB 데이터가 삭제되었다면 기존 게시글과 사용자 정보까지 자동으로 복구되는 것은 아니다.
+
+**Helm Rollback은 배포 구성의 복구이고, 데이터베이스 백업 복원은 실제 데이터의 복구이다.**
+
+두 기능은 함께 사용할 수 있지만 서로 다른 영역을 담당한다.
+
+실무에서는 다음과 같은 복구 전략을 고려할 수 있다.
+
+| 복구 대상 | 활용할 수 있는 방법 |
+|---|---|
+| Helm Release 설정 | Release History 또는 Git |
+| Kubernetes Manifest | Helm Chart 및 Values |
+| Container Image | 이미지 Registry의 버전 보존 |
+| 데이터베이스 | DB 백업 및 복구 |
+| PVC 데이터 | Storage Snapshot 또는 백업 |
+| Object Storage | 버전 관리 및 백업 |
+| Secret | 별도의 Secret 관리 시스템 |
+
+이러한 구성을 갖추면 Helm Release가 완전히 삭제되더라도 애플리케이션을 다시 배포하고 필요한 데이터를 복구할 수 있는 기반을 마련할 수 있다.
+
+---
+
+### --keep-history를 항상 사용해야 할까?
+
+`--keep-history`는 유용하지만 모든 환경에서 반드시 사용해야 하는 옵션은 아니다.
+
+대표적인 장단점은 다음과 같다.
+
+| 구분 | 장점 | 주의사항 |
+|---|---|---|
+| 이력 보존 | 과거 Revision 조회 가능 | Release 정보가 계속 저장됨 |
+| 복구 가능성 | Rollback에 활용 가능 | 실제 데이터 복구는 별도 |
+| 변경 이력 추적 | 이전 Chart와 Values 분석 가능 | 민감한 설정값이 포함될 수 있음 |
+| 운영 편의성 | 삭제 후에도 배포 구성 확인 가능 | 동일한 Release 이름 재사용에 제약 발생 가능 |
+| 스토리지 사용 | 별도 백업 없이 Release 메타데이터 유지 | Revision 수만큼 저장 공간 사용 |
+
+특히 `--keep-history`를 사용하면 삭제된 Release의 이름이 Namespace에 남아 있을 수 있다.
+
+따라서 동일한 이름으로 새로운 Release를 설치할 때 충돌이 발생할 수 있다.
+
+Helm은 이러한 상황을 위해 `helm install --replace` 옵션을 제공하지만, 공식 문서에서는 운영 환경에서 주의가 필요한 기능으로 설명한다.
+
+일반적으로는 다음과 같이 구분하여 사용할 수 있다.
+
+**일시적으로 서비스를 제거하지만 배포 이력을 유지해야 하는 경우**
+
+```bash
+helm uninstall my-release \
+  -n wordpress-lab \
+  --keep-history
+```
+
+**더 이상 사용하지 않는 애플리케이션의 Release를 정리하는 경우**
+
+```bash
+helm uninstall my-release \
+  -n wordpress-lab
+```
+
+여기서 어느 방법이 적절한지는 서비스의 운영 정책과 데이터 보존 요구사항에 따라 달라진다.
+
+---
+
+### Helm Uninstall에서 --dry-run 사용하기
+
+실제 Release를 삭제하기 전에 삭제 대상이 올바른지 확인하는 것도 중요하다.
+
+Helm Uninstall은 Dry Run 옵션을 제공한다.
+
+```bash
+helm uninstall my-release \
+  -n wordpress-lab \
+  --dry-run
+```
+
+이 명령어는 실제 Release를 삭제하지 않고 제거 작업을 모의 실행한다.
+
+다만 Uninstall의 Dry Run은 삭제 대상 Release를 확인하는 데 사용하는 기능이며, 모든 Kubernetes 리소스의 삭제 영향과 종속 데이터의 소멸 여부를 완전하게 검증하는 도구는 아니다.
+
+따라서 실제 삭제 전에 다음 정보를 함께 확인하는 것이 좋다.
+
+```bash
+helm status my-release \
+  -n wordpress-lab
+```
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab
+```
+
+```bash
+kubectl get pvc \
+  -n wordpress-lab
+```
+
+특히 운영 환경에서는 Release 이름뿐 아니라 대상 Kubernetes Context와 Namespace도 확인해야 한다.
+
+---
+
+### Helm Uninstall에서 --wait와 --cascade 활용하기
+
+Kubernetes에서 리소스를 삭제하는 작업은 즉시 완료되지 않을 수 있다.
+
+예를 들어 Deployment를 삭제하면 관련 ReplicaSet과 Pod가 순차적으로 정리된다.
+
+또한 리소스에 Finalizer가 존재하면 삭제 처리가 지연될 수 있다.
+
+Helm Uninstall은 Kubernetes 삭제 전파 방식을 제어하는 `--cascade` 옵션을 제공한다.
+
+대표적인 값은 다음과 같다.
+
+| 옵션 | 의미 |
+|---|---|
+| `background` | 종속 리소스 정리를 백그라운드에서 수행 |
+| `foreground` | 종속 리소스 삭제가 완료되는 과정을 고려하여 삭제 |
+| `orphan` | 종속 리소스를 남기는 방식으로 삭제 |
+
+기본값은 일반적으로 `background`이다.
+
+예를 들어 종속 리소스의 삭제 완료까지 확인하고 싶다면 다음과 같이 작성할 수 있다.
+
+```bash
+helm uninstall my-release \
+  -n wordpress-lab \
+  --cascade foreground \
+  --wait \
+  --timeout 5m
+```
+
+이 명령어는 Kubernetes의 Foreground 삭제 방식을 활용하고 삭제 작업의 완료를 기다린다.
+
+하지만 Helm이 관리하지 않는 외부 리소스나 데이터까지 모두 제거하는 것은 아니다.
+
+또한 Finalizer에 문제가 있는 경우 삭제가 장시간 지연되거나 Timeout이 발생할 수 있다.
+
+이러한 옵션은 운영 환경에서 리소스의 실제 삭제 완료 여부를 확인할 때 유용하다.
+
+---
+
+### Helm Uninstall에서 --ignore-not-found 활용하기
+
+CI/CD 환경이나 자동화 스크립트에서는 이미 삭제된 Release를 다시 제거하려는 경우가 발생할 수 있다.
+
+예를 들어 다음 명령어를 실행했다고 가정하자.
+
+```bash
+helm uninstall my-release \
+  -n wordpress-lab
+```
+
+그런데 `my-release`가 존재하지 않는다면 오류가 발생할 수 있다.
+
+자동화 스크립트에서는 이러한 오류 때문에 전체 작업이 중단될 수 있다.
+
+이때 `--ignore-not-found` 옵션을 사용할 수 있다.
+
+```bash
+helm uninstall my-release \
+  -n wordpress-lab \
+  --ignore-not-found
+```
+
+이 옵션은 Release를 찾을 수 없는 상황을 성공으로 처리한다.
+
+따라서 다음과 같은 용도로 활용할 수 있다.
+
+- 임시 테스트 환경 정리
+- CI/CD 배포 환경 초기화
+- 반복 실행 가능한 정리 스크립트
+- 이미 삭제된 Release에 대한 오류 방지
+
+하지만 모든 환경에서 무조건 사용하는 것은 적절하지 않다.
+
+실제로 삭제해야 할 Release가 예상과 다른 Namespace에 존재한다면 이를 놓칠 수 있기 때문이다.
+
+따라서 운영 환경에서는 명령어를 실행할 대상 클러스터와 Namespace를 명확하게 확인해야 한다.
+
+---
+
+### Helm Uninstall 이후 리소스가 남아 있는 경우
+
+Uninstall을 실행했지만 Kubernetes 리소스가 남아 있는 상황이 발생할 수 있다.
+
+대표적인 원인은 다음과 같다.
+
+#### 1. resource-policy: keep
+
+Chart에서 특정 리소스를 보존하도록 설정한 경우이다.
+
+```yaml
+metadata:
+  annotations:
+    helm.sh/resource-policy: keep
+```
+
+이 경우 Helm은 해당 리소스를 삭제하지 않을 수 있다.
+
+#### 2. StatefulSet PVC 보존
+
+StatefulSet에서 생성한 PVC는 StatefulSet 삭제 후에도 남을 수 있다.
+
+따라서 데이터베이스를 제거한 이후에도 PVC가 존재할 수 있다.
+
+#### 3. CRD 보존
+
+Chart의 `crds/` 디렉터리를 통해 설치한 CRD는 일반적인 Helm Uninstall로 삭제되지 않는다.
+
+CRD를 삭제하면 해당 CRD를 사용하는 다른 애플리케이션에도 영향을 줄 수 있으므로 신중하게 처리해야 한다.
+
+#### 4. Hook 리소스 보존
+
+Helm Hook으로 생성된 Job 등의 리소스는 Hook 삭제 정책에 따라 남을 수 있다.
+
+예를 들어 Hook에 다음 Annotation을 지정할 수 있다.
+
+```yaml
+metadata:
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-delete-policy: hook-succeeded
+```
+
+이 설정은 삭제 작업 전에 Hook을 실행하고, 성공적으로 완료되면 해당 Hook 리소스를 삭제하도록 하는 예시이다.
+
+#### 5. 외부에서 생성한 리소스
+
+Helm Chart가 생성하지 않았거나 Release의 관리 대상이 아닌 리소스는 Helm Uninstall로 제거되지 않을 수 있다.
+
+이러한 경우 실제 리소스의 생성 주체와 소유 관계를 확인해야 한다.
+
+---
+
+### Helm Uninstall 이후 남은 리소스 확인하기
+
+Helm Release를 삭제했다면 다음 명령어로 주요 Kubernetes 리소스를 확인할 수 있다.
+
+```bash
+kubectl get deployment,statefulset,pod,service \
+  -n wordpress-lab
+```
+
+ConfigMap과 Secret도 확인한다.
+
+```bash
+kubectl get configmap,secret \
+  -n wordpress-lab
+```
+
+PVC도 확인한다.
+
+```bash
+kubectl get pvc \
+  -n wordpress-lab
+```
+
+PV는 클러스터 범위의 리소스이므로 별도로 조회한다.
+
+```bash
+kubectl get pv
+```
+
+해당 Namespace에서 사용 중인 주요 리소스를 한 번에 확인하려면 다음 명령어를 사용할 수 있다.
+
+```bash
+kubectl get all \
+  -n wordpress-lab
+```
+
+다만 `kubectl get all`은 이름과 달리 모든 Kubernetes 리소스 유형을 출력하지 않는다.
+
+PVC, Secret, ConfigMap 등은 별도로 확인해야 한다.
+
+특히 운영 환경에서는 단순히 Pod가 사라졌다는 이유만으로 리소스 정리가 완료되었다고 판단해서는 안 된다.
+
+---
+
+### 운영 환경에서 Helm Uninstall을 안전하게 수행하는 방법
+
+실제 서비스를 운영하는 환경에서는 Release를 삭제하기 전에 영향을 분석해야 한다.
+
+특히 데이터베이스나 외부 시스템과 연결된 애플리케이션은 신중하게 처리해야 한다.
+
+다음과 같은 절차를 사용할 수 있다.
+
+```mermaid
+flowchart TD
+    A["삭제 대상 Release 확인"] --> B["Kubernetes Context 확인"]
+
+    B --> C["Namespace 확인"]
+
+    C --> D["Release Manifest 확인"]
+
+    D --> E["PVC 및 Secret 확인"]
+
+    E --> F["데이터 보존 정책 확인"]
+
+    F --> G{"Release 이력 보존 필요?"}
+
+    G -->|"Yes"| H["Uninstall --keep-history"]
+    G -->|"No"| I["일반 Uninstall"]
+
+    H --> J["Kubernetes 리소스 확인"]
+    I --> J
+
+    J --> K["잔여 리소스 확인"]
+
+    K --> L["필요한 데이터 및 리소스 정리"]
+```
+
+구체적으로 살펴보자.
+
+#### 1. 현재 Kubernetes Context 확인
+
+```bash
+kubectl config current-context
+```
+
+실제 삭제할 대상 클러스터인지 확인한다.
+
+#### 2. Release 확인
+
+```bash
+helm status my-release \
+  -n wordpress-lab
+```
+
+Release 이름과 Namespace를 확인한다.
+
+#### 3. Release 이력 확인
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+복구에 사용할 수 있는 Revision이 있는지 확인한다.
+
+#### 4. Values 확인
+
+```bash
+helm get values my-release \
+  -n wordpress-lab \
+  --all \
+  -o yaml
+```
+
+현재 설정을 확인한다.
+
+필요한 경우 접근 권한이 제한된 안전한 위치에 백업할 수 있다.
+
+이때 비밀번호 등 민감한 정보가 포함될 수 있으므로 주의해야 한다.
+
+#### 5. Manifest 확인
+
+```bash
+helm get manifest my-release \
+  -n wordpress-lab
+```
+
+Helm이 관리하는 Kubernetes 리소스 구성을 확인한다.
+
+#### 6. PVC 확인
+
+```bash
+kubectl get pvc \
+  -n wordpress-lab
+```
+
+스토리지와 데이터 보존 정책을 확인한다.
+
+#### 7. Uninstall 수행
+
+이력 보존이 필요하다면 다음 명령어를 사용한다.
+
+```bash
+helm uninstall my-release \
+  -n wordpress-lab \
+  --keep-history
+```
+
+이력 보존이 필요하지 않다면 일반 Uninstall을 수행한다.
+
+```bash
+helm uninstall my-release \
+  -n wordpress-lab
+```
+
+#### 8. 삭제 결과 확인
+
+```bash
+helm list \
+  -n wordpress-lab \
+  --deployed
+```
+
+배포 중인 Release 목록에서 제거되었는지 확인한다.
+
+#### 9. 잔여 리소스 확인
+
+```bash
+kubectl get pvc \
+  -n wordpress-lab
+```
+
+```bash
+kubectl get secrets \
+  -n wordpress-lab
+```
+
+삭제 대상이 아닌 리소스가 남아 있는지 확인한다.
+
+#### 10. 필요 시 이력 기반 복구
+
+`--keep-history`를 사용했고 필요한 Revision이 남아 있다면 Rollback을 검토할 수 있다.
+
+```bash
+helm rollback my-release 2 \
+  -n wordpress-lab
+```
+
+다만 Rollback이 성공하더라도 데이터와 외부 시스템의 상태가 함께 복구된 것은 아니므로 실제 애플리케이션 동작을 검증해야 한다.
+
+---
+
+### Helm Uninstall을 실무에서 활용하는 10가지 방법
+
+Helm Uninstall은 단순히 애플리케이션을 삭제하는 기능이지만 다양한 운영 상황에서 활용할 수 있다.
+
+| 상황 | 활용 방법 | 주의사항 |
+|---|---|---|
+| 1. 개발 환경 정리 | 불필요한 Release 삭제 | Namespace와 PVC 확인 |
+| 2. 테스트 환경 초기화 | 반복적으로 설치한 애플리케이션 제거 | `--ignore-not-found` 활용 가능 |
+| 3. 임시 서비스 종료 | Release 제거 | 데이터 보존 정책 확인 |
+| 4. 배포 이력 보존 | `--keep-history` 사용 | Release Secret 관리 필요 |
+| 5. 삭제 후 재배포 | 이전 Revision으로 Rollback | 이미지 및 리소스 호환성 확인 |
+| 6. 서비스 교체 | 기존 Release 제거 | 트래픽 전환 시점 관리 |
+| 7. 사용하지 않는 리소스 정리 | Deployment 및 Service 제거 | 잔여 PVC 확인 |
+| 8. 비용 최적화 | 불필요한 Workload 제거 | 스토리지 및 LoadBalancer 비용 확인 |
+| 9. CI/CD 환경 정리 | 자동화된 Uninstall 실행 | 클러스터 및 Namespace 검증 |
+| 10. 장애 복구 테스트 | 삭제 후 Rollback 검증 | DB 백업 및 복구 별도 준비 |
+
+특히 비용 관리 관점에서도 Helm Uninstall은 중요하다.
+
+예를 들어 Kubernetes에서 Service 타입을 `LoadBalancer`로 사용하고 있다면 실제 클라우드 Load Balancer가 생성되어 비용이 발생할 수 있다.
+
+애플리케이션이 더 이상 필요하지 않다면 해당 Release를 제거하여 관련 리소스를 정리할 수 있다.
+
+하지만 PVC와 PV 등 스토리지 리소스는 별도로 남아 비용을 발생시킬 수 있으므로 삭제 후 확인해야 한다.
+
+---
+
+### Helm Uninstall과 Rollback을 함께 이해하기
+
+지금까지의 과정을 하나로 연결해보자.
+
+먼저 WordPress를 설치했다.
+
+```text
+Revision 1
+replicaCount: 1
+```
+
+이후 Upgrade를 수행했다.
+
+```text
+Revision 2
+replicaCount: 3
+```
+
+그다음 `--keep-history`를 사용하여 Release를 제거했다.
+
+```text
+Revision 2
+Status: uninstalled
+```
+
+하지만 Release History가 남아 있으므로 Revision 2로 Rollback할 수 있었다.
+
+```text
+Revision 3
+replicaCount: 3
+Status: deployed
+```
+
+마지막으로 `--keep-history`를 사용하지 않고 Uninstall을 수행했다.
+
+이때는 Release의 이력도 함께 제거되었다.
+
+전체 흐름을 표현하면 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["Helm Install"] --> B["Revision 1"]
+    B --> C["replicaCount: 1"]
+
+    C --> D["Helm Upgrade"]
+    D --> E["Revision 2"]
+    E --> F["replicaCount: 3"]
+
+    F --> G["Uninstall --keep-history"]
+
+    G --> H["Kubernetes 리소스 삭제"]
+    G --> I["Release History 보존"]
+
+    I --> J["Rollback to Revision 2"]
+
+    J --> K["Revision 3 생성"]
+    K --> L["Kubernetes 리소스 복구"]
+
+    L --> M["일반 Helm Uninstall"]
+
+    M --> N["관리 리소스 삭제"]
+    M --> O["Release History 삭제"]
+```
+
+여기서 가장 중요한 차이는 다음과 같다.
+
+**Helm Upgrade는 새로운 설정을 적용한다.**
+
+**Helm Rollback은 과거 Revision의 배포 구성을 다시 적용한다.**
+
+**Helm Uninstall은 Release가 관리하는 애플리케이션을 제거한다.**
+
+**`--keep-history`는 리소스를 제거하면서 Release의 변경 이력을 보존한다.**
+
+이 네 가지 개념을 함께 이해하면 Helm의 애플리케이션 생명주기를 체계적으로 관리할 수 있다.
+
+---
+
+### 정리
+
+Helm Uninstall은 Kubernetes에 설치된 Helm Release를 제거하는 기능이다.
+
+기본 명령어는 다음과 같다.
+
+```bash
+helm uninstall RELEASE_NAME
+```
+
+예를 들어 `my-release`를 삭제하려면 다음과 같이 작성한다.
+
+```bash
+helm uninstall my-release \
+  -n wordpress-lab
+```
+
+Helm은 해당 Release가 관리하는 Kubernetes 리소스를 삭제하고 기본적으로 Release History도 제거한다.
+
+다만 리소스에 적용된 삭제 정책과 생성 방식에 따라 일부 리소스는 남을 수 있다.
+
+Helm은 `--keep-history` 옵션도 제공한다.
+
+```bash
+helm uninstall my-release \
+  -n wordpress-lab \
+  --keep-history
+```
+
+이 옵션은 애플리케이션 리소스를 제거하면서 Release History를 보존한다.
+
+따라서 다음 명령어로 과거 Revision을 확인할 수 있다.
+
+```bash
+helm history my-release \
+  -n wordpress-lab
+```
+
+삭제된 Release를 조회할 수도 있다.
+
+```bash
+helm list \
+  -n wordpress-lab \
+  --uninstalled
+```
+
+필요한 Revision이 보존되어 있다면 Rollback으로 복구할 수 있다.
+
+```bash
+helm rollback my-release 2 \
+  -n wordpress-lab
+```
+
+이 경우 Rollback은 새로운 Revision을 생성한다.
+
+예를 들어 Revision 2가 삭제된 상태에서 Revision 2로 Rollback하면 새로운 Revision 3이 생성될 수 있다.
+
+반면 일반 Uninstall은 기본적으로 Release History를 제거하므로 기존 Revision을 조회하거나 해당 이력을 이용해 Rollback할 수 없게 된다.
+
+또한 Helm Release 정보는 기본적으로 Kubernetes Secret에 저장된다.
+
+따라서 Namespace까지 삭제하면 해당 Namespace에 저장된 Release Secret도 함께 삭제된다.
+
+여기서 중요한 점은 Release 이력 보존과 실제 데이터 보존을 구분하는 것이다.
+
+`--keep-history`는 Chart, Values, Manifest 등의 배포 정보를 보존하는 기능이다.
+
+WordPress와 MariaDB의 실제 데이터까지 모두 백업하는 기능은 아니다.
+
+따라서 PVC와 PV, 데이터베이스, 외부 스토리지 등에 대해서는 별도의 보존 및 복구 전략이 필요하다.
+
+이번에 사용한 주요 명령어를 정리하면 다음과 같다.
+
+| 명령어 | 역할 |
+|---|---|
+| `helm uninstall` | Release 삭제 |
+| `helm delete` | Uninstall 별칭 |
+| `helm uninstall --keep-history` | Release 이력 보존 |
+| `helm uninstall --dry-run` | 삭제 모의 실행 |
+| `helm uninstall --wait` | 삭제 작업 완료 대기 |
+| `helm uninstall --cascade` | Kubernetes 삭제 전파 방식 지정 |
+| `helm uninstall --ignore-not-found` | Release가 없어도 성공 처리 |
+| `helm list` | Release 목록 조회 |
+| `helm list --deployed` | 배포 중인 Release 조회 |
+| `helm list --uninstalled` | 이력이 보존된 삭제 Release 조회 |
+| `helm history` | Release 변경 이력 조회 |
+| `helm status` | Release 상태 조회 |
+| `helm get values` | Release Values 조회 |
+| `helm get manifest` | Release Manifest 조회 |
+| `helm rollback` | 이전 Revision의 배포 구성 복구 |
+| `kubectl get pods` | Pod 확인 |
+| `kubectl get secrets` | Secret 및 Release Storage 확인 |
+| `kubectl get pvc` | PVC 확인 |
+| `kubectl get pv` | PV 확인 |
+
+Helm의 가장 중요한 장점은 애플리케이션을 설치하는 것뿐 아니라 설치 이후의 변경과 삭제까지 Release 단위로 관리할 수 있다는 것이다.
+
+애플리케이션이 여러 Kubernetes 리소스로 구성되어 있더라도 Helm을 사용하면 하나의 Release를 기준으로 관리할 수 있다.
+
+또한 Release History를 활용하면 과거 설정을 조회하고 특정 Revision의 배포 구성을 다시 적용할 수 있다.
+
+다만 Helm Uninstall이 모든 Kubernetes 데이터의 삭제를 의미하지는 않으며, `--keep-history` 역시 완전한 백업 기능은 아니다.
+
+따라서 운영 환경에서는 Release 이력과 애플리케이션 데이터의 보존 정책을 구분하고, 삭제 이후 남아 있는 리소스를 확인하는 절차를 함께 구성하는 것이 중요하다.
+
+#### 한 줄 요약
+
+> Helm Uninstall은 Release가 관리하는 Kubernetes 리소스를 제거하는 명령어이다. 기본적으로 Release 이력까지 삭제하지만, `--keep-history` 옵션을 사용하면 Kubernetes 리소스를 제거하면서도 Revision 정보를 보존할 수 있다. 보존된 Revision은 Rollback을 통한 배포 구성 복구에 활용할 수 있으며, PVC·PV·데이터베이스 등의 실제 데이터는 별도의 삭제 및 백업 정책으로 관리해야 한다.
