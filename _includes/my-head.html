@@ -19,6 +19,7 @@ Left here for reference, feel free to delete.
 <link href="https://fonts.googleapis.com/icon?family=Material+Icons" rel="stylesheet">
 <script src="/assets/js/sidebar-folder.js"></script>
 <script defer src="{{ '/assets/js/sidebar-panel.js' | relative_url }}"></script>
+<script defer src="{{ '/assets/js/toc-follow.js' | relative_url }}"></script>
 
 <link rel="stylesheet" href="https://unpkg.com/swiper/swiper-bundle.min.css">
 <script src="https://unpkg.com/swiper/swiper-bundle.min.js"></script>
@@ -53,37 +54,6 @@ Left here for reference, feel free to delete.
 
       tocElement.prepend(adElementTop);
       tocElement.prepend(adScriptTop);
-
-      let affixedDiv = document.createElement("div");
-      affixedDiv.style.position = "relative";
-      affixedDiv.style.top = "-1rem";
-      tocElement.parentNode.insertBefore(affixedDiv, tocElement);
-
-      let headerList = document.getElementsByClassName("permalink");
-      if (headerList) {
-        let prevElement;
-        window.addEventListener("scroll", () => {
-          let hurdleTop = affixedDiv.getBoundingClientRect().top;
-          if (hurdleTop <= 0) {
-            tocElement.classList.add("affix");
-          } else {
-            tocElement.classList.remove("affix");
-          }
-
-          for (let i = 0; i < headerList.length; i++) {
-            if (headerList[i].getBoundingClientRect().top >= 0) {
-              prevElement?.style.removeProperty("font-weight");
-              let tocId = "markdown-toc-" + headerList[i].parentNode.id;
-              prevElement = document.getElementById(tocId);
-              prevElement.style.fontWeight = "bold";
-
-              break;
-            }
-          }
-        });
-      }
-
-
 
       let adElementBottom = document.createElement("ins");
       adElementBottom.className = "kakao_ad_area";
