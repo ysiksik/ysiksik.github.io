@@ -10921,3 +10921,2817 @@ Helm의 가장 중요한 장점은 애플리케이션을 설치하는 것뿐 아
 #### 한 줄 요약
 
 > Helm Uninstall은 Release가 관리하는 Kubernetes 리소스를 제거하는 명령어이다. 기본적으로 Release 이력까지 삭제하지만, `--keep-history` 옵션을 사용하면 Kubernetes 리소스를 제거하면서도 Revision 정보를 보존할 수 있다. 보존된 Revision은 Rollback을 통한 배포 구성 복구에 활용할 수 있으며, PVC·PV·데이터베이스 등의 실제 데이터는 별도의 삭제 및 백업 정책으로 관리해야 한다.
+
+## 유용한 Helm 명령어
+
+### Helm 유용한 명령어 완벽 정리: 자동 배포, 실패 복구, Chart 관리, Helm Diff 및 Helm Secrets
+
+Helm은 Kubernetes 애플리케이션을 설치하고 관리하기 위한 패키지 관리자이다.
+
+Helm을 사용하면 여러 Kubernetes 리소스를 Chart라는 패키지로 구성하고, Release라는 단위로 관리할 수 있다.
+
+대표적으로 다음 명령어를 제공한다.
+
+| 명령어 | 기능 |
+|---|---|
+| `helm install` | 새로운 Release 설치 |
+| `helm upgrade` | 기존 Release 업그레이드 |
+| `helm rollback` | 이전 Revision으로 복구 |
+| `helm uninstall` | Release 삭제 |
+| `helm history` | Release 변경 이력 조회 |
+
+하지만 Helm을 실제로 사용하다 보면 이러한 기본 명령어만으로는 부족한 상황이 발생한다.
+
+예를 들어 CI/CD 환경에서는 애플리케이션이 처음 배포되는 것인지, 이미 배포된 애플리케이션을 업그레이드하는 것인지에 따라 명령어를 구분해야 한다.
+
+새로운 버전을 배포하는 과정에서 문제가 발생했다면 이전에 정상적으로 실행되던 버전으로 자동 복구해야 할 수도 있다.
+
+또한 특정 Release가 어떤 Kubernetes Manifest를 사용하고 있는지 확인하거나, 새로운 Chart를 직접 만들어 배포해야 할 수도 있다.
+
+비밀번호와 API Key 등의 민감한 설정을 Helm Values 파일에서 관리하는 경우에는 암호화도 필요하다.
+
+Helm은 이러한 요구사항을 해결하기 위한 다양한 명령어와 플러그인을 제공한다.
+
+이번에는 다음 기능들을 중심으로 살펴본다.
+
+| 구분 | 명령어 | 주요 목적 |
+|---|---|---|
+| 자동 설치 및 업그레이드 | `helm upgrade --install` | Release 존재 여부에 따라 설치 또는 변경 |
+| 배포 실패 복구 | `--atomic`, `--rollback-on-failure` | 실패한 배포를 이전 상태로 복구 |
+| Release 정보 조회 | `helm get` | Values와 Manifest 확인 |
+| Chart 검색 | `helm search` | 공개 Chart 및 등록된 Repository 검색 |
+| Release 상태 확인 | `helm status` | 현재 배포 상태 및 안내 정보 조회 |
+| Chart 생성 | `helm create` | 새로운 Chart 기본 구조 생성 |
+| Chart 패키징 | `helm package` | Chart를 `.tgz` 파일로 생성 |
+| 플러그인 관리 | `helm plugin` | Helm 확장 기능 설치 및 관리 |
+| 변경 사항 비교 | `helm diff` | Upgrade와 Rollback 전후 비교 |
+| Secret 암호화 | `helm secrets` | 암호화된 Values 파일 관리 |
+
+이러한 기능들을 이해하면 Helm을 단순한 Kubernetes 설치 도구가 아니라 배포 자동화와 운영 관리에 활용할 수 있다.
+
+---
+
+### Helm Upgrade --install이란?
+
+Helm에는 애플리케이션을 설치하는 명령어와 업그레이드하는 명령어가 존재한다.
+
+새로운 애플리케이션을 설치하려면 다음 명령어를 사용한다.
+
+```bash
+helm install my-release ./my-chart
+```
+
+이미 설치된 애플리케이션을 변경하려면 다음 명령어를 사용한다.
+
+```bash
+helm upgrade my-release ./my-chart
+```
+
+여기서 문제가 발생한다.
+
+CI/CD 파이프라인을 통해 애플리케이션을 배포한다고 가정하자.
+
+최초 배포에서는 Release가 존재하지 않는다.
+
+하지만 두 번째 배포부터는 이미 Release가 존재한다.
+
+따라서 다음과 같이 분기 처리를 해야 한다고 생각할 수 있다.
+
+```bash
+if helm status my-release -n default >/dev/null 2>&1; then
+    helm upgrade my-release ./my-chart
+else
+    helm install my-release ./my-chart
+fi
+```
+
+이 스크립트는 Release가 존재하는지 확인하고 설치 또는 업그레이드 명령어를 실행한다.
+
+하지만 Helm은 이러한 작업을 하나의 명령어로 처리할 수 있도록 지원한다.
+
+바로 `--install` 옵션이다.
+
+---
+
+### --install 옵션의 동작 원리
+
+`helm upgrade`에 `--install` 옵션을 추가하면 Release가 존재하는지에 따라 설치 또는 업그레이드를 수행한다.
+
+기본 문법은 다음과 같다.
+
+```bash
+helm upgrade --install RELEASE_NAME CHART
+```
+
+예를 들어 다음 명령어를 실행한다.
+
+```bash
+helm upgrade --install my-release ./my-chart
+```
+
+Helm은 Release의 상태를 확인한다.
+
+설치 대상 Release가 존재하지 않는다면 새로운 Release를 설치한다.
+
+반대로 이미 설치된 Release가 존재한다면 해당 Release를 업그레이드한다.
+
+```mermaid
+flowchart TD
+    A["helm upgrade --install"] --> B{"Release 존재 여부"}
+
+    B -->|"존재하지 않음"| C["Helm Install"]
+    B -->|"존재함"| D["Helm Upgrade"]
+
+    C --> E["Revision 1 생성"]
+    D --> F["새로운 Revision 생성"]
+
+    E --> G["Kubernetes 리소스 적용"]
+    F --> G
+```
+
+이 기능은 특히 배포 자동화에서 유용하다.
+
+애플리케이션이 처음 배포되는지, 기존 애플리케이션을 변경하는 것인지에 관계없이 동일한 명령어를 사용할 수 있기 때문이다.
+
+다만 `--install`은 **모든 Upgrade 실패를 Install로 처리하는 옵션이 아니다.**
+
+Release가 존재하지만 권한 문제, 잘못된 Manifest, 리소스 충돌 등으로 Upgrade가 실패하면 해당 오류가 발생한다.
+
+따라서 단순히 실패하면 무조건 새로 설치하는 기능으로 이해해서는 안 된다.
+
+---
+
+### --install 옵션을 이용한 배포
+
+먼저 Release가 존재하지 않는다고 가정하자.
+
+```bash
+helm list -n helm-lab
+```
+
+아직 설치된 Release가 없다면 목록이 비어 있을 수 있다.
+
+이 상태에서 일반적인 Upgrade를 실행하면 실패한다.
+
+```bash
+helm upgrade my-release ./my-chart \
+  -n helm-lab
+```
+
+Release를 찾을 수 없다는 오류가 발생할 수 있다.
+
+이제 `--install` 옵션을 추가한다.
+
+```bash
+helm upgrade --install my-release ./my-chart \
+  -n helm-lab \
+  --create-namespace
+```
+
+이 명령어에서는 Release가 존재하지 않으므로 Install이 수행된다.
+
+정상적으로 설치되었다면 다음과 같은 정보를 확인할 수 있다.
+
+```text
+NAME: my-release
+NAMESPACE: helm-lab
+STATUS: deployed
+REVISION: 1
+```
+
+이후 동일한 명령어를 다시 실행한다.
+
+```bash
+helm upgrade --install my-release ./my-chart \
+  -n helm-lab
+```
+
+이번에는 기존 Release가 존재하므로 Upgrade가 수행된다.
+
+성공적으로 새로운 Revision이 생성되었다면 다음과 같이 확인할 수 있다.
+
+```text
+NAME: my-release
+NAMESPACE: helm-lab
+STATUS: deployed
+REVISION: 2
+```
+
+여기서 `--create-namespace`는 Install이 수행될 때 대상 Namespace가 존재하지 않으면 생성하도록 하는 옵션이다.
+
+이미 존재하는 Namespace라면 별도로 생성하지 않는다.
+
+---
+
+### --install과 Values 파일을 함께 사용하기
+
+실제 배포에서는 Chart의 기본 설정을 그대로 사용하기보다 환경별 Values 파일을 지정하는 경우가 많다.
+
+예를 들어 다음 파일이 있다고 가정하자.
+
+**values-production.yaml**
+
+```yaml
+replicaCount: 3
+
+image:
+  repository: example/backend-service
+  tag: "1.2.0"
+
+service:
+  type: ClusterIP
+  port: 8080
+```
+
+이 설정은 Replica를 3개 사용하고, 지정한 컨테이너 이미지로 애플리케이션을 배포하기 위한 예시이다.
+
+실제 적용하려면 Chart Template이 해당 Values를 참조하도록 구현되어 있어야 한다.
+
+다음 명령어로 배포한다.
+
+```bash
+helm upgrade --install my-release ./my-chart \
+  -n production \
+  --create-namespace \
+  -f values-production.yaml
+```
+
+이 명령어는 Release가 존재하지 않으면 설치하고, 이미 존재한다면 설정을 적용하여 업그레이드한다.
+
+다만 `--install` 옵션을 사용한다고 해서 항상 동일한 실행 결과가 보장되는 것은 아니다.
+
+새로운 Chart 버전이나 Values가 전달되면 기존 리소스가 변경될 수 있다.
+
+또한 기본값에 대한 변경과 기존 사용자 Values의 병합 규칙도 고려해야 한다.
+
+따라서 운영 환경에서는 Chart 버전과 Values를 명시적으로 관리하는 것이 좋다.
+
+---
+
+### Helm Atomic과 자동 Rollback
+
+Helm을 통해 애플리케이션을 업그레이드하는 과정에서는 다양한 오류가 발생할 수 있다.
+
+예를 들어 Deployment의 Replica 수량을 변경했다고 가정하자.
+
+기존 설정은 다음과 같다.
+
+```yaml
+replicaCount: 2
+```
+
+새로운 설정은 다음과 같다.
+
+```yaml
+replicaCount: 3
+```
+
+Helm Upgrade를 수행하면 Kubernetes Deployment의 원하는 Replica 수량이 변경된다.
+
+하지만 새로운 Pod가 정상적으로 실행되지 않을 수도 있다.
+
+대표적인 원인은 다음과 같다.
+
+| 원인 | 발생할 수 있는 문제 |
+|---|---|
+| 잘못된 컨테이너 이미지 | `ImagePullBackOff` |
+| 애플리케이션 시작 오류 | `CrashLoopBackOff` |
+| CPU 또는 Memory 부족 | Pod 스케줄링 실패 |
+| PVC 마운트 문제 | Pod 생성 및 실행 지연 |
+| Readiness Probe 실패 | Pod가 Ready 상태로 전환되지 않음 |
+| Kubernetes 리소스 설정 오류 | API 요청 실패 |
+
+이러한 문제가 발생했을 때 이전에 성공한 Release로 복구하도록 지원하는 기능이 있다.
+
+Helm 3에서는 일반적으로 `--atomic` 옵션을 사용했다.
+
+Helm 4에서는 `--rollback-on-failure` 옵션을 사용한다.
+
+---
+
+### Helm 3의 --atomic 옵션
+
+Helm 3에서는 다음과 같이 사용할 수 있다.
+
+```bash
+helm upgrade my-release ./my-chart \
+  -n helm-lab \
+  --atomic \
+  --timeout 5m
+```
+
+이 명령어는 Upgrade 중 문제가 발생했을 때 이전에 성공한 Release로 Rollback을 수행한다.
+
+`--atomic`을 사용하면 관련 리소스가 준비될 때까지 대기하는 기능도 활성화된다.
+
+전체 동작은 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["Helm Upgrade"] --> B["새로운 Manifest 적용"]
+
+    B --> C["Kubernetes 리소스 준비 확인"]
+
+    C --> D{"Upgrade 성공 여부"}
+
+    D -->|"성공"| E["새로운 Revision 유지"]
+
+    D -->|"실패"| F["이전 성공 Revision 조회"]
+
+    F --> G["Helm Rollback"]
+
+    G --> H["이전 배포 구성 복구"]
+```
+
+여기서 Rollback이 성공했다면 Kubernetes 리소스의 구성을 이전 Release 기준으로 되돌릴 수 있다.
+
+그러나 데이터베이스 변경이나 외부 시스템의 상태까지 모두 복구하는 것은 아니다.
+
+따라서 `--atomic`이 애플리케이션 전체의 데이터 정합성을 완벽하게 보장한다고 이해해서는 안 된다.
+
+---
+
+### Helm 4의 --rollback-on-failure 옵션
+
+Helm 4에서는 다음과 같이 작성한다.
+
+```bash
+helm upgrade my-release ./my-chart \
+  -n helm-lab \
+  --rollback-on-failure \
+  --timeout 5m
+```
+
+이 옵션은 Upgrade가 실패했을 때 이전에 성공한 Release로 Rollback을 시도한다.
+
+Helm 4에서는 `--rollback-on-failure`가 설정되면 `--wait`의 기본 전략으로 `watcher`가 적용된다.
+
+따라서 Kubernetes 리소스의 준비 상태를 확인하면서 Upgrade 작업을 수행할 수 있다.
+
+주요 옵션을 비교하면 다음과 같다.
+
+| 항목 | Helm 3 | Helm 4 |
+|---|---|---|
+| 실패 시 복구 | `--atomic` | `--rollback-on-failure` |
+| 복구 대상 | 이전 성공 Release | 이전 성공 Release |
+| 준비 상태 대기 | 자동 활성화 | Watcher 대기 전략 적용 |
+| Timeout | `--timeout` | `--timeout` |
+| 복구 실패 가능성 | 존재 | 존재 |
+
+다음 두 명령어는 의도하는 목적이 유사하다.
+
+**Helm 3**
+
+```bash
+helm upgrade my-release ./my-chart \
+  --atomic
+```
+
+**Helm 4**
+
+```bash
+helm upgrade my-release ./my-chart \
+  --rollback-on-failure
+```
+
+하지만 옵션 이름과 내부 대기 전략이 완전히 동일하지는 않다.
+
+실제 환경에서는 설치된 Helm 버전을 확인하고 그 버전에 맞는 옵션을 사용해야 한다.
+
+---
+
+### Timeout으로 자동 Rollback 동작 확인하기
+
+자동 Rollback을 이해하기 위해 의도적으로 짧은 Timeout을 설정할 수 있다.
+
+먼저 현재 Release의 상태를 확인한다.
+
+```bash
+helm list -n helm-lab
+```
+
+현재 Replica가 2개라고 가정하자.
+
+```bash
+kubectl get deployments -n helm-lab
+```
+
+출력 예시:
+
+```text
+NAME          READY   UP-TO-DATE   AVAILABLE
+my-release    2/2     2            2
+```
+
+이제 Replica를 3개로 변경하면서 Timeout을 2초로 설정한다.
+
+Helm 4에서는 다음과 같이 작성할 수 있다.
+
+```bash
+helm upgrade my-release ./my-chart \
+  -n helm-lab \
+  --set replicaCount=3 \
+  --rollback-on-failure \
+  --timeout 2s
+```
+
+여기서 옵션의 의미는 다음과 같다.
+
+| 옵션 | 의미 |
+|---|---|
+| `--set replicaCount=3` | Replica 수량을 3으로 지정 |
+| `--rollback-on-failure` | Upgrade 실패 시 이전 성공 Release로 복구 |
+| `--timeout 2s` | Kubernetes 작업에 대한 제한 시간을 2초로 설정 |
+
+Kubernetes가 지정된 시간 안에 필요한 작업을 완료하지 못하면 Timeout으로 실패할 수 있다.
+
+이 경우 Helm은 이전 성공 Release로 Rollback을 시도한다.
+
+하지만 **Timeout을 2초로 설정했다고 해서 반드시 Upgrade가 실패하는 것은 아니다.**
+
+리소스가 매우 빠르게 준비된다면 성공할 수도 있다.
+
+반대로 Timeout이 지나치게 짧으면 실패한 Upgrade를 복구하는 Rollback 작업도 정상적으로 완료되지 못할 수 있다.
+
+따라서 이 방법은 제한된 테스트 환경에서만 사용하는 것이 좋다.
+
+실제 운영에서는 애플리케이션의 시작 시간, Readiness Probe, 데이터베이스 연결 시간 등을 고려하여 Timeout을 설정해야 한다.
+
+---
+
+### 자동 Rollback 이후 Revision 확인하기
+
+Upgrade가 실패하고 자동 Rollback이 수행되었다면 Release History를 확인할 수 있다.
+
+```bash
+helm history my-release \
+  -n helm-lab
+```
+
+예를 들어 다음과 같은 변경 이력이 생성될 수 있다.
+
+```text
+REVISION   STATUS       DESCRIPTION
+1          superseded   Install complete
+2          superseded   Upgrade complete
+3          failed       Upgrade failed
+4          deployed     Rollback to 2
+```
+
+여기서는 Revision 3의 Upgrade가 실패했다.
+
+이후 이전에 성공했던 Revision 2로 Rollback되면서 Revision 4가 생성되었다.
+
+중요한 점은 실패한 Revision이 반드시 사라지는 것은 아니라는 사실이다.
+
+Helm은 실패한 배포 이력을 남기고 새로운 Revision으로 복구 작업을 기록할 수 있다.
+
+따라서 현재 배포된 Revision이 4라고 해서 네 번의 정상적인 배포가 이루어졌다고 판단해서는 안 된다.
+
+Revision은 성공한 배포뿐 아니라 실패와 Rollback을 포함한 변경 이력이다.
+
+실제 상태를 확인하려면 다음 명령어를 함께 사용해야 한다.
+
+```bash
+helm history my-release -n helm-lab
+```
+
+```bash
+helm status my-release -n helm-lab
+```
+
+```bash
+kubectl get deployments,pods -n helm-lab
+```
+
+이렇게 Helm과 Kubernetes 상태를 함께 확인하면 배포 실패와 복구 과정을 더 정확하게 추적할 수 있다.
+
+---
+
+### Helm Get이란?
+
+Helm은 설치된 Release에 대한 다양한 정보를 조회할 수 있도록 `helm get` 명령어를 제공한다.
+
+대표적인 명령어는 다음과 같다.
+
+| 명령어 | 기능 |
+|---|---|
+| `helm get manifest` | Release의 Kubernetes Manifest 조회 |
+| `helm get values` | Release에 적용된 Values 조회 |
+| `helm get notes` | Chart의 설치 후 안내 정보 조회 |
+| `helm get hooks` | Release Hook 정보 조회 |
+| `helm get metadata` | Release 메타데이터 조회 |
+| `helm get all` | Release 관련 주요 정보 조회 |
+
+이 중에서 가장 자주 활용하는 명령어는 `helm get manifest`와 `helm get values`이다.
+
+두 명령어는 비슷해 보이지만 조회하는 데이터가 다르다.
+
+---
+
+### helm get manifest
+
+`helm get manifest`는 해당 Release에 저장된 Kubernetes Manifest를 조회하는 명령어이다.
+
+기본 문법은 다음과 같다.
+
+```bash
+helm get manifest RELEASE_NAME
+```
+
+예를 들어 다음 명령어를 실행한다.
+
+```bash
+helm get manifest my-release \
+  -n helm-lab
+```
+
+이 명령어는 `my-release`를 배포할 때 사용된 Kubernetes Manifest를 출력한다.
+
+WordPress Chart라면 다음과 같은 리소스가 포함될 수 있다.
+
+```text
+WordPress Release Manifest
+├── Deployment
+├── StatefulSet
+├── Service
+├── ConfigMap
+├── Secret
+└── PersistentVolumeClaim
+```
+
+실제 Manifest는 Chart 버전과 Values에 따라 달라진다.
+
+또한 Helm Hook 등 일부 리소스는 별도의 명령어로 확인해야 할 수 있다.
+
+#### Manifest를 파일로 저장하기
+
+출력 결과가 너무 길다면 파일로 저장할 수 있다.
+
+```bash
+helm get manifest my-release \
+  -n helm-lab \
+  > my-release-manifest.yaml
+```
+
+이제 다음 명령어로 파일을 확인한다.
+
+```bash
+less my-release-manifest.yaml
+```
+
+특정 Kubernetes 리소스만 검색할 수도 있다.
+
+```bash
+grep -n "kind: Deployment" my-release-manifest.yaml
+```
+
+또는 yq를 활용하여 Deployment 정보만 추출할 수 있다.
+
+```bash
+yq '
+  select(.kind == "Deployment")
+' my-release-manifest.yaml
+```
+
+이렇게 하면 여러 Kubernetes 리소스가 포함된 Manifest에서 원하는 리소스만 확인할 수 있다.
+
+#### 특정 Revision의 Manifest 확인하기
+
+이전 Revision의 Manifest도 조회할 수 있다.
+
+```bash
+helm get manifest my-release \
+  -n helm-lab \
+  --revision 1
+```
+
+```bash
+helm get manifest my-release \
+  -n helm-lab \
+  --revision 2
+```
+
+이 기능을 활용하면 Revision별 Kubernetes 리소스 구성을 비교할 수 있다.
+
+다만 `helm get manifest`는 Helm Release에 저장된 Manifest를 조회한다.
+
+운영 중 `kubectl edit` 등의 명령어로 직접 변경한 현재 리소스 상태와는 다를 수 있다.
+
+실제 Kubernetes에 적용된 상태를 확인하려면 `kubectl get -o yaml`도 함께 사용해야 한다.
+
+---
+
+### helm get values
+
+Helm Chart는 다양한 설정값을 사용한다.
+
+예를 들어 다음과 같은 Values가 있다고 가정하자.
+
+```yaml
+replicaCount: 2
+
+image:
+  repository: nginx
+  tag: "1.27"
+
+service:
+  type: ClusterIP
+```
+
+이러한 Values는 Helm Template Rendering 과정에서 Kubernetes Manifest를 생성하는 데 사용된다.
+
+설치된 Release에 사용자가 어떤 값을 전달했는지 확인하려면 다음 명령어를 사용한다.
+
+```bash
+helm get values my-release \
+  -n helm-lab
+```
+
+예를 들어 사용자가 다음 설정만 전달했다고 가정하자.
+
+```yaml
+replicaCount: 2
+```
+
+그러면 `helm get values`는 사용자 지정 Values를 중심으로 출력한다.
+
+```yaml
+replicaCount: 2
+```
+
+여기서 중요한 사실이 있다.
+
+**`helm get values`는 기본적으로 Chart에 정의된 모든 기본값을 출력하는 명령어가 아니다.**
+
+사용자가 전달한 Values를 조회한다.
+
+Chart의 기본값까지 반영된 전체 설정을 확인하려면 `--all` 옵션을 사용해야 한다.
+
+```bash
+helm get values my-release \
+  -n helm-lab \
+  --all \
+  -o yaml
+```
+
+두 명령어의 차이를 정리하면 다음과 같다.
+
+| 명령어 | 조회 내용 |
+|---|---|
+| `helm get values` | 사용자 지정 Values |
+| `helm get values --all` | Chart 기본값과 사용자 설정을 반영한 계산된 Values |
+| `helm get values --revision 1` | Revision 1의 사용자 지정 Values |
+| `helm get values --revision 1 --all` | Revision 1의 전체 계산된 Values |
+
+이 기능을 이용하면 현재 Release가 어떤 설정을 사용하고 있는지 확인할 수 있다.
+
+---
+
+### Revision별 Values 비교하기
+
+Helm의 Revision은 Release 변경 이력을 나타낸다.
+
+예를 들어 다음과 같은 상황을 생각해보자.
+
+| Revision | 작업 | replicaCount |
+|---|---|---:|
+| 1 | 최초 설치 | 1 |
+| 2 | Upgrade | 2 |
+| 3 | 실패한 Upgrade | 3 |
+| 4 | Rollback | 2 |
+
+각 Revision에서 어떤 Values를 사용했는지 확인하려면 다음과 같이 작성한다.
+
+```bash
+helm get values my-release \
+  -n helm-lab \
+  --revision 2 \
+  --all \
+  -o yaml
+```
+
+Replica 수량만 확인하고 싶다면 yq를 사용할 수 있다.
+
+```bash
+helm get values my-release \
+  -n helm-lab \
+  --revision 2 \
+  --all \
+  -o yaml |
+  yq '.replicaCount'
+```
+
+출력 예시:
+
+```text
+2
+```
+
+Revision 3도 조회한다.
+
+```bash
+helm get values my-release \
+  -n helm-lab \
+  --revision 3 \
+  --all \
+  -o yaml |
+  yq '.replicaCount'
+```
+
+출력 예시:
+
+```text
+3
+```
+
+이렇게 하면 실패한 Revision에서 Replica 수량이 변경되었다는 사실을 확인할 수 있다.
+
+다만 값이 달라졌다는 사실만으로 해당 값이 장애의 직접적인 원인이라고 판단할 수는 없다.
+
+실제 장애 원인을 파악하려면 Kubernetes 이벤트, Pod 로그, Resource 설정, 외부 의존성 등을 함께 확인해야 한다.
+
+---
+
+### Helm Search란?
+
+Helm Chart는 직접 작성할 수도 있지만 이미 공개된 Chart를 사용할 수도 있다.
+
+예를 들어 다음과 같은 애플리케이션의 Chart가 제공된다.
+
+| 애플리케이션 | 목적 |
+|---|---|
+| WordPress | 웹사이트 및 콘텐츠 관리 |
+| MariaDB | 관계형 데이터베이스 |
+| PostgreSQL | 관계형 데이터베이스 |
+| Redis | 캐싱 및 데이터 저장 |
+| Prometheus | 메트릭 수집 |
+| Grafana | 모니터링 시각화 |
+| Nginx | 웹 서버 |
+
+이러한 Chart를 검색하기 위해 Helm은 `helm search` 명령어를 제공한다.
+
+대표적인 검색 방식은 다음 두 가지이다.
+
+```bash
+helm search hub
+```
+
+```bash
+helm search repo
+```
+
+두 명령어는 검색 대상이 다르다.
+
+---
+
+### helm search hub
+
+`helm search hub`는 Artifact Hub 또는 지정된 Hub에서 Chart를 검색하는 명령어이다.
+
+Artifact Hub는 여러 저장소에 공개된 Helm Chart를 검색할 수 있도록 지원하는 서비스이다.
+
+예를 들어 다음 명령어를 실행한다.
+
+```bash
+helm search hub wordpress
+```
+
+이 명령어는 Artifact Hub에서 WordPress와 관련된 Chart를 검색한다.
+
+검색 결과에는 서로 다른 제공자가 관리하는 WordPress Chart가 포함될 수 있다.
+
+일반적으로 Chart 이름과 버전, 설명 등의 정보를 확인할 수 있다.
+
+Repository URL까지 확인하려면 다음 옵션을 사용할 수 있다.
+
+```bash
+helm search hub wordpress --list-repo-url
+```
+
+이 옵션은 Chart를 제공하는 Repository 주소를 확인할 때 유용하다.
+
+다만 Artifact Hub는 Chart 검색을 위한 카탈로그 역할을 한다.
+
+실제 Chart 파일은 Chart Repository 또는 OCI Registry에서 제공한다.
+
+따라서 검색 결과에 나타난 Chart가 현재 설치 가능한지, 실제 컨테이너 이미지까지 다운로드할 수 있는지는 별도로 확인해야 한다.
+
+---
+
+### helm search repo
+
+`helm search repo`는 로컬에 등록된 Chart Repository를 검색한다.
+
+먼저 등록된 Repository를 조회한다.
+
+```bash
+helm repo list
+```
+
+예를 들어 다음 Repository가 등록되어 있다고 가정하자.
+
+```text
+NAME      URL
+bitnami   https://charts.bitnami.com/bitnami
+```
+
+이 상태에서 다음 명령어를 실행한다.
+
+```bash
+helm search repo wordpress
+```
+
+Helm은 로컬에 등록된 Repository의 인덱스 정보를 이용하여 WordPress Chart를 검색한다.
+
+특정 Repository를 지정하여 검색할 수도 있다.
+
+```bash
+helm search repo bitnami/wordpress
+```
+
+MariaDB를 검색하려면 다음과 같이 작성한다.
+
+```bash
+helm search repo bitnami/mariadb
+```
+
+Chart의 여러 버전을 확인할 수도 있다.
+
+```bash
+helm search repo bitnami/wordpress --versions
+```
+
+두 검색 방식을 비교하면 다음과 같다.
+
+| 항목 | `helm search hub` | `helm search repo` |
+|---|---|---|
+| 검색 대상 | Artifact Hub 또는 지정 Hub | 로컬에 등록된 Repository |
+| Repository 등록 | 필요하지 않음 | 일반적으로 필요 |
+| 검색 범위 | 여러 제공자의 Chart | 등록된 Repository |
+| 검색 정보 | Hub의 패키지 메타데이터 | 로컬 Repository 인덱스 |
+| 주요 목적 | 새로운 Chart 탐색 | 등록된 Chart 검색 및 버전 확인 |
+
+새로운 오픈소스 Chart를 찾을 때는 `helm search hub`가 유용하다.
+
+반면 이미 등록한 Repository에서 Chart를 검색하거나 특정 버전을 확인할 때는 `helm search repo`를 사용할 수 있다.
+
+참고로 OCI Registry의 Chart는 전통적인 HTTP Repository와 검색 방식이 다를 수 있다.
+
+OCI Chart는 Registry 주소를 이용해 직접 참조하거나 별도의 카탈로그에서 확인하는 방식으로 사용할 수 있다.
+
+---
+
+### Helm Status란?
+
+`helm status`는 특정 Release의 현재 상태를 확인하는 명령어이다.
+
+기본 문법은 다음과 같다.
+
+```bash
+helm status RELEASE_NAME
+```
+
+예를 들어 다음과 같이 실행한다.
+
+```bash
+helm status my-release \
+  -n helm-lab
+```
+
+출력 예시:
+
+```text
+NAME: my-release
+LAST DEPLOYED: <deployment-time>
+NAMESPACE: helm-lab
+STATUS: deployed
+REVISION: 2
+```
+
+실제 출력에는 Chart가 제공하는 설치 후 안내 정보가 추가될 수 있다.
+
+대표적인 조회 항목은 다음과 같다.
+
+| 항목 | 의미 |
+|---|---|
+| NAME | Release 이름 |
+| LAST DEPLOYED | 마지막 배포 시각 |
+| NAMESPACE | Release가 속한 Namespace |
+| STATUS | 현재 Helm Release 상태 |
+| REVISION | 현재 Revision |
+| NOTES | Chart의 설치 후 안내 정보 |
+
+특히 WordPress Chart처럼 설치 이후 접속 주소와 관리자 계정 확인 방법을 제공하는 Chart에서는 `helm status`가 유용하다.
+
+Chart는 `templates/NOTES.txt`를 통해 사용자에게 설치 후 안내 메시지를 제공할 수 있다.
+
+이러한 안내 메시지만 확인하려면 다음 명령어를 사용할 수 있다.
+
+```bash
+helm get notes my-release \
+  -n helm-lab
+```
+
+여기서 `helm status`는 Helm Release의 상태를 확인하는 명령어이다.
+
+Kubernetes Pod가 실제로 Ready 상태인지 확인하려면 다음 명령어를 함께 사용해야 한다.
+
+```bash
+kubectl get pods -n helm-lab
+```
+
+Helm Release가 `deployed` 상태여도 Pod가 `CrashLoopBackOff`나 `ImagePullBackOff` 상태일 수 있다.
+
+따라서 Helm 상태와 Kubernetes 실행 상태를 구분하는 것이 중요하다.
+
+---
+
+### Helm Create란?
+
+Helm은 이미 만들어진 Chart를 설치하는 것뿐 아니라 사용자가 직접 Chart를 생성할 수 있도록 지원한다.
+
+이때 사용하는 명령어가 `helm create`이다.
+
+기본 문법은 다음과 같다.
+
+```bash
+helm create CHART_NAME
+```
+
+예를 들어 다음 명령어를 실행한다.
+
+```bash
+helm create my-own-chart
+```
+
+Helm은 `my-own-chart`라는 디렉터리를 생성한다.
+
+이 디렉터리에는 Helm Chart를 만들기 위한 기본 파일과 Template이 포함된다.
+
+대표적인 구조는 다음과 같다.
+
+```text
+my-own-chart/
+├── .helmignore
+├── Chart.yaml
+├── values.yaml
+├── charts/
+└── templates/
+    ├── deployment.yaml
+    ├── service.yaml
+    ├── ingress.yaml
+    ├── serviceaccount.yaml
+    ├── _helpers.tpl
+    ├── NOTES.txt
+    └── tests/
+```
+
+실제 생성되는 파일은 Helm 버전에 따라 달라질 수 있다.
+
+각 파일의 역할을 살펴보자.
+
+| 파일 | 역할 |
+|---|---|
+| `Chart.yaml` | Chart 이름, 버전, 설명 등의 메타데이터 |
+| `values.yaml` | Template에서 사용하는 기본 설정값 |
+| `templates/` | Kubernetes Manifest를 생성하기 위한 Template |
+| `charts/` | 의존 Chart 저장 |
+| `.helmignore` | Chart 패키징에서 제외할 파일 지정 |
+| `_helpers.tpl` | Chart Template에서 재사용할 함수 정의 |
+| `NOTES.txt` | 설치 후 사용자에게 제공할 안내 정보 |
+| `tests/` | Chart 테스트를 위한 리소스 정의 |
+
+Helm Create는 완성된 운영용 Chart를 자동으로 생성하는 기능은 아니다.
+
+애플리케이션에 맞게 수정할 수 있는 기본 구조를 생성한다.
+
+따라서 사용자는 자신의 애플리케이션 요구사항에 따라 Template과 Values를 수정해야 한다.
+
+---
+
+### Helm Chart의 Chart.yaml 이해하기
+
+`helm create`로 생성된 Chart에는 `Chart.yaml` 파일이 존재한다.
+
+이 파일은 Chart의 메타데이터를 정의한다.
+
+예를 들어 다음과 같은 내용을 가질 수 있다.
+
+```yaml
+apiVersion: v2
+name: my-own-chart
+description: A Helm chart for Kubernetes
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+```
+
+위 YAML은 Helm 3에서 사용하는 Chart API v2 형식의 예시이다.
+
+Helm 4에서는 Chart API v3도 지원하므로 실제 생성되는 파일의 `apiVersion`은 설치된 Helm 버전과 생성 옵션에 따라 달라질 수 있다.
+
+각 필드의 의미는 다음과 같다.
+
+| 필드 | 의미 |
+|---|---|
+| `apiVersion` | Chart API 버전 |
+| `name` | Chart 이름 |
+| `description` | Chart 설명 |
+| `type` | Chart 유형 |
+| `version` | Chart 패키지 버전 |
+| `appVersion` | 애플리케이션 버전 메타데이터 |
+
+여기서 중요한 필드는 `version`이다.
+
+Helm은 Chart를 패키징할 때 이 값을 파일 이름에 사용한다.
+
+예를 들어 Chart 이름이 `my-own-chart`이고 버전이 `0.1.0`이라면 다음과 같은 파일이 생성된다.
+
+```text
+my-own-chart-0.1.0.tgz
+```
+
+이러한 구조를 통해 Helm은 Chart의 버전을 구분하고 관리할 수 있다.
+
+---
+
+### Helm Values와 Template의 관계
+
+Helm Chart의 핵심은 Values와 Template의 조합이다.
+
+예를 들어 다음과 같은 Values 파일을 작성했다고 가정하자.
+
+**values.yaml**
+
+```yaml
+replicaCount: 2
+
+image:
+  repository: nginx
+  tag: "1.27"
+
+service:
+  type: ClusterIP
+  port: 80
+```
+
+이제 Deployment Template에서 해당 값을 사용할 수 있다.
+
+**templates/deployment.yaml의 주요 부분**
+
+```yaml
+spec:
+  replicas: {{ .Values.replicaCount }}
+
+  template:
+    spec:
+      containers:
+        - name: nginx
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+```
+
+이 코드는 Helm Template 문법을 사용한다.
+
+`.Values.replicaCount`는 `values.yaml`에 정의한 Replica 수량을 참조한다.
+
+`.Values.image.repository`는 컨테이너 이미지 Repository를 참조한다.
+
+`.Values.image.tag`는 이미지 태그를 참조한다.
+
+Helm이 Template을 렌더링하면 다음과 같은 Kubernetes Manifest가 생성된다.
+
+```yaml
+spec:
+  replicas: 2
+
+  template:
+    spec:
+      containers:
+        - name: nginx
+          image: "nginx:1.27"
+```
+
+이러한 과정을 Template Rendering이라고 한다.
+
+```mermaid
+flowchart TD
+    A["values.yaml"] --> B["Helm Template Engine"]
+
+    C["templates/deployment.yaml"] --> B
+
+    B --> D["Rendered Deployment"]
+
+    D --> E["replicas: 2"]
+    D --> F["image: nginx:1.27"]
+```
+
+이처럼 Helm Chart는 설정과 Kubernetes 리소스 구조를 분리할 수 있도록 지원한다.
+
+따라서 동일한 Chart를 개발 환경과 운영 환경에서 재사용하면서 각 환경에 맞는 Values를 적용할 수 있다.
+
+---
+
+### Helm Create 이후 Chart 검사하기
+
+Chart를 생성했다면 실제로 설치하기 전에 기본적인 검사를 수행하는 것이 좋다.
+
+Helm은 `helm lint` 명령어를 제공한다.
+
+```bash
+helm lint ./my-own-chart
+```
+
+정상적으로 검사되면 다음과 유사한 결과가 출력된다.
+
+```text
+1 chart(s) linted, 0 chart(s) failed
+```
+
+`helm lint`는 Chart의 기본적인 구조와 Template 관련 문제를 확인하는 데 사용한다.
+
+하지만 모든 Kubernetes 실행 오류를 검출하는 것은 아니다.
+
+따라서 최종 Manifest도 확인해야 한다.
+
+```bash
+helm template happy-dogs ./my-own-chart
+```
+
+이 명령어는 `happy-dogs`라는 Release 이름을 사용한다고 가정하고 Chart Template을 렌더링한다.
+
+실제 Kubernetes 클러스터에 리소스를 생성하지는 않는다.
+
+이렇게 하면 Chart가 어떤 Kubernetes Manifest로 변환되는지 확인할 수 있다.
+
+---
+
+### Helm Package란?
+
+`helm create`를 사용하면 Chart가 디렉터리 형태로 생성된다.
+
+하지만 Helm Chart를 다른 환경에 전달하거나 Repository에 업로드하려면 패키지 형태로 만드는 것이 편리하다.
+
+이때 사용하는 명령어가 `helm package`이다.
+
+기본 문법은 다음과 같다.
+
+```bash
+helm package CHART_DIRECTORY
+```
+
+앞에서 생성한 Chart를 패키징해보자.
+
+```bash
+helm package ./my-own-chart
+```
+
+Helm은 Chart의 `Chart.yaml`에 정의된 이름과 버전을 확인한다.
+
+예를 들어 다음과 같은 정보가 있다면,
+
+```yaml
+name: my-own-chart
+version: 0.1.0
+```
+
+다음 패키지를 생성한다.
+
+```text
+my-own-chart-0.1.0.tgz
+```
+
+출력 예시:
+
+```text
+Successfully packaged chart and saved it to:
+my-own-chart-0.1.0.tgz
+```
+
+실제 경로와 버전은 Chart의 설정에 따라 달라진다.
+
+이 `.tgz` 파일에는 Chart의 주요 구성 파일들이 포함된다.
+
+```text
+my-own-chart-0.1.0.tgz
+│
+└── my-own-chart/
+    ├── Chart.yaml
+    ├── values.yaml
+    ├── templates/
+    └── charts/
+```
+
+패키징 과정에서는 `.helmignore`에 지정된 파일들이 제외될 수 있다.
+
+따라서 Chart를 패키징하기 전에 불필요한 파일이나 민감한 정보가 포함되지 않았는지 확인하는 것이 좋다.
+
+---
+
+### 패키징한 Chart 설치하기
+
+Helm은 디렉터리뿐 아니라 `.tgz` 형태의 Chart 패키지도 설치할 수 있다.
+
+예를 들어 다음 패키지가 있다고 가정하자.
+
+```text
+my-own-chart-0.1.0.tgz
+```
+
+이 패키지를 설치하려면 다음과 같이 작성한다.
+
+```bash
+helm install happy-dogs ./my-own-chart-0.1.0.tgz \
+  -n helm-lab \
+  --create-namespace
+```
+
+이 명령어에서 `happy-dogs`는 Release 이름이다.
+
+`my-own-chart-0.1.0.tgz`는 설치에 사용할 Chart 패키지이다.
+
+즉 Chart 이름과 Release 이름은 다르다.
+
+설치 이후 Release를 확인한다.
+
+```bash
+helm list -n helm-lab
+```
+
+출력 예시:
+
+```text
+NAME         NAMESPACE   REVISION   STATUS
+happy-dogs   helm-lab    1          deployed
+```
+
+Kubernetes 리소스도 확인한다.
+
+```bash
+kubectl get deployments,pods,services \
+  -n helm-lab
+```
+
+Chart의 Template과 Values가 정상적으로 구성되어 있고 이미지 다운로드에 문제가 없다면 관련 Kubernetes 리소스가 실행될 수 있다.
+
+이처럼 Helm은 Chart를 로컬 디렉터리 또는 패키지 파일 형태로 설치할 수 있다.
+
+---
+
+### Helm Chart 패키징과 배포 구조
+
+Chart를 생성하고 배포하는 전체 과정은 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["helm create"] --> B["Chart Directory 생성"]
+
+    B --> C["Chart.yaml 작성"]
+    B --> D["values.yaml 작성"]
+    B --> E["templates 작성"]
+
+    C --> F["helm lint"]
+    D --> F
+    E --> F
+
+    F --> G["helm template"]
+
+    G --> H["helm package"]
+
+    H --> I["my-own-chart-0.1.0.tgz"]
+
+    I --> J["helm install"]
+
+    J --> K["Kubernetes Resources"]
+```
+
+실무에서는 생성한 Chart를 Git Repository에서 관리하고, CI/CD 파이프라인에서 검사한 다음 패키징할 수 있다.
+
+또한 패키지를 Chart Repository나 OCI Registry에 업로드하여 여러 환경에서 재사용할 수도 있다.
+
+이러한 방식은 애플리케이션 배포 구성을 버전별로 관리하는 데 유용하다.
+
+---
+
+### Helm Plugin이란?
+
+Helm은 기본 명령어 외에도 플러그인을 통해 기능을 확장할 수 있다.
+
+플러그인은 Helm 프로젝트 외부에서 개발된 기능을 Helm CLI 명령어 형태로 사용할 수 있도록 지원한다.
+
+예를 들어 Helm Diff 플러그인을 설치하면 다음 명령어를 사용할 수 있다.
+
+```bash
+helm diff
+```
+
+Helm Secrets 플러그인을 설치하면 다음과 같은 명령어를 사용할 수 있다.
+
+```bash
+helm secrets
+```
+
+이처럼 플러그인은 Helm의 기본 명령 체계를 확장하는 역할을 한다.
+
+대표적으로 다음과 같은 플러그인이 있다.
+
+| 플러그인 | 목적 |
+|---|---|
+| Helm Diff | Release 변경 사항 비교 |
+| Helm Secrets | 암호화된 Values 관리 |
+| Helm Push 관련 도구 | Chart 패키지 배포 및 저장소 연동 |
+| 다양한 운영 확장 플러그인 | 특정 환경의 배포 및 관리 기능 확장 |
+
+플러그인의 지원 버전과 설치 방식은 프로젝트마다 다르다.
+
+특히 Helm 4에서는 플러그인 패키징과 검증 방식이 변경되었으므로 호환성을 확인해야 한다.
+
+---
+
+### Helm Plugin 명령어
+
+설치된 플러그인을 확인하려면 다음 명령어를 사용한다.
+
+```bash
+helm plugin list
+```
+
+출력 예시:
+
+```text
+NAME      VERSION   DESCRIPTION
+diff      ...       Preview helm upgrade changes
+secrets   ...       Secrets management
+```
+
+설치한 플러그인에 따라 목록은 달라진다.
+
+주요 플러그인 관리 명령어는 다음과 같다.
+
+| 명령어 | 기능 |
+|---|---|
+| `helm plugin install` | 플러그인 설치 |
+| `helm plugin list` | 설치된 플러그인 조회 |
+| `helm plugin update` | 플러그인 업데이트 |
+| `helm plugin uninstall` | 플러그인 삭제 |
+
+예를 들어 Helm Diff 플러그인을 제거하려면 다음과 같이 실행한다.
+
+```bash
+helm plugin uninstall diff
+```
+
+플러그인 설치는 외부 프로그램을 실행할 수 있는 기능을 추가하는 작업이다.
+
+따라서 신뢰할 수 있는 프로젝트인지 확인하고, 플러그인의 버전과 배포 파일의 출처를 검증하는 것이 좋다.
+
+---
+
+### Helm Diff란?
+
+Helm Diff는 Kubernetes에 배포된 Release와 새롭게 적용할 Chart 또는 Values의 차이를 비교하는 플러그인이다.
+
+Helm Upgrade를 실행하면 Kubernetes 리소스가 실제로 변경된다.
+
+하지만 운영 환경에서는 변경 사항을 적용하기 전에 어떤 리소스가 수정될지 확인하는 것이 중요하다.
+
+예를 들어 다음과 같은 기존 설정이 있다고 가정하자.
+
+```yaml
+replicaCount: 2
+```
+
+이제 Replica 수량을 3으로 변경하려고 한다.
+
+```yaml
+replicaCount: 3
+```
+
+일반적인 Helm Upgrade를 실행하면 다음과 같다.
+
+```bash
+helm upgrade happy-dogs ./my-own-chart \
+  -n helm-lab \
+  --set replicaCount=3
+```
+
+이 명령어는 Kubernetes 리소스를 실제로 변경한다.
+
+반면 Helm Diff를 사용하면 변경될 내용을 먼저 확인할 수 있다.
+
+```bash
+helm diff upgrade happy-dogs ./my-own-chart \
+  -n helm-lab \
+  --set replicaCount=3
+```
+
+이 명령어는 현재 Release의 Manifest와 새로운 설정으로 렌더링한 Manifest를 비교한다.
+
+실제 Upgrade를 수행하지 않는다.
+
+---
+
+### Helm Diff 설치하기
+
+Helm 3.18 이상에서는 호환되는 Helm Diff 버전을 다음과 같이 설치할 수 있다.
+
+```bash
+helm plugin install https://github.com/databus23/helm-diff
+```
+
+다만 Helm 4에서는 플러그인 서명 검증 방식이 변경되었다.
+
+Helm Diff 프로젝트는 Helm 4에서 서명된 패키지를 설치하는 방법을 제공한다.
+
+먼저 배포자의 공개키를 가져온다.
+
+```bash
+curl -fsSL \
+  https://github.com/databus23.gpg \
+  -o helm-diff-public-key.asc
+```
+
+공개키를 가져오기 전에 공식적으로 게시된 Fingerprint와 일치하는지 확인해야 한다.
+
+```bash
+gpg --show-keys --with-fingerprint helm-diff-public-key.asc
+```
+
+공식 프로젝트에서 게시한 Fingerprint를 확인한 뒤 신뢰할 수 있는 키를 가져온다.
+
+```bash
+gpg --import helm-diff-public-key.asc
+```
+
+운영체제와 아키텍처를 확인한다.
+
+```bash
+OS_NAME=$(uname -s | tr '[:upper:]' '[:lower:]' | sed 's/darwin/macos/')
+
+ARCH=$(uname -m | sed \
+  -e 's/x86_64/amd64/' \
+  -e 's/aarch64/arm64/')
+```
+
+Helm 4에서는 공식 릴리스 패키지를 이용하여 설치할 수 있다.
+
+```bash
+helm plugin install \
+  "https://github.com/databus23/helm-diff/releases/latest/download/helm-diff-${OS_NAME}-${ARCH}.tgz"
+```
+
+정상적으로 설치되었다면 다음 명령어를 실행할 수 있다.
+
+```bash
+helm diff version
+```
+
+또는 다음 명령어로 사용 가능한 기능을 확인한다.
+
+```bash
+helm diff --help
+```
+
+실제 운영 환경에서는 최신 버전을 자동으로 사용하는 방식보다 검증된 플러그인 버전을 명시적으로 설치하는 방식이 재현성 측면에서 유리하다.
+
+---
+
+### Helm Diff Revision
+
+Helm Diff는 이미 생성된 두 Revision을 비교할 수 있다.
+
+기본 문법은 다음과 같다.
+
+```bash
+helm diff revision RELEASE_NAME REVISION1 REVISION2
+```
+
+예를 들어 다음 명령어를 실행한다.
+
+```bash
+helm diff revision happy-dogs 1 2 \
+  -n helm-lab
+```
+
+이 명령어는 Revision 1과 Revision 2의 Manifest를 비교한다.
+
+예를 들어 다음과 같은 차이가 있다고 가정하자.
+
+**Revision 1**
+
+```yaml
+spec:
+  replicas: 1
+```
+
+**Revision 2**
+
+```yaml
+spec:
+  replicas: 2
+```
+
+Helm Diff는 다음과 유사한 결과를 출력할 수 있다.
+
+```diff
+ spec:
+-  replicas: 1
++  replicas: 2
+```
+
+여기서 `-`는 이전 Revision에 존재하던 값을 나타낸다.
+
+`+`는 새로운 Revision에 적용된 값을 나타낸다.
+
+따라서 Replica 수량이 1에서 2로 변경되었음을 확인할 수 있다.
+
+이 기능은 Upgrade 이후 어떤 Kubernetes 설정이 변경되었는지 추적할 때 유용하다.
+
+---
+
+### Helm Diff Upgrade
+
+`helm diff revision`은 이미 저장된 두 Revision을 비교한다.
+
+반면 `helm diff upgrade`는 실제 Upgrade를 실행하기 전에 변경 사항을 확인한다.
+
+기본 문법은 다음과 같다.
+
+```bash
+helm diff upgrade RELEASE_NAME CHART [FLAGS]
+```
+
+예를 들어 현재 Replica 수량이 2개라고 가정하자.
+
+다음 명령어를 실행한다.
+
+```bash
+helm diff upgrade happy-dogs ./my-own-chart \
+  -n helm-lab \
+  --set replicaCount=3
+```
+
+이 명령어는 현재 Manifest와 새로운 설정을 적용한 Manifest를 비교한다.
+
+출력 예시:
+
+```diff
+ spec:
+-  replicas: 2
++  replicas: 3
+```
+
+이 결과를 통해 Upgrade를 수행하면 Replica 수량이 2에서 3으로 변경된다는 사실을 미리 확인할 수 있다.
+
+다만 Helm Diff가 모든 실제 실행 결과를 보장하는 것은 아니다.
+
+예를 들어 Manifest가 정상적으로 생성되더라도 컨테이너 이미지 다운로드나 애플리케이션 실행 단계에서 문제가 발생할 수 있다.
+
+따라서 Helm Diff는 배포 전 변경 사항을 검토하기 위한 기능으로 이해해야 한다.
+
+---
+
+### Helm Diff Rollback
+
+Helm Diff는 Rollback을 수행하기 전에도 변경 사항을 확인할 수 있다.
+
+기본 문법은 다음과 같다.
+
+```bash
+helm diff rollback RELEASE_NAME REVISION
+```
+
+예를 들어 현재 Revision이 2이고 Revision 1로 되돌리려고 한다고 가정하자.
+
+```bash
+helm diff rollback happy-dogs 1 \
+  -n helm-lab
+```
+
+이 명령어는 현재 배포된 Release와 Revision 1의 Manifest를 비교한다.
+
+현재 Replica 수량이 2이고 Revision 1의 Replica 수량이 1이었다면 다음과 같은 결과를 확인할 수 있다.
+
+```diff
+ spec:
+-  replicas: 2
++  replicas: 1
+```
+
+이렇게 Rollback을 실제로 수행하기 전에 어떤 변경이 발생할지 확인할 수 있다.
+
+세 가지 Helm Diff 명령어의 차이는 다음과 같다.
+
+| 명령어 | 비교 대상 | 주요 목적 |
+|---|---|---|
+| `helm diff revision` | 저장된 두 Revision | 과거 변경 이력 분석 |
+| `helm diff upgrade` | 현재 Release와 새로운 Chart/Values | Upgrade 전 변경 사항 확인 |
+| `helm diff rollback` | 현재 Release와 Rollback 대상 Revision | Rollback 전 변경 사항 확인 |
+
+실무에서는 이러한 기능을 배포 승인 과정에 포함할 수 있다.
+
+예를 들어 CI/CD 파이프라인에서 Helm Diff 결과를 생성하고, 실제 변경될 리소스를 검토한 후 배포하는 방식이다.
+
+---
+
+### Helm Secrets란?
+
+Helm Chart는 Values 파일을 사용하여 애플리케이션 설정을 관리한다.
+
+하지만 모든 설정을 평문으로 저장하는 것은 적절하지 않다.
+
+예를 들어 다음과 같은 값들이 존재할 수 있다.
+
+```yaml
+mariadb:
+  auth:
+    rootPassword: "example-root-password"
+    password: "example-user-password"
+
+wordpressPassword: "example-wordpress-password"
+```
+
+이러한 파일이 Git Repository에 그대로 저장된다면 Repository 접근 권한을 가진 사용자가 비밀번호를 확인할 수 있다.
+
+또한 실수로 외부 Repository에 Push하거나 로그에 출력하는 경우 민감한 정보가 노출될 수 있다.
+
+이를 방지하기 위해 Helm Secrets를 사용할 수 있다.
+
+Helm Secrets는 SOPS 등의 암호화 도구와 연동하여 **암호화된 Helm Values 파일을 관리하고, 배포 시 필요한 값을 복호화하여 Helm에 전달하는 플러그인**이다.
+
+전체 구조는 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["평문 Values 파일"] --> B["SOPS 암호화"]
+
+    B --> C["암호화된 secrets.yaml"]
+
+    C --> D["Git Repository"]
+
+    D --> E["Helm Secrets"]
+
+    E --> F["복호화 키 접근"]
+
+    F --> G["배포 시 복호화"]
+
+    G --> H["Helm Install / Upgrade"]
+
+    H --> I["Kubernetes API Server"]
+
+    I --> J["Kubernetes Secret"]
+```
+
+여기서 중요한 점은 Helm Secrets 자체가 모든 암호화 기능을 직접 구현하는 것이 아니라는 사실이다.
+
+Helm Secrets는 SOPS와 같은 암호화 도구를 활용하여 Helm과 연결하는 역할을 한다.
+
+---
+
+### Kubernetes Secret과 Helm Secrets의 차이
+
+두 기능은 이름이 비슷하지만 목적이 다르다.
+
+Kubernetes Secret은 Kubernetes 리소스이다.
+
+Helm Secrets는 Helm Values 파일의 암호화와 복호화를 지원하는 플러그인이다.
+
+| 구분 | Kubernetes Secret | Helm Secrets |
+|---|---|---|
+| 종류 | Kubernetes API 리소스 | Helm 플러그인 |
+| 목적 | 클러스터에서 민감한 데이터 관리 | 배포 설정 파일의 민감한 값 보호 |
+| 데이터 저장 | Kubernetes API 및 저장소 | 암호화된 파일 또는 외부 Secret Backend |
+| 암호화 | 클러스터 저장 시 암호화 설정 가능 | SOPS 등의 도구 활용 |
+| 사용 시점 | 애플리케이션 실행 | 배포 전 설정 처리 |
+| 대표 도구 | kubectl | Helm Secrets, SOPS |
+
+Kubernetes Secret의 `data` 필드는 Base64 인코딩 형태로 표현된다.
+
+하지만 Base64는 암호화가 아니다.
+
+따라서 Base64로 저장된 값은 쉽게 디코딩할 수 있다.
+
+반면 SOPS는 실제 암호화 알고리즘을 사용하여 값을 보호한다.
+
+이러한 차이를 이해해야 한다.
+
+---
+
+### Helm Secrets를 사용하기 위한 구성 요소
+
+Helm Secrets를 사용하려면 다음과 같은 도구가 필요하다.
+
+| 도구 | 역할 |
+|---|---|
+| Helm CLI | Kubernetes Chart 설치 및 관리 |
+| Helm Secrets | 암호화된 Values 파일과 Helm 연결 |
+| SOPS | Values 파일 암호화 및 복호화 |
+| GPG 또는 age | 암호화 키 관리 |
+| Kubernetes | 애플리케이션 실행 환경 |
+
+SOPS는 GPG, age, AWS KMS, Google Cloud KMS, Azure Key Vault 등 여러 키 관리 방식을 지원한다.
+
+여기서는 GPG를 사용하는 방법을 살펴본다.
+
+GPG는 공개키와 개인키를 이용한 암호화 및 서명 기능을 제공한다.
+
+일반적으로 공개키는 데이터를 암호화하는 데 사용하고, 개인키는 복호화에 필요한 역할을 수행한다.
+
+SOPS는 이러한 키 관리 기능을 이용하여 파일의 데이터를 암호화한다.
+
+실제 운영에서는 키를 안전하게 보관하고 접근 권한을 관리하는 것이 중요하다.
+
+---
+
+### SOPS 설치하기
+
+macOS에서는 Homebrew를 사용하여 SOPS와 GPG를 설치할 수 있다.
+
+```bash
+brew install sops gnupg
+```
+
+설치 후 SOPS 버전을 확인한다.
+
+```bash
+sops --version
+```
+
+GPG 버전도 확인한다.
+
+```bash
+gpg --version
+```
+
+정상적으로 설치되었다면 각 도구의 버전 정보가 출력된다.
+
+Linux 환경에서는 운영체제에서 제공하는 패키지 관리자나 공식 배포 바이너리를 이용할 수 있다.
+
+다만 SOPS와 GPG는 별도 도구이므로 둘 다 설치되어 있는지 확인해야 한다.
+
+---
+
+### GPG 키 생성하기
+
+SOPS를 이용해 GPG 기반으로 파일을 암호화하려면 사용할 키가 필요하다.
+
+GPG 키를 생성하려면 다음 명령어를 실행한다.
+
+```bash
+gpg --full-generate-key
+```
+
+이 명령어는 대화형으로 키 생성 과정을 진행한다.
+
+일반적으로 다음 정보를 지정하게 된다.
+
+| 항목 | 의미 |
+|---|---|
+| Key Type | 생성할 키의 유형 |
+| Key Size 또는 Curve | 암호화 알고리즘에 따른 키 설정 |
+| Expiration | 키 만료 기간 |
+| Name | 키 소유자 식별 정보 |
+| Email | 키 소유자 식별 정보 |
+| Passphrase | 개인키 보호를 위한 암호 |
+
+키 생성이 완료되었다면 다음 명령어로 확인한다.
+
+```bash
+gpg --list-keys
+```
+
+개인키 목록도 확인할 수 있다.
+
+```bash
+gpg --list-secret-keys
+```
+
+생성한 키의 Fingerprint를 확인하려면 다음과 같이 실행한다.
+
+```bash
+gpg --fingerprint
+```
+
+출력 예시:
+
+```text
+pub   rsa4096 2026-12-01 [SC]
+      1234 5678 90AB CDEF 1234  5678 90AB CDEF 1234 5678
+uid           Example User <example@example.com>
+```
+
+위 Fingerprint는 형식을 설명하기 위한 예시이다.
+
+실제로 사용할 때는 자신의 GPG 키에 해당하는 Fingerprint를 확인해야 한다.
+
+운영 환경에서는 개인키에 Passphrase를 설정하고 안전하게 관리해야 한다.
+
+개인키를 분실하면 해당 키로만 복호화할 수 있는 파일에 접근하지 못할 수 있다.
+
+따라서 키 백업과 복구 정책도 함께 마련하는 것이 좋다.
+
+---
+
+### SOPS 설정 파일 작성하기
+
+SOPS는 `.sops.yaml` 파일을 이용하여 암호화 규칙을 정의할 수 있다.
+
+예를 들어 다음과 같은 프로젝트 구조가 있다고 가정하자.
+
+```text
+helm-project/
+├── .sops.yaml
+├── values.yaml
+├── secrets.yaml
+└── my-own-chart/
+```
+
+여기서 `secrets.yaml`은 민감한 설정값을 저장하는 파일이다.
+
+`.sops.yaml`에서는 어떤 키를 사용하여 파일을 암호화할지 지정한다.
+
+```yaml
+creation_rules:
+  - path_regex: 'secrets\.yaml$'
+    pgp: 'YOUR_GPG_FINGERPRINT'
+```
+
+`YOUR_GPG_FINGERPRINT`에는 실제 GPG 키의 Fingerprint를 입력한다.
+
+각 설정의 의미는 다음과 같다.
+
+| 설정 | 의미 |
+|---|---|
+| `creation_rules` | 암호화 규칙 목록 |
+| `path_regex` | 암호화 규칙을 적용할 파일 경로 패턴 |
+| `pgp` | 암호화에 사용할 GPG 공개키 Fingerprint |
+
+이 설정은 `secrets.yaml`에 해당하는 파일을 암호화할 때 지정한 GPG 키를 사용하도록 하는 예시이다.
+
+SOPS는 이 설정을 기반으로 암호화에 필요한 키 정보를 결정한다.
+
+`.sops.yaml`에는 일반적으로 공개키의 Fingerprint를 저장한다.
+
+개인키 자체를 저장해서는 안 된다.
+
+---
+
+### Secret Values 파일 작성하기
+
+이제 WordPress와 MariaDB에서 사용할 민감한 값을 작성해보자.
+
+**secrets.yaml**
+
+```yaml
+mariadb:
+  auth:
+    rootPassword: "change-this-root-password"
+    password: "change-this-user-password"
+
+wordpressPassword: "change-this-wordpress-password"
+```
+
+이 YAML은 Bitnami WordPress Chart에서 사용하는 주요 인증 관련 Values의 구조를 나타낸다.
+
+실제 설정 가능한 Key는 Chart 버전에 따라 확인해야 한다.
+
+여기서 `rootPassword`는 MariaDB의 root 계정 비밀번호를 의미한다.
+
+`password`는 WordPress가 데이터베이스에 접속할 때 사용하는 계정의 비밀번호이다.
+
+`wordpressPassword`는 WordPress 관리자 계정 비밀번호를 의미한다.
+
+위 값들은 구조를 설명하기 위한 예시이며 실제 서비스에서는 충분히 강한 비밀번호를 사용해야 한다.
+
+또한 이 파일은 아직 평문 상태이다.
+
+따라서 Git에 저장하기 전에 암호화해야 한다.
+
+---
+
+### SOPS로 Values 파일 암호화하기
+
+작성한 `secrets.yaml`을 암호화하려면 다음 명령어를 사용할 수 있다.
+
+```bash
+sops --encrypt --in-place secrets.yaml
+```
+
+이 명령어는 다음과 같이 동작한다.
+
+| 옵션 | 의미 |
+|---|---|
+| `--encrypt` | 파일 암호화 |
+| `--in-place` | 원본 파일에 결과 반영 |
+| `secrets.yaml` | 암호화할 파일 |
+
+SOPS는 `.sops.yaml`에 정의된 암호화 규칙을 확인하고 파일을 암호화한다.
+
+암호화가 완료되면 다음과 유사한 형태가 된다.
+
+```yaml
+mariadb:
+  auth:
+    rootPassword: ENC[AES256_GCM,data:...,iv:...,tag:...,type:str]
+    password: ENC[AES256_GCM,data:...,iv:...,tag:...,type:str]
+
+wordpressPassword: ENC[AES256_GCM,data:...,iv:...,tag:...,type:str]
+
+sops:
+  pgp:
+    - fp: YOUR_GPG_FINGERPRINT
+      enc: |
+        -----BEGIN PGP MESSAGE-----
+        ...
+        -----END PGP MESSAGE-----
+
+  version: "..."
+```
+
+위 내용은 구조를 설명하기 위한 축약 예시이다.
+
+실제 SOPS 파일에는 암호화된 값과 복호화에 필요한 추가 메타데이터가 포함된다.
+
+여기서 중요한 점이 있다.
+
+**SOPS는 기본적으로 YAML의 Key 구조를 유지하면서 Value를 암호화한다.**
+
+따라서 암호화된 파일을 열어보면 어떤 설정 항목이 존재하는지는 확인할 수 있다.
+
+하지만 암호화된 값 자체는 복호화 권한 없이는 확인하기 어렵다.
+
+이러한 구조 덕분에 파일의 형태를 유지하면서 민감한 정보를 보호할 수 있다.
+
+---
+
+### SOPS 암호화와 복호화의 내부 구조
+
+SOPS는 일반적으로 데이터 암호화 키를 이용하여 값을 암호화하고, 해당 데이터 키를 GPG 등의 키 관리 방식으로 보호한다.
+
+개념적으로 다음과 같은 구조이다.
+
+```mermaid
+flowchart TD
+    A["평문 secrets.yaml"] --> B["SOPS"]
+
+    B --> C["데이터 암호화 키 생성"]
+
+    C --> D["AES-GCM 기반 데이터 암호화"]
+
+    C --> E["GPG 공개키로 데이터 키 보호"]
+
+    D --> F["암호화된 YAML 값"]
+    E --> G["암호화된 데이터 키"]
+
+    F --> H["암호화된 secrets.yaml"]
+    G --> H
+
+    H --> I["SOPS Decrypt"]
+
+    I --> J["GPG 개인키로 데이터 키 복구"]
+
+    J --> K["YAML 값 복호화"]
+```
+
+여기서 GPG 공개키와 개인키의 역할을 구분해야 한다.
+
+공개키는 암호화를 수행하는 데 활용할 수 있다.
+
+개인키는 복호화 과정에서 필요하다.
+
+따라서 공개키 정보는 프로젝트의 암호화 설정에 포함할 수 있지만 개인키는 별도로 안전하게 관리해야 한다.
+
+---
+
+### SOPS로 암호화된 파일 복호화하기
+
+암호화한 파일을 다시 확인하려면 다음 명령어를 사용한다.
+
+```bash
+sops --decrypt secrets.yaml
+```
+
+이 명령어는 암호화된 파일을 복호화하여 출력한다.
+
+복호화에 필요한 GPG 개인키에 접근할 수 있어야 한다.
+
+출력 예시:
+
+```yaml
+mariadb:
+  auth:
+    rootPassword: "change-this-root-password"
+    password: "change-this-user-password"
+
+wordpressPassword: "change-this-wordpress-password"
+```
+
+복호화된 내용을 별도의 파일로 저장할 수도 있다.
+
+```bash
+sops --decrypt secrets.yaml > secrets.dec.yaml
+```
+
+이 경우 `secrets.dec.yaml`에는 평문 비밀번호가 저장되므로 보안에 주의해야 한다.
+
+특히 해당 파일을 Git에 추가하거나 외부에 공유해서는 안 된다.
+
+필요한 작업이 완료되면 평문 파일이 불필요하게 남아 있지 않도록 관리해야 한다.
+
+또한 민감한 파일을 암호화하기 전에 Git에 이미 평문으로 커밋했다면 단순히 파일을 암호화하는 것만으로 과거 Git 이력의 노출이 해결되는 것은 아니다.
+
+이 경우 노출된 인증 정보를 교체하고 저장소의 접근 및 이력 관리까지 검토해야 한다.
+
+---
+
+### Helm Secrets 플러그인 설치하기
+
+이제 SOPS를 Helm과 연동하기 위해 Helm Secrets 플러그인을 설치해보자.
+
+Helm Secrets는 Helm 버전에 따라 설치 방식이 다르다.
+
+#### Helm 3에서 설치하기
+
+호환되는 Helm 3 환경에서는 다음과 같이 설치할 수 있다.
+
+```bash
+helm plugin install \
+  https://github.com/jkroepke/helm-secrets \
+  --version v4.7.11
+```
+
+여기서 플러그인 버전은 예시이며 실제 사용 중인 Helm과 호환되는 버전을 선택해야 한다.
+
+#### Helm 4에서 설치하기
+
+Helm 4에서는 플러그인의 기능에 따라 별도 패키지를 설치할 수 있다.
+
+Helm Secrets 프로젝트는 다음 구성 요소를 제공한다.
+
+| 플러그인 | 역할 |
+|---|---|
+| `helm-secrets` | 기본 명령어와 파일 암호화·복호화 |
+| `helm-secrets-getter` | `secrets://` 프로토콜 지원 |
+| `helm-secrets-post-renderer` | Post Renderer 연동 |
+
+Helm 4에서는 특정 버전의 OCI 플러그인을 설치할 수 있다.
+
+예를 들어 다음과 같은 형태이다.
+
+```bash
+helm plugin install \
+  oci://ghcr.io/jkroepke/helm-secrets/secrets:4.7.4
+```
+
+`secrets://` 프로토콜을 사용하려면 Getter 플러그인이 필요할 수 있다.
+
+```bash
+helm plugin install \
+  oci://ghcr.io/jkroepke/helm-secrets/secrets-getter:4.7.4
+```
+
+플러그인 검증이 활성화된 Helm 4에서는 배포자의 공개키를 신뢰할 수 있는 방법으로 확인하고 필요한 검증 환경을 구성해야 한다.
+
+실제 설치에 사용할 버전과 패키지 구성은 해당 플러그인의 공식 설치 지침을 기준으로 확인하는 것이 좋다.
+
+설치가 완료되었다면 다음 명령어를 실행한다.
+
+```bash
+helm plugin list
+```
+
+이제 Helm Secrets를 사용할 수 있는지 확인한다.
+
+```bash
+helm secrets --help
+```
+
+정상적으로 설치되었다면 암호화, 복호화, 파일 편집 등의 명령어를 확인할 수 있다.
+
+---
+
+### Helm Secrets로 파일 암호화하기
+
+Helm Secrets는 SOPS와 연동하여 파일 암호화를 수행할 수 있다.
+
+다음 명령어를 사용한다.
+
+```bash
+helm secrets encrypt secrets.yaml
+```
+
+이 명령어는 SOPS Backend를 이용하여 파일을 암호화한다.
+
+이미 암호화된 파일을 다시 암호화하기보다 평문 파일에서 처음 암호화를 수행할 때 사용한다.
+
+SOPS 설정을 이용하여 암호화에 사용할 키를 결정할 수 있다.
+
+암호화된 파일을 복호화하려면 다음 명령어를 사용한다.
+
+```bash
+helm secrets decrypt secrets.yaml
+```
+
+플러그인의 옵션에 따라 표준 출력으로 복호화 결과를 표시하거나 별도의 파일에 저장할 수 있다.
+
+Helm Secrets에서 복호화된 파일을 저장할 때는 `.dec` 접미사를 사용하는 구성이 일반적이다.
+
+예를 들어 다음과 같은 파일이 생성될 수 있다.
+
+```text
+secrets.yaml.dec
+```
+
+이 파일에는 평문 인증 정보가 포함되므로 불필요하게 보관하지 않아야 한다.
+
+또한 Helm Secrets는 암호화된 파일을 수정하기 위한 명령어도 제공한다.
+
+```bash
+helm secrets edit secrets.yaml
+```
+
+이 명령어는 암호화된 파일을 편집하고 변경 내용을 다시 암호화하는 작업을 지원한다.
+
+따라서 매번 수동으로 복호화 파일을 생성하고 다시 암호화하는 과정을 줄일 수 있다.
+
+---
+
+### Helm Secrets를 이용한 Chart 설치
+
+이제 암호화된 Values 파일을 실제 Helm 배포에 적용해보자.
+
+다음과 같은 프로젝트 구조가 있다고 가정한다.
+
+```text
+wordpress-project/
+├── .sops.yaml
+├── values.yaml
+├── secrets.yaml
+└── README.md
+```
+
+`values.yaml`에는 일반 설정이 포함된다.
+
+```yaml
+replicaCount: 1
+
+service:
+  type: ClusterIP
+
+mariadb:
+  enabled: true
+```
+
+`secrets.yaml`에는 암호화된 인증 정보가 포함된다.
+
+```yaml
+mariadb:
+  auth:
+    rootPassword: ENC[AES256_GCM,...]
+    password: ENC[AES256_GCM,...]
+
+wordpressPassword: ENC[AES256_GCM,...]
+```
+
+Helm Secrets를 사용하면 암호화된 파일을 배포 과정에서 복호화하여 적용할 수 있다.
+
+예를 들어 다음과 같이 작성할 수 있다.
+
+```bash
+helm secrets upgrade --install my-release \
+  oci://registry-1.docker.io/bitnamicharts/wordpress \
+  -n wordpress-lab \
+  --create-namespace \
+  -f values.yaml \
+  -f secrets.yaml
+```
+
+명령어의 역할은 다음과 같다.
+
+| 요소 | 의미 |
+|---|---|
+| `helm secrets` | Helm Secrets 플러그인 실행 |
+| `upgrade --install` | Release 설치 또는 업그레이드 |
+| `my-release` | Release 이름 |
+| `oci://.../wordpress` | WordPress Chart |
+| `-n wordpress-lab` | Kubernetes Namespace |
+| `-f values.yaml` | 일반 설정 |
+| `-f secrets.yaml` | 암호화된 설정 |
+
+Helm Secrets는 필요한 파일을 복호화하여 Helm에 전달한다.
+
+이후 Helm은 Values를 병합하고 Chart Template을 렌더링한다.
+
+Kubernetes에는 최종적으로 생성된 Manifest가 적용된다.
+
+다만 Bitnami WordPress Chart의 실제 설치 가능 여부는 현재 Chart 버전과 컨테이너 이미지 접근 권한에 따라 달라질 수 있다.
+
+특히 2025년 이후 Bitnami 이미지 제공 정책이 변경되었으므로 Chart 다운로드 성공과 이미지 다운로드 성공을 별도로 확인해야 한다.
+
+---
+
+### Helm Secrets로 배포하면 Kubernetes에도 암호화된 값이 저장될까?
+
+이 부분은 반드시 구분해야 한다.
+
+Helm Secrets로 Values 파일을 암호화했다면 Git Repository에는 암호화된 설정을 저장할 수 있다.
+
+하지만 배포 과정에서는 Helm이 실제 값을 사용해야 한다.
+
+따라서 복호화된 값은 최종 Kubernetes Manifest를 생성하는 과정에서 사용된다.
+
+예를 들어 Helm Chart에서 다음과 같은 Secret Template을 가지고 있다고 가정하자.
+
+```yaml
+apiVersion: v1
+kind: Secret
+
+metadata:
+  name: application-secret
+
+type: Opaque
+
+stringData:
+  password: {{ .Values.application.password | quote }}
+```
+
+Values에 암호화되어 있던 비밀번호가 배포 과정에서 복호화되면 Helm은 실제 값을 이용하여 Kubernetes Secret을 생성한다.
+
+즉 Helm Secrets를 사용한다고 해서 Kubernetes 내부에 모든 값이 SOPS 암호화 상태로 저장되는 것은 아니다.
+
+Kubernetes Secret의 보호는 Kubernetes의 RBAC, 저장 시 암호화, Secret 접근 정책 등과 관련된다.
+
+또한 Helm Release Storage에는 Chart와 Values, Manifest 등의 정보가 저장될 수 있다.
+
+따라서 민감한 Values를 사용하는 경우 Helm Release Secret에 대한 접근 권한도 중요하다.
+
+**Helm Secrets는 주로 Git과 배포 설정 파일의 평문 노출을 줄이기 위한 수단이며, Kubernetes 내부의 모든 비밀 정보 보호를 대체하지 않는다.**
+
+---
+
+### MariaDB에 실제 비밀번호가 적용되었는지 확인하기
+
+Helm Secrets를 통해 배포한 설정이 실제 애플리케이션에 적용되었는지 확인하려면 MariaDB의 인증을 테스트할 수 있다.
+
+먼저 MariaDB Pod를 조회한다.
+
+```bash
+kubectl get pods \
+  -n wordpress-lab
+```
+
+출력 예시:
+
+```text
+NAME                  READY   STATUS
+my-release-mariadb-0  1/1     Running
+```
+
+여기서는 MariaDB Pod 이름이 `my-release-mariadb-0`이라고 가정한다.
+
+실제 이름은 Chart 버전에 따라 달라질 수 있다.
+
+이제 MariaDB Pod에 접속한다.
+
+```bash
+kubectl exec -it my-release-mariadb-0 \
+  -n wordpress-lab \
+  -- bash
+```
+
+컨테이너에 Bash가 존재하지 않는 경우에는 사용 가능한 Shell을 확인해야 한다.
+
+컨테이너 안에서 MariaDB Client를 실행한다.
+
+```bash
+mariadb -u root -p
+```
+
+이 명령어는 root 계정으로 MariaDB에 접속한다.
+
+`-p` 옵션은 비밀번호를 입력받도록 한다.
+
+잘못된 비밀번호를 입력하면 인증에 실패할 수 있다.
+
+```text
+ERROR 1045 (28000): Access denied for user 'root'
+```
+
+반면 배포에 적용한 올바른 비밀번호를 입력하면 MariaDB에 접속할 수 있다.
+
+```text
+MariaDB [(none)]>
+```
+
+이렇게 하면 암호화된 Values 파일에서 설정한 비밀번호가 애플리케이션에 적용되었는지 확인할 수 있다.
+
+다만 기존 PVC에 데이터베이스가 초기화되어 있다면 Values의 비밀번호를 변경하는 것만으로 실제 데이터베이스 계정 비밀번호가 자동 변경되지 않을 수 있다.
+
+일부 Chart는 비밀번호 갱신 기능을 제공하지만 해당 기능의 동작 여부를 Chart 버전별로 확인해야 한다.
+
+따라서 새로운 배포와 기존 데이터베이스의 인증 정보 변경은 구분하여 처리해야 한다.
+
+---
+
+### Helm Secrets 사용 시 주의할 보안 사항
+
+Helm Secrets를 사용하더라도 다음 사항을 고려해야 한다.
+
+#### 1. 개인키를 Git Repository에 저장하지 않는다
+
+암호화된 Values 파일과 개인키를 동일한 Repository에 저장하면 암호화의 보호 효과가 크게 약화된다.
+
+개인키는 별도의 보안 저장소에서 관리해야 한다.
+
+#### 2. 복호화된 파일을 불필요하게 남기지 않는다
+
+예를 들어 다음 파일은 평문 데이터일 수 있다.
+
+```text
+secrets.yaml.dec
+```
+
+따라서 Git에 실수로 추가하지 않도록 관리해야 한다.
+
+`.gitignore`에 다음과 같은 패턴을 지정할 수 있다.
+
+```gitignore
+*.dec
+*.dec.yaml
+```
+
+다만 `.gitignore`는 파일의 Git 추가를 방지하는 보조 수단일 뿐, 평문 파일 자체를 보호하는 기능은 아니다.
+
+#### 3. Helm의 출력에 민감한 값이 포함될 수 있다
+
+`helm template`, `helm get manifest`, `helm get values` 등은 민감한 설정을 출력할 수 있다.
+
+따라서 해당 명령어의 출력 결과를 외부에 공유하거나 CI/CD 로그에 그대로 저장하지 않도록 주의해야 한다.
+
+#### 4. Kubernetes Secret에 대한 접근 권한을 제한한다
+
+Kubernetes Secret은 Base64 인코딩만으로 보호되지 않는다.
+
+따라서 RBAC를 이용하여 Secret 조회 권한을 제한하고 저장 시 암호화 설정도 고려해야 한다.
+
+#### 5. 운영 환경에서는 중앙 키 관리 시스템을 고려한다
+
+개발자 로컬 GPG 키를 사용하는 방식은 소규모 환경에서 유용하다.
+
+하지만 여러 개발자와 CI/CD 서버가 동일한 암호화 파일을 사용해야 한다면 키 배포와 회수, 권한 관리가 복잡해질 수 있다.
+
+이 경우 AWS KMS, Azure Key Vault, Google Cloud KMS, age 등을 활용한 키 관리 전략을 고려할 수 있다.
+
+#### 6. Helm Secrets가 데이터베이스 비밀번호 변경을 자동화하지는 않는다
+
+Helm Secrets는 암호화된 설정값을 안전하게 전달하는 데 도움을 준다.
+
+하지만 실제 데이터베이스 사용자의 비밀번호 변경은 애플리케이션과 데이터베이스의 동작에 따라 별도로 처리해야 할 수 있다.
+
+따라서 Secret 파일 변경과 실제 인증 정보 변경을 구분해야 한다.
+
+---
+
+### 실무에서 Helm 명령어와 플러그인을 활용하는 12가지 방법
+
+Helm의 다양한 기능은 단순한 명령어 편의를 넘어 배포 자동화와 운영 안정성을 높이는 데 활용할 수 있다.
+
+| 번호 | 활용 방법 | 핵심 명령어 또는 도구 | 기대 효과 |
+|---|---|---|---|
+| 1 | 최초 설치와 재배포 통합 | `helm upgrade --install` | 배포 스크립트 단순화 |
+| 2 | 배포 실패 시 이전 상태 복구 | `--rollback-on-failure` | 장애 지속 시간 감소에 도움 |
+| 3 | Release 설정 분석 | `helm get values` | 환경 설정 추적 |
+| 4 | 실제 Manifest 확인 | `helm get manifest` | 배포 리소스 구성 분석 |
+| 5 | Revision별 변경 이력 확인 | `helm history` | 배포 변경 원인 추적 |
+| 6 | 공개 Chart 탐색 | `helm search hub` | 기존 솔루션 재사용 |
+| 7 | Repository별 Chart 검색 | `helm search repo` | 설치 가능한 Chart 탐색 |
+| 8 | 신규 서비스 Chart 생성 | `helm create` | 서비스 배포 구조 표준화 |
+| 9 | Chart 패키지 버전 관리 | `helm package` | 배포 재현성 향상 |
+| 10 | 배포 전 Manifest 차이 확인 | `helm diff upgrade` | 의도하지 않은 변경 예방 |
+| 11 | Rollback 전 변경 사항 검토 | `helm diff rollback` | 복구 영향도 분석 |
+| 12 | 민감한 Values 암호화 | Helm Secrets + SOPS | Git Repository의 비밀 정보 노출 감소 |
+
+이러한 기능을 활용하면 애플리케이션 배포를 보다 일관된 방식으로 관리할 수 있다.
+
+특히 여러 Spring Boot 서비스를 운영하는 환경에서는 Chart와 Values를 표준화하는 것이 유용하다.
+
+예를 들어 주문 서비스, 결제 서비스, 알림 서비스가 서로 다른 Kubernetes Deployment로 실행된다고 가정하자.
+
+각 서비스마다 Deployment와 Service, ConfigMap을 별도로 작성하는 대신 공통 Chart 구조를 만들 수 있다.
+
+```text
+backend-platform/
+├── charts/
+│   └── spring-boot/
+│
+├── services/
+│   ├── payment/
+│   │   ├── values.yaml
+│   │   └── secrets.yaml
+│   │
+│   ├── order/
+│   │   ├── values.yaml
+│   │   └── secrets.yaml
+│   │
+│   └── notification/
+│       ├── values.yaml
+│       └── secrets.yaml
+│
+└── .sops.yaml
+```
+
+이 구조에서는 공통 Chart를 재사용하면서 서비스별 Values만 다르게 설정할 수 있다.
+
+또한 민감한 값은 SOPS로 암호화하여 관리할 수 있다.
+
+이러한 방식은 서비스가 많아질수록 설정 관리의 일관성을 유지하는 데 도움이 된다.
+
+---
+
+### Helm을 이용한 배포 자동화 구조
+
+지금까지 살펴본 기능을 하나의 CI/CD 파이프라인으로 연결해보자.
+
+```mermaid
+flowchart TD
+    A["Git Push"] --> B["CI Pipeline"]
+
+    B --> C["Application Build"]
+    C --> D["Container Image Build"]
+
+    D --> E["Container Registry Push"]
+
+    E --> F["Helm Chart 및 Values 준비"]
+
+    F --> G["SOPS Secret 복호화"]
+
+    G --> H["Helm Lint / Template"]
+
+    H --> I["Helm Diff"]
+
+    I --> J{"변경 사항 승인"}
+
+    J -->|"승인"| K["Helm Upgrade --install"]
+
+    J -->|"거부"| L["배포 중단"]
+
+    K --> M["Kubernetes 리소스 적용"]
+
+    M --> N["Readiness 및 배포 결과 확인"]
+
+    N --> O{"배포 성공 여부"}
+
+    O -->|"성공"| P["새로운 Revision 유지"]
+
+    O -->|"실패"| Q["이전 성공 Revision으로 Rollback"]
+
+    Q --> R["복구 상태 검증"]
+```
+
+이 구조에서는 Helm의 주요 기능들이 서로 연결된다.
+
+첫 번째로 Chart와 Values를 준비한다.
+
+두 번째로 SOPS를 통해 암호화된 Values를 배포 과정에서 사용할 수 있도록 처리한다.
+
+세 번째로 Helm Lint와 Template을 이용하여 Kubernetes Manifest를 검증한다.
+
+네 번째로 Helm Diff를 통해 실제 변경 사항을 확인한다.
+
+다섯 번째로 Helm Upgrade를 수행한다.
+
+마지막으로 실패가 발생하면 이전에 성공한 Release로 Rollback을 시도한다.
+
+다만 실제 CI/CD 환경에서는 Helm의 명령어만으로 모든 안정성을 확보할 수는 없다.
+
+애플리케이션의 Health Check, 데이터베이스 마이그레이션, 외부 API 연결, 메시지 처리 상태 등을 함께 고려해야 한다.
+
+특히 결제 시스템처럼 데이터 정합성이 중요한 서비스에서는 Kubernetes 리소스의 Rollback과 실제 비즈니스 데이터의 복구를 구분해야 한다.
+
+---
+
+### Helm의 자동 복구가 보장하지 않는 것
+
+Helm의 `--rollback-on-failure`는 배포 안정성을 높이는 데 유용하다.
+
+하지만 자동 복구에도 한계가 있다.
+
+예를 들어 Spring Boot 애플리케이션을 새 버전으로 배포하면서 데이터베이스 스키마를 변경했다고 가정하자.
+
+```sql
+ALTER TABLE payments
+ADD COLUMN payment_status VARCHAR(30);
+```
+
+이후 애플리케이션 실행에 실패하여 Helm이 이전 Revision으로 Rollback했다고 가정하자.
+
+Helm은 Deployment의 컨테이너 이미지와 Kubernetes 설정 등을 이전 배포 구성으로 되돌릴 수 있다.
+
+하지만 위 SQL이 자동으로 취소되는 것은 아니다.
+
+또한 새로운 애플리케이션이 이미 외부 시스템에 메시지를 발행했다면 해당 메시지까지 자동으로 회수되지 않는다.
+
+```mermaid
+flowchart TD
+    A["새 버전 배포"] --> B["Kubernetes 설정 변경"]
+    A --> C["DB 스키마 변경"]
+    A --> D["외부 메시지 발행"]
+
+    B --> E["Helm Upgrade 실패"]
+
+    E --> F["Helm Rollback"]
+
+    F --> G["Kubernetes 배포 구성 복구"]
+
+    C --> H["DB 변경은 별도 처리"]
+    D --> I["발행된 메시지는 별도 처리"]
+```
+
+따라서 자동 Rollback을 활용하더라도 데이터베이스와 외부 시스템의 정합성을 보장하기 위한 별도의 전략이 필요하다.
+
+대표적으로 하위 호환 가능한 데이터베이스 마이그레이션, 멱등성 처리, 메시지 재처리 및 보상 작업 등을 고려할 수 있다.
+
+이러한 영역은 Helm 자체가 아니라 애플리케이션 아키텍처와 운영 정책에서 해결해야 한다.
+
+---
+
+### Helm 명령어 전체 실습 흐름 정리
+
+지금까지 다룬 명령어를 하나의 과정으로 정리해보자.
+
+먼저 Helm Chart를 생성한다.
+
+```bash
+helm create my-own-chart
+```
+
+Chart의 구조를 확인한다.
+
+```bash
+ls my-own-chart
+```
+
+Chart를 검사한다.
+
+```bash
+helm lint ./my-own-chart
+```
+
+Manifest를 렌더링한다.
+
+```bash
+helm template happy-dogs ./my-own-chart
+```
+
+Chart를 패키징한다.
+
+```bash
+helm package ./my-own-chart
+```
+
+패키징된 Chart를 설치한다.
+
+```bash
+helm install happy-dogs ./my-own-chart-0.1.0.tgz \
+  -n helm-lab \
+  --create-namespace
+```
+
+설치된 Release를 확인한다.
+
+```bash
+helm list -n helm-lab
+```
+
+현재 Release의 상태를 확인한다.
+
+```bash
+helm status happy-dogs -n helm-lab
+```
+
+사용자가 지정한 Values를 확인한다.
+
+```bash
+helm get values happy-dogs \
+  -n helm-lab
+```
+
+최종 Manifest를 확인한다.
+
+```bash
+helm get manifest happy-dogs \
+  -n helm-lab
+```
+
+변경할 설정을 미리 비교한다.
+
+```bash
+helm diff upgrade happy-dogs ./my-own-chart \
+  -n helm-lab \
+  --set replicaCount=2
+```
+
+Helm 4에서는 실패 시 복구 옵션을 적용하여 Upgrade를 수행할 수 있다.
+
+```bash
+helm upgrade --install happy-dogs ./my-own-chart \
+  -n helm-lab \
+  --set replicaCount=2 \
+  --rollback-on-failure \
+  --timeout 5m
+```
+
+배포 이력을 확인한다.
+
+```bash
+helm history happy-dogs \
+  -n helm-lab
+```
+
+Revision의 차이를 비교한다.
+
+```bash
+helm diff revision happy-dogs 1 2 \
+  -n helm-lab
+```
+
+Rollback 전에 변경 사항을 확인한다.
+
+```bash
+helm diff rollback happy-dogs 1 \
+  -n helm-lab
+```
+
+필요하다면 실제 Rollback을 수행한다.
+
+```bash
+helm rollback happy-dogs 1 \
+  -n helm-lab
+```
+
+마지막으로 Release를 삭제한다.
+
+```bash
+helm uninstall happy-dogs \
+  -n helm-lab
+```
+
+이러한 과정을 통해 Chart 생성부터 설치, 설정 조회, Upgrade, 변경 사항 비교, Rollback, Uninstall까지 Helm의 주요 생명주기 관리 기능을 사용할 수 있다.
+
+---
+
+### 정리
+
+Helm은 Kubernetes 애플리케이션을 설치하고 관리하는 패키지 관리자이며, 다양한 명령어와 플러그인을 통해 기능을 확장할 수 있다.
+
+먼저 `helm upgrade --install`을 사용하면 Release의 존재 여부에 따라 새로운 설치 또는 업그레이드를 수행할 수 있다.
+
+```bash
+helm upgrade --install my-release ./my-chart
+```
+
+이 기능은 CI/CD 환경에서 설치와 업그레이드 명령어를 하나로 통합할 때 유용하다.
+
+다음으로 배포 실패 시 자동 복구 기능을 사용할 수 있다.
+
+Helm 3에서는 `--atomic`을 사용한다.
+
+```bash
+helm upgrade my-release ./my-chart \
+  --atomic
+```
+
+Helm 4에서는 `--rollback-on-failure`를 사용한다.
+
+```bash
+helm upgrade my-release ./my-chart \
+  --rollback-on-failure
+```
+
+이 기능은 Upgrade에 실패하면 이전에 성공한 Release로 Rollback을 시도한다.
+
+다만 데이터베이스와 외부 시스템의 상태까지 모두 복구하는 것은 아니다.
+
+또한 `helm get`을 사용하면 설치된 Release의 정보를 확인할 수 있다.
+
+```bash
+helm get manifest my-release
+```
+
+```bash
+helm get values my-release
+```
+
+`helm get manifest`는 Release에 저장된 Kubernetes Manifest를 조회한다.
+
+`helm get values`는 사용자 지정 Values를 조회한다.
+
+기본값까지 포함하려면 `--all` 옵션을 사용한다.
+
+Chart를 검색할 때는 `helm search`를 사용할 수 있다.
+
+```bash
+helm search hub wordpress
+```
+
+```bash
+helm search repo bitnami/wordpress
+```
+
+첫 번째 명령어는 Artifact Hub에서 Chart를 검색한다.
+
+두 번째 명령어는 로컬에 등록된 Repository에서 Chart를 검색한다.
+
+새로운 Chart를 직접 작성하려면 `helm create`를 사용한다.
+
+```bash
+helm create my-own-chart
+```
+
+작성한 Chart를 패키지로 생성하려면 `helm package`를 사용한다.
+
+```bash
+helm package my-own-chart
+```
+
+이 명령어는 Chart의 이름과 버전을 이용하여 `.tgz` 파일을 생성한다.
+
+또한 Helm은 플러그인을 통해 기능을 확장할 수 있다.
+
+대표적인 플러그인이 Helm Diff와 Helm Secrets이다.
+
+Helm Diff는 Revision 간 변경 사항과 Upgrade 또는 Rollback으로 발생할 차이를 확인할 수 있도록 지원한다.
+
+```bash
+helm diff revision my-release 1 2
+```
+
+```bash
+helm diff upgrade my-release ./my-chart
+```
+
+```bash
+helm diff rollback my-release 1
+```
+
+이러한 기능은 배포 전에 실제 변경될 Kubernetes Manifest를 검토할 때 유용하다.
+
+Helm Secrets는 암호화된 Values 파일을 관리하기 위한 플러그인이다.
+
+SOPS와 GPG 등의 도구를 이용하여 민감한 설정값을 암호화하고, 배포 과정에서 필요한 값을 복호화하여 Helm에 전달할 수 있다.
+
+```bash
+helm secrets encrypt secrets.yaml
+```
+
+```bash
+helm secrets decrypt secrets.yaml
+```
+
+```bash
+helm secrets upgrade --install my-release ./my-chart \
+  -f values.yaml \
+  -f secrets.yaml
+```
+
+다만 Helm Secrets를 사용하더라도 Kubernetes 내부의 Secret과 Helm Release Storage에 대한 보안 관리가 별도로 필요하다.
+
+이번에 살펴본 주요 명령어를 다시 정리하면 다음과 같다.
+
+| 명령어 | 주요 기능 |
+|---|---|
+| `helm upgrade --install` | Release가 없으면 설치, 있으면 업그레이드 |
+| `helm upgrade --atomic` | Helm 3의 실패 시 자동 Rollback |
+| `helm upgrade --rollback-on-failure` | Helm 4의 실패 시 자동 Rollback |
+| `helm get manifest` | Release Manifest 조회 |
+| `helm get values` | 사용자 지정 Values 조회 |
+| `helm get values --all` | 계산된 전체 Values 조회 |
+| `helm search hub` | Artifact Hub 검색 |
+| `helm search repo` | 등록된 Chart Repository 검색 |
+| `helm status` | Release 상태 조회 |
+| `helm create` | 새로운 Helm Chart 생성 |
+| `helm lint` | Helm Chart 검사 |
+| `helm template` | Kubernetes Manifest 렌더링 |
+| `helm package` | Chart 패키지 생성 |
+| `helm plugin list` | 설치된 플러그인 목록 |
+| `helm plugin install` | 플러그인 설치 |
+| `helm diff revision` | Revision 간 Manifest 비교 |
+| `helm diff upgrade` | Upgrade 전 변경 사항 확인 |
+| `helm diff rollback` | Rollback 전 변경 사항 확인 |
+| `helm secrets encrypt` | Values 파일 암호화 |
+| `helm secrets decrypt` | 암호화된 Values 파일 복호화 |
+| `helm secrets upgrade` | 암호화된 Values를 이용한 Upgrade |
+
+Helm의 중요한 가치는 애플리케이션 설치 작업을 단순화하는 데만 있지 않다.
+
+**Chart를 통해 Kubernetes 리소스 구성을 표준화하고, Release를 통해 배포 이력을 관리하며, 플러그인을 이용하여 변경 사항 검증과 민감한 설정 정보 보호까지 확장할 수 있다는 점**이 중요하다.
+
+특히 CI/CD 환경에서는 이러한 기능들을 조합하여 보다 일관된 배포 프로세스를 구성할 수 있다.
+
+다만 배포 자동화의 안정성은 Helm 명령어뿐 아니라 애플리케이션의 준비 상태, 데이터베이스 호환성, Kubernetes 리소스 정책, Secret 접근 제어 등 다양한 요소에 영향을 받는다.
+
+따라서 Helm을 활용할 때는 설치와 업그레이드뿐 아니라 배포 전 검증, 실패 시 복구, 민감한 정보 보호, 실제 서비스 동작 검증까지 하나의 운영 과정으로 관리하는 것이 좋다.
+
+#### 한 줄 요약
+
+> Helm은 `upgrade --install`을 통해 설치와 업그레이드를 자동화하고, `--rollback-on-failure`로 실패한 배포의 복구를 지원한다. 또한 `helm get`, `helm search`, `helm create`, `helm package`를 통해 Release와 Chart를 관리할 수 있으며, Helm Diff와 Helm Secrets를 활용하면 배포 변경 사항 검증과 민감한 Values 파일의 암호화까지 수행할 수 있다.
