@@ -24362,3 +24362,4937 @@ JdbcPagingItemReader는 읽기 처리 구간에서 스레드 안전성을 제공
 #### 한 줄 요약
 
 **JdbcPagingItemReader는 PagingQueryProvider를 이용하여 데이터베이스별 Paging SQL을 생성하고, JdbcTemplate으로 페이지 단위의 데이터를 조회한 뒤 RowMapper를 통해 Java 객체로 변환하여 하나씩 반환하는 Spring Batch의 JDBC 기반 ItemReader로, 대용량 처리 시 고유한 Sort Key, Page Size, Chunk Size, 스레드 안전성, 재시작 정합성을 함께 고려해야 합니다.**
+
+## JpaPagingItemReader
+
+
+### Spring Batch JpaPagingItemReader의 개념과 내부 동작 및 JPA 페이징 처리
+
+Spring Batch는 데이터베이스에 저장된 대량의 데이터를 효율적으로 읽기 위해 Cursor와 Paging 기반의 ItemReader를 제공합니다.
+
+앞서 살펴본 `JpaCursorItemReader`는 JPA의 `Query.getResultStream()`을 이용하여 데이터를 순차적으로 읽는 구현체입니다.
+
+반면 `JpaPagingItemReader`는 **JPA의 페이징 기능을 활용하여 데이터를 일정한 크기로 나누어 조회하는 ItemReader**입니다.
+
+예를 들어 데이터베이스에 100만 건의 고객 데이터가 있다고 가정하겠습니다.
+
+일반적인 JPA 조회 방식으로 전체 데이터를 가져온다면 다음과 같은 코드를 사용할 수 있습니다.
+
+```java
+List<Customer> customers = entityManager
+        .createQuery(
+                "SELECT c FROM Customer c",
+                Customer.class
+        )
+        .getResultList();
+```
+
+이 방식은 조회 결과를 List 형태로 반환합니다.
+
+조회 결과가 많아질수록 메모리에 생성되는 엔티티 객체의 수도 증가할 수 있습니다.
+
+특히 JPA는 조회한 엔티티를 영속성 컨텍스트에서 관리하기 때문에 일반적인 Java 객체 조회와는 다른 메모리 사용 특성을 가집니다.
+
+따라서 대용량 배치에서는 조회 결과 전체를 한꺼번에 가져오는 대신 일정한 크기로 나누어 처리하는 것이 유리할 수 있습니다.
+
+`JpaPagingItemReader`는 이러한 요구사항을 해결하기 위해 페이징 방식을 제공합니다.
+
+예를 들어 Page Size를 1,000으로 설정하면 다음과 같은 구조로 데이터를 조회할 수 있습니다.
+
+```text
+Database
+    │
+    ├── Page 0
+    │      │
+    │      ▼
+    │   Customer 1 ~ 1000
+    │      │
+    │      ▼
+    │   Item 단위 처리
+    │
+    ├── Page 1
+    │      │
+    │      ▼
+    │   Customer 1001 ~ 2000
+    │      │
+    │      ▼
+    │   Item 단위 처리
+    │
+    └── ...
+```
+
+각 페이지에서는 JPA를 이용하여 데이터를 조회합니다.
+
+조회한 결과는 내부적으로 List에 저장되며, `read()`가 호출될 때마다 하나의 엔티티를 반환합니다.
+
+이때 Spring Batch는 단순히 페이징 기능만 제공하는 것이 아닙니다.
+
+JPA의 영속성 컨텍스트가 대량의 엔티티를 계속 관리하면서 메모리가 증가하지 않도록 페이지 단위로 영속성 컨텍스트를 정리하는 기능도 제공합니다.
+
+이번에는 이러한 내부 동작을 중심으로 JpaPagingItemReader의 개념부터 실제 구현, 트랜잭션, 연관관계 조회, N+1 문제와 Fetch Join까지 자세히 살펴보겠습니다.
+
+---
+
+### 개념
+
+#### JpaPagingItemReader란?
+
+`JpaPagingItemReader<T>`는 JPA를 이용하여 데이터베이스의 데이터를 페이지 단위로 조회하는 Spring Batch의 ItemReader 구현체입니다.
+
+JPA의 `EntityManager`를 사용하며 조회 쿼리는 JPQL로 작성할 수 있습니다.
+
+대표적인 특징은 다음과 같습니다.
+
+| 구분 | 설명 |
+|---|---|
+| 구현체 | JpaPagingItemReader |
+| 데이터 접근 | JPA |
+| 조회 방식 | Paging |
+| 쿼리 언어 | JPQL |
+| 핵심 객체 | EntityManagerFactory |
+| 쿼리 실행 | EntityManager |
+| 페이지 조회 | Query.getResultList() |
+| 페이지 위치 | setFirstResult() |
+| 페이지 크기 | setMaxResults() |
+| 반환 단위 | Item 하나 |
+| 상태 관리 | ExecutionContext |
+| 재시작 | 지원 |
+| 영속성 컨텍스트 | 페이지 단위로 정리 |
+| 트랜잭션 | 기본적으로 페이지 조회마다 별도 트랜잭션 |
+
+전체적인 구조는 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Step"] --> B["JpaPagingItemReader"]
+
+    B --> C["EntityManagerFactory"]
+
+    C --> D["EntityManager 생성"]
+
+    D --> E["JPQL Query 생성"]
+
+    E --> F["setFirstResult()"]
+
+    F --> G["setMaxResults()"]
+
+    G --> H["getResultList()"]
+
+    H --> I["List<Customer>"]
+
+    I --> J["Customer 객체 하나 반환"]
+
+    J --> K["Input Chunk"]
+
+    K --> L["ItemProcessor"]
+
+    L --> M["ItemWriter"]
+```
+
+여기서 중요한 부분은 `getResultList()`입니다.
+
+JpaCursorItemReader는 결과 Stream을 이용하지만, JpaPagingItemReader는 페이지 단위로 조회한 결과를 List로 가져옵니다.
+
+그렇다고 모든 데이터를 한꺼번에 가져오는 것은 아닙니다.
+
+`setFirstResult()`와 `setMaxResults()`를 이용하여 한 번의 조회에서 가져올 데이터 범위를 제한하기 때문입니다.
+
+---
+
+### 왜 JpaPagingItemReader를 사용하는가?
+
+#### 1. JPA 기반으로 대량 데이터를 나누어 조회하기 위해
+
+JPA에서는 다음과 같은 방식으로 페이징을 구현할 수 있습니다.
+
+```java
+TypedQuery<Customer> query = entityManager.createQuery(
+        "SELECT c FROM Customer c ORDER BY c.id",
+        Customer.class
+);
+
+query.setFirstResult(0);
+query.setMaxResults(100);
+
+List<Customer> customers = query.getResultList();
+```
+
+이 코드는 첫 번째 페이지에서 최대 100개의 고객 데이터를 조회합니다.
+
+다음 페이지는 다음과 같이 조회할 수 있습니다.
+
+```java
+query.setFirstResult(100);
+query.setMaxResults(100);
+```
+
+이러한 방식을 직접 구현하려면 페이지 번호, 조회 결과, 다음 페이지로 이동하는 시점 등을 관리해야 합니다.
+
+JpaPagingItemReader는 이러한 작업을 Spring Batch의 ItemReader 구조로 제공합니다.
+
+#### 2. JPA 엔티티 매핑을 활용하기 위해
+
+JDBC에서는 ResultSet을 Java 객체로 변환하기 위해 RowMapper를 사용합니다.
+
+하지만 JPA는 엔티티 매핑 정보를 가지고 있습니다.
+
+예를 들어 다음과 같은 엔티티가 존재한다고 가정하겠습니다.
+
+```java
+@Entity
+@Table(name = "customer")
+public class Customer {
+
+    @Id
+    private Long id;
+
+    @Column(name = "username")
+    private String username;
+}
+```
+
+JPA는 엔티티의 매핑 정보를 이용하여 데이터베이스 조회 결과를 객체로 변환합니다.
+
+따라서 별도의 RowMapper를 구현할 필요가 없습니다.
+
+#### 3. 영속성 컨텍스트의 메모리 사용량을 관리하기 위해
+
+JPA에서 일반적인 엔티티 조회는 영속성 컨텍스트와 밀접한 관계가 있습니다.
+
+동일한 EntityManager로 많은 엔티티를 조회하면 관리 대상 엔티티가 누적될 수 있습니다.
+
+```text
+EntityManager
+     │
+     ▼
+Persistence Context
+     │
+     ├── Customer 1
+     ├── Customer 2
+     ├── Customer 3
+     │
+     ...
+     │
+     └── Customer 100000
+```
+
+이러한 상황에서는 메모리 사용량이 증가할 수 있습니다.
+
+JpaPagingItemReader는 페이지 단위로 영속성 컨텍스트를 정리하여 이러한 문제를 완화합니다.
+
+다만 영속성 컨텍스트가 정리된다는 사실은 이후 객체의 상태에도 영향을 줍니다.
+
+조회한 엔티티는 일반적으로 Detached 상태가 되므로 변경 감지나 지연 로딩을 사용할 때 주의해야 합니다.
+
+---
+
+### JpaPagingItemReader의 주요 API
+
+Spring Batch는 `JpaPagingItemReaderBuilder`를 제공합니다.
+
+대표적인 설정은 다음과 같습니다.
+
+```java
+return new JpaPagingItemReaderBuilder<Customer>()
+        .name("customerJpaPagingReader")
+        .entityManagerFactory(entityManagerFactory)
+        .pageSize(10)
+        .queryString("""
+                SELECT c
+                FROM Customer c
+                ORDER BY c.id
+                """)
+        .saveState(true)
+        .build();
+```
+
+각 API의 역할은 다음과 같습니다.
+
+| API | 역할 |
+|---|---|
+| name() | Reader 이름 지정 |
+| entityManagerFactory() | EntityManagerFactory 설정 |
+| pageSize() | 페이지별 조회 크기 |
+| queryString() | JPQL 설정 |
+| parameterValues() | JPQL 파라미터 설정 |
+| queryProvider() | JpaQueryProvider 지정 |
+| hintValues() | JPA Query Hint 설정 |
+| transacted() | Reader의 페이지 조회 트랜잭션 사용 여부 |
+| maxItemCount() | 최대 Item 수 제한 |
+| currentItemCount() | 현재 읽기 위치 지정 |
+| saveState() | ExecutionContext 상태 저장 여부 |
+| build() | JpaPagingItemReader 생성 |
+
+핵심적인 API를 살펴보겠습니다.
+
+#### name()
+
+```java
+.name("customerJpaPagingReader")
+```
+
+Reader의 이름을 설정합니다.
+
+ExecutionContext에 읽기 상태를 저장할 때 사용되므로 고유한 이름을 지정하는 것이 좋습니다.
+
+#### entityManagerFactory()
+
+```java
+.entityManagerFactory(entityManagerFactory)
+```
+
+JPA의 EntityManager를 생성하기 위한 EntityManagerFactory를 설정합니다.
+
+JpaPagingItemReader는 이 객체를 이용하여 EntityManager를 생성합니다.
+
+#### pageSize()
+
+```java
+.pageSize(10)
+```
+
+페이지당 조회할 데이터 개수를 지정합니다.
+
+Page Size가 10이면 한 번의 조회에서 최대 10개의 엔티티를 가져옵니다.
+
+#### queryString()
+
+```java
+.queryString("""
+        SELECT c
+        FROM Customer c
+        ORDER BY c.id
+        """)
+```
+
+조회할 JPQL을 지정합니다.
+
+SQL과 달리 JPQL은 데이터베이스 테이블명이 아니라 엔티티 이름을 사용합니다.
+
+#### parameterValues()
+
+JPQL에 바인딩 파라미터가 존재한다면 다음과 같이 설정할 수 있습니다.
+
+```java
+.queryString("""
+        SELECT c
+        FROM Customer c
+        WHERE c.username LIKE :username
+        ORDER BY c.id
+        """)
+.parameterValues(
+        Map.of("username", "user%")
+)
+```
+
+여기서 Map의 Key는 JPQL에서 사용한 파라미터 이름입니다.
+
+콜론을 제외한 `"username"`을 지정합니다.
+
+#### transacted()
+
+```java
+.transacted(true)
+```
+
+페이지를 조회할 때 Reader 자체의 트랜잭션을 사용할지 설정합니다.
+
+기본값은 `true`입니다.
+
+이 설정의 의미는 이후 트랜잭션 구조에서 자세히 살펴보겠습니다.
+
+#### saveState()
+
+```java
+.saveState(true)
+```
+
+Reader의 읽기 상태를 ExecutionContext에 저장하도록 설정합니다.
+
+배치 재시작 시 이전에 처리한 위치를 복원하는 데 사용할 수 있습니다.
+
+---
+
+### JpaPagingItemReader의 내부 동작 원리
+
+JpaPagingItemReader는 `AbstractPagingItemReader`를 상속합니다.
+
+따라서 페이지 번호, 페이지 크기, 현재 조회 결과와 읽기 위치를 관리하는 기능을 사용할 수 있습니다.
+
+상속 구조를 살펴보겠습니다.
+
+```mermaid
+classDiagram
+    class ItemReader {
+        <<interface>>
+        +read() T
+    }
+
+    class ItemStream {
+        <<interface>>
+        +open(ExecutionContext)
+        +update(ExecutionContext)
+        +close()
+    }
+
+    class AbstractItemCountingItemStreamItemReader {
+        -int currentItemCount
+        -int maxItemCount
+        +read() T
+        +open()
+        +update()
+        +close()
+    }
+
+    class AbstractPagingItemReader {
+        -int page
+        -int pageSize
+        -List results
+        +doRead() T
+        +doReadPage()
+        +jumpToItem(int)
+    }
+
+    class JpaPagingItemReader {
+        -EntityManagerFactory entityManagerFactory
+        -EntityManager entityManager
+        -String queryString
+        +doOpen()
+        +doReadPage()
+        +doClose()
+    }
+
+    ItemReader <|.. AbstractItemCountingItemStreamItemReader
+    ItemStream <|.. AbstractItemCountingItemStreamItemReader
+
+    AbstractItemCountingItemStreamItemReader <|-- AbstractPagingItemReader
+    AbstractPagingItemReader <|-- JpaPagingItemReader
+```
+
+여기서 중요한 메서드는 다음과 같습니다.
+
+| 메서드 | 역할 |
+|---|---|
+| open() | Reader 초기화 |
+| doOpen() | EntityManager 생성 |
+| read() | Item 하나 읽기 |
+| doRead() | 현재 페이지에서 Item 반환 |
+| doReadPage() | 새로운 페이지 조회 |
+| update() | ExecutionContext 상태 저장 |
+| close() | Reader 종료 |
+| doClose() | EntityManager 정리 |
+
+각 메서드의 실행 과정을 살펴보겠습니다.
+
+---
+
+### 1. open(): Reader 초기화
+
+Spring Batch는 Step 실행 시 ItemStream의 `open()`을 호출합니다.
+
+```java
+reader.open(executionContext);
+```
+
+JpaPagingItemReader는 ItemStream 기능을 상속받으므로 open()을 통해 초기화됩니다.
+
+이때 내부적으로 `doOpen()`이 호출됩니다.
+
+#### doOpen()
+
+doOpen()에서는 EntityManagerFactory를 통해 EntityManager를 생성합니다.
+
+```java
+EntityManager entityManager =
+        entityManagerFactory.createEntityManager();
+```
+
+이 단계에서는 데이터 조회에 사용할 EntityManager를 준비합니다.
+
+여기서 한 가지 중요한 차이가 있습니다.
+
+JpaCursorItemReader는 open()에서 결과 Stream과 Iterator까지 준비합니다.
+
+반면 JpaPagingItemReader는 페이징에 사용할 EntityManager를 생성하며, 실제 페이지 조회는 데이터가 필요해지는 시점의 `doReadPage()`에서 수행됩니다.
+
+---
+
+### 2. read(): Item 하나 읽기
+
+Step에서 Reader의 read()를 호출합니다.
+
+```java
+Customer customer = reader.read();
+```
+
+JpaPagingItemReader는 현재 페이지에 반환할 데이터가 있는지 확인합니다.
+
+현재 페이지의 데이터를 이미 조회했다면 해당 List에서 객체를 하나 가져옵니다.
+
+반면 현재 페이지가 비어 있거나 모든 데이터를 소비했다면 다음 페이지를 조회합니다.
+
+```text
+read()
+   │
+   ▼
+현재 페이지 확인
+   │
+   ├── 읽지 않은 Item 존재
+   │       │
+   │       ▼
+   │   Customer 반환
+   │
+   └── 새 페이지 필요
+           │
+           ▼
+       doReadPage()
+           │
+           ▼
+       새로운 List 조회
+           │
+           ▼
+       Customer 반환
+```
+
+즉, read()를 호출할 때마다 SQL이 실행되는 것은 아닙니다.
+
+페이지의 데이터가 모두 소비되었을 때 새로운 SQL이 실행됩니다.
+
+---
+
+### 3. doReadPage(): 새로운 페이지 조회
+
+`doReadPage()`는 JpaPagingItemReader에서 가장 중요한 메서드입니다.
+
+이 메서드는 EntityManager를 이용하여 JPQL을 실행하고 페이지 데이터를 조회합니다.
+
+핵심적인 동작 구조를 단순화하면 다음과 같습니다.
+
+```java
+// 내부 동작을 이해하기 위한 의사 코드
+
+void doReadPage() {
+
+    EntityManager em = getEntityManager();
+
+    EntityTransaction transaction =
+            em.getTransaction();
+
+    if (transacted) {
+        transaction.begin();
+    }
+
+    // 영속성 컨텍스트와 이전 페이지 상태 관리
+    managePersistenceContext(em);
+
+    Query query = em.createQuery(queryString);
+
+    query.setFirstResult(page * pageSize);
+
+    query.setMaxResults(pageSize);
+
+    List<Customer> pageResults =
+            query.getResultList();
+
+    results = pageResults;
+
+    if (transacted) {
+        transaction.commit();
+    }
+
+    // 페이지 경계에서 영속성 컨텍스트 정리
+}
+```
+
+이 코드는 내부 호출 관계를 설명하기 위한 의사 코드입니다.
+
+실제 구현에서는 트랜잭션 사용 여부에 따라 분기하고, 영속성 컨텍스트의 Flush/Clear, 예외 처리, 조회 결과 저장 등의 작업을 수행합니다.
+
+핵심은 다음 세 가지입니다.
+
+첫 번째로 `EntityManager.createQuery()`를 이용하여 JPQL Query를 생성합니다.
+
+두 번째로 `setFirstResult()`와 `setMaxResults()`를 이용하여 조회 범위를 제한합니다.
+
+세 번째로 `getResultList()`를 호출하여 현재 페이지의 데이터를 가져옵니다.
+
+---
+
+### setFirstResult()와 setMaxResults()
+
+두 메서드는 JPA 페이징의 핵심입니다.
+
+#### setFirstResult()
+
+```java
+query.setFirstResult(0);
+```
+
+조회 결과에서 시작할 위치를 지정합니다.
+
+0부터 시작합니다.
+
+#### setMaxResults()
+
+```java
+query.setMaxResults(10);
+```
+
+조회할 최대 데이터 개수를 지정합니다.
+
+예를 들어 Page Size가 10인 경우 다음과 같습니다.
+
+| Page Number | setFirstResult | setMaxResults | 조회 대상 |
+|---:|---:|---:|---|
+| 0 | 0 | 10 | 1~10 |
+| 1 | 10 | 10 | 11~20 |
+| 2 | 20 | 10 | 21~30 |
+| 3 | 30 | 10 | 31~40 |
+
+시작 위치는 다음과 같이 계산합니다.
+
+```text
+startPosition = pageNumber × pageSize
+```
+
+예를 들어 두 번째 페이지는 다음과 같습니다.
+
+```java
+query.setFirstResult(10);
+query.setMaxResults(10);
+```
+
+JPA 구현체는 이러한 설정을 사용하여 데이터베이스에 적합한 페이징 SQL을 생성합니다.
+
+MySQL에서는 개념적으로 다음과 같은 SQL이 실행될 수 있습니다.
+
+```sql
+SELECT
+    c.id,
+    c.username
+FROM customer c
+ORDER BY c.id
+LIMIT 10 OFFSET 10;
+```
+
+실제 SQL 문법과 생성 방식은 JPA 구현체와 데이터베이스에 따라 달라집니다.
+
+---
+
+### JdbcPagingItemReader와의 중요한 차이
+
+여기서 이전에 살펴본 JdbcPagingItemReader와 비교해 보겠습니다.
+
+#### JdbcPagingItemReader
+
+Spring Batch의 JdbcPagingItemReader는 PagingQueryProvider를 이용합니다.
+
+특히 후속 페이지 조회에서는 마지막 Sort Key를 이용하는 방식이 사용됩니다.
+
+예를 들어 다음과 같은 형태입니다.
+
+```sql
+SELECT
+    id,
+    username
+FROM customer
+WHERE id > 10
+ORDER BY id
+LIMIT 10;
+```
+
+이 방식은 마지막으로 조회한 정렬 키를 기준으로 다음 데이터를 찾습니다.
+
+#### JpaPagingItemReader
+
+반면 JpaPagingItemReader는 일반적으로 JPA의 setFirstResult()와 setMaxResults()를 이용합니다.
+
+```java
+query.setFirstResult(10);
+query.setMaxResults(10);
+```
+
+이는 일반적인 OFFSET 기반 페이징에 해당합니다.
+
+따라서 두 구현체는 모두 Paging 방식이지만 내부 조회 전략에는 차이가 있습니다.
+
+| 구분 | JdbcPagingItemReader | JpaPagingItemReader |
+|---|---|---|
+| 접근 기술 | JDBC | JPA |
+| SQL 작성 | PagingQueryProvider | JPQL |
+| 페이징 방식 | Sort Key 기반 후속 조회 | 일반적으로 OFFSET 기반 |
+| 정렬 기준 | Sort Key 설정 필요 | JPQL에 ORDER BY 작성 |
+| 객체 변환 | RowMapper | JPA 엔티티 매핑 |
+| 영속성 컨텍스트 | 없음 | 있음 |
+| 재시작 | 마지막 정렬 키 활용 가능 | 읽기 위치 및 페이지 위치 기반 |
+| 주요 주의사항 | Sort Key의 고유성 | OFFSET과 조회 대상 변경 |
+
+이 차이는 재시작 안정성과 데이터 변경이 빈번한 환경에서 중요합니다.
+
+---
+
+### 4. getResultList(): 페이지 결과 조회
+
+JPA Query에 페이징 설정을 적용한 뒤 다음 메서드를 호출합니다.
+
+```java
+List<Customer> customers =
+        query.getResultList();
+```
+
+예를 들어 Page Size가 3이라면 최대 3개의 Customer 객체를 조회합니다.
+
+```text
+Page 0
+
+List<Customer>
+
+[0] Customer 1
+[1] Customer 2
+[2] Customer 3
+```
+
+이후 read()가 호출되면 현재 페이지의 List에서 하나씩 객체를 반환합니다.
+
+```text
+read() → Customer 1
+
+read() → Customer 2
+
+read() → Customer 3
+```
+
+세 번째 객체까지 모두 읽으면 다음 read()에서 새로운 페이지를 조회합니다.
+
+```text
+Page 1
+
+List<Customer>
+
+[0] Customer 4
+[1] Customer 5
+[2] Customer 6
+```
+
+이러한 방식으로 데이터를 처리합니다.
+
+---
+
+### 5. JpaPagingItemReader의 트랜잭션
+
+JpaPagingItemReader에는 다음 설정이 있습니다.
+
+```java
+.transacted(true)
+```
+
+기본값은 true입니다.
+
+이 설정은 페이지를 조회할 때 Reader가 자체적으로 트랜잭션을 시작할지 결정합니다.
+
+여기서 중요한 것은 **Reader의 페이지 조회 트랜잭션과 Spring Batch의 Chunk 트랜잭션을 구분해야 한다는 점**입니다.
+
+#### Chunk 트랜잭션
+
+Spring Batch에서는 Chunk 단위로 트랜잭션을 관리합니다.
+
+```text
+Chunk 시작
+    │
+    ▼
+Reader
+    │
+    ▼
+Processor
+    │
+    ▼
+Writer
+    │
+    ▼
+COMMIT
+```
+
+#### JpaPagingItemReader의 조회 트랜잭션
+
+JpaPagingItemReader는 페이지 데이터를 조회하기 위한 별도의 EntityManager와 트랜잭션을 사용할 수 있습니다.
+
+```text
+JpaPagingItemReader
+        │
+        ▼
+Page 조회 트랜잭션 시작
+        │
+        ▼
+JPQL 실행
+        │
+        ▼
+getResultList()
+        │
+        ▼
+Page 조회 트랜잭션 종료
+```
+
+따라서 Reader가 조회한 엔티티를 Writer에서 수정한다고 해서 자동으로 동일한 영속성 컨텍스트에서 변경 감지가 수행되는 것은 아닙니다.
+
+이 부분은 실무에서 매우 중요합니다.
+
+---
+
+### Flush와 Clear의 의미
+
+JpaPagingItemReader는 페이지 단위로 영속성 컨텍스트를 정리합니다.
+
+이때 JPA의 Flush와 Clear 개념을 이해해야 합니다.
+
+#### flush()
+
+```java
+entityManager.flush();
+```
+
+flush()는 영속성 컨텍스트에 누적된 변경 사항을 데이터베이스와 동기화하는 기능입니다.
+
+예를 들어 다음과 같은 상황을 생각해 보겠습니다.
+
+```java
+customer.changeUsername("newUser");
+```
+
+영속 상태인 엔티티가 변경되었고 해당 변경 사항이 영속성 컨텍스트에서 관리되고 있다면 flush() 시점에 SQL이 실행될 수 있습니다.
+
+하지만 flush() 자체가 트랜잭션을 커밋하는 것은 아닙니다.
+
+실제 데이터의 최종 반영은 트랜잭션 커밋과 연결됩니다.
+
+#### clear()
+
+```java
+entityManager.clear();
+```
+
+clear()는 영속성 컨텍스트에 등록된 모든 엔티티를 분리합니다.
+
+따라서 기존에 관리하던 엔티티는 Detached 상태가 됩니다.
+
+```text
+Persistence Context
+
+Customer 1
+Customer 2
+Customer 3
+
+       │
+       ▼
+
+clear()
+
+       │
+       ▼
+
+Persistence Context
+
+비어 있음
+```
+
+이러한 처리는 대량의 엔티티를 조회하는 배치에서 영속성 컨텍스트가 계속 커지는 문제를 완화하는 데 도움이 됩니다.
+
+#### JpaPagingItemReader에서 중요한 점
+
+JpaPagingItemReader는 페이지 단위로 영속성 컨텍스트를 정리합니다.
+
+따라서 조회한 엔티티는 일반적으로 Detached 상태로 반환됩니다.
+
+이 사실은 다음 두 가지 의미를 가집니다.
+
+첫 번째로 영속성 컨텍스트가 이전 페이지의 엔티티를 계속 관리하지 않아도 되므로 메모리 사용량을 줄이는 데 도움이 됩니다.
+
+두 번째로 반환한 엔티티에서 지연 로딩이 필요한 연관 객체에 접근하면 문제가 발생할 수 있습니다.
+
+따라서 연관 객체가 필요한 경우에는 조회 시점에 필요한 데이터를 함께 가져오는 전략을 고려해야 합니다.
+
+---
+
+### 예제: Customer와 Address의 일대일 연관관계
+
+이번에는 실제 JPA 엔티티 두 개를 이용하여 JpaPagingItemReader를 구성하겠습니다.
+
+예제에서는 Customer와 Address가 일대일 관계를 가집니다.
+
+각 Customer에는 하나의 Address가 연결됩니다.
+
+```text
+Customer
+    │
+    │ 1 : 1
+    ▼
+Address
+```
+
+데이터베이스 구조는 다음과 같습니다.
+
+```text
+CUSTOMER
+
+ID
+USERNAME
+
+
+ADDRESS
+
+ID
+CUSTOMER_ID
+LOCATION
+```
+
+Address 테이블은 CUSTOMER_ID 외래 키를 가지고 Customer를 참조합니다.
+
+따라서 Address가 연관관계의 주인입니다.
+
+---
+
+### Customer와 Address의 관계 설계
+
+JPA에서 양방향 일대일 연관관계를 설정할 때는 연관관계의 주인을 명확하게 지정해야 합니다.
+
+이번에는 Address가 외래 키를 가지고 있으므로 연관관계의 주인입니다.
+
+```mermaid
+erDiagram
+    CUSTOMER ||--o| ADDRESS : has
+
+    CUSTOMER {
+        bigint id PK
+        varchar username
+    }
+
+    ADDRESS {
+        bigint id PK
+        bigint customer_id FK
+        varchar location
+    }
+```
+
+Customer에서는 Address를 참조합니다.
+
+Address에서는 Customer를 참조합니다.
+
+다만 실제 외래 키는 Address 테이블에 존재합니다.
+
+따라서 Address에 `@JoinColumn`을 설정하고, Customer에는 `mappedBy`를 지정합니다.
+
+---
+
+### 1. 프로젝트 구조
+
+프로젝트는 다음과 같이 구성하겠습니다.
+
+```text
+src
+ └── main
+     ├── java
+     │   └── com/example/batch
+     │       ├── BatchApplication.java
+     │       │
+     │       ├── domain
+     │       │   ├── Customer.java
+     │       │   └── Address.java
+     │       │
+     │       └── config
+     │           └── JpaPagingBatchConfig.java
+     │
+     └── resources
+         ├── application.yml
+         ├── schema.sql
+         └── data.sql
+```
+
+---
+
+### 2. Gradle 의존성 설정
+
+Spring Boot 4.x와 Spring Batch 6.x를 사용하는 프로젝트를 기준으로 설명하겠습니다.
+
+필요한 의존성은 다음과 같습니다.
+
+```gradle
+dependencies {
+
+    implementation 'org.springframework.boot:spring-boot-starter-batch-jdbc'
+
+    implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+
+    runtimeOnly 'com.h2database:h2'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}
+```
+
+각 의존성은 다음 역할을 담당합니다.
+
+| 의존성 | 역할 |
+|---|---|
+| spring-boot-starter-batch-jdbc | Spring Batch와 JDBC 기반 JobRepository |
+| spring-boot-starter-data-jpa | JPA 및 Hibernate |
+| h2 | 예제 데이터베이스 |
+| spring-boot-starter-test | 테스트 환경 |
+
+이번 예제에서는 H2를 사용합니다.
+
+MySQL을 사용하는 경우에는 MySQL JDBC 드라이버와 연결 정보를 적용하면 됩니다.
+
+---
+
+### 3. Customer 엔티티 생성
+
+Customer 엔티티를 생성합니다.
+
+```java
+package com.example.batch.domain;
+
+import jakarta.persistence.Entity;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.Id;
+import jakarta.persistence.OneToOne;
+import jakarta.persistence.Table;
+
+@Entity
+@Table(name = "customer")
+public class Customer {
+
+    @Id
+    private Long id;
+
+    private String username;
+
+    @OneToOne(
+            mappedBy = "customer",
+            fetch = FetchType.LAZY
+    )
+    private Address address;
+
+    protected Customer() {
+    }
+
+    public Long getId() {
+        return id;
+    }
+
+    public String getUsername() {
+        return username;
+    }
+
+    public Address getAddress() {
+        return address;
+    }
+
+    @Override
+    public String toString() {
+
+        return "Customer{" +
+                "id=" + id +
+                ", username='" + username + '\'' +
+                '}';
+    }
+}
+```
+
+여기서 중요한 부분은 다음 설정입니다.
+
+```java
+@OneToOne(
+        mappedBy = "customer",
+        fetch = FetchType.LAZY
+)
+private Address address;
+```
+
+`mappedBy = "customer"`는 Customer가 연관관계의 주인이 아니라는 의미입니다.
+
+실제 외래 키는 Address 테이블에 존재합니다.
+
+`FetchType.LAZY`는 연관 객체를 필요할 때 조회하도록 지정하는 설정입니다.
+
+다만 **양방향 일대일 관계의 주인이 아닌 쪽에서는 Hibernate의 구현 방식과 바이트코드 향상 설정에 따라 지연 로딩이 기대대로 동작하지 않을 수 있습니다.**
+
+따라서 이 설정만으로 N+1 문제가 완전히 방지된다고 판단해서는 안 됩니다.
+
+이번 예제에서는 JPQL의 Fetch Join을 사용하여 Address를 함께 조회하겠습니다.
+
+---
+
+### 4. Address 엔티티 생성
+
+Address 엔티티는 Customer를 참조합니다.
+
+```java
+package com.example.batch.domain;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.OneToOne;
+import jakarta.persistence.Table;
+
+@Entity
+@Table(name = "address")
+public class Address {
+
+    @Id
+    private Long id;
+
+    @Column(nullable = false)
+    private String location;
+
+    @OneToOne(fetch = FetchType.LAZY)
+    @JoinColumn(
+            name = "customer_id",
+            nullable = false,
+            unique = true
+    )
+    private Customer customer;
+
+    protected Address() {
+    }
+
+    public Long getId() {
+        return id;
+    }
+
+    public String getLocation() {
+        return location;
+    }
+
+    public Customer getCustomer() {
+        return customer;
+    }
+}
+```
+
+여기서 중요한 부분은 다음과 같습니다.
+
+```java
+@JoinColumn(
+        name = "customer_id",
+        nullable = false,
+        unique = true
+)
+private Customer customer;
+```
+
+Address 테이블에 customer_id 외래 키가 생성되는 구조입니다.
+
+unique 제약조건은 하나의 Customer에 여러 Address가 연결되지 않도록 제한합니다.
+
+따라서 일대일 관계를 데이터베이스 수준에서도 보장할 수 있습니다.
+
+이번 예제는 SQL로 식별자를 직접 입력하므로 `@GeneratedValue`는 사용하지 않았습니다.
+
+실제 서비스에서 엔티티를 생성할 때 식별자를 자동으로 발급하려면 데이터베이스와 JPA 설정에 맞는 ID 생성 전략을 적용하면 됩니다.
+
+---
+
+### 5. 데이터베이스 테이블 생성
+
+예제에서는 테이블 구조를 명확하게 확인하기 위해 schema.sql을 사용하겠습니다.
+
+```sql
+CREATE TABLE customer (
+    id BIGINT PRIMARY KEY,
+    username VARCHAR(100) NOT NULL
+);
+
+CREATE TABLE address (
+    id BIGINT PRIMARY KEY,
+    customer_id BIGINT NOT NULL UNIQUE,
+    location VARCHAR(100) NOT NULL,
+
+    CONSTRAINT fk_address_customer
+        FOREIGN KEY (customer_id)
+        REFERENCES customer(id)
+);
+```
+
+이 SQL은 Customer와 Address 테이블을 생성합니다.
+
+Address에는 Customer를 참조하는 customer_id 외래 키가 존재합니다.
+
+---
+
+### 6. Customer와 Address 데이터 생성
+
+`data.sql` 파일을 생성하겠습니다.
+
+먼저 10개의 Customer 데이터를 입력합니다.
+
+```sql
+INSERT INTO customer (id, username)
+SELECT
+    X,
+    CONCAT('user', X)
+FROM SYSTEM_RANGE(1, 10);
+```
+
+다음으로 Address 데이터를 입력합니다.
+
+```sql
+INSERT INTO address (
+    id,
+    customer_id,
+    location
+)
+SELECT
+    X,
+    X,
+    CONCAT('Seoul-', X)
+FROM SYSTEM_RANGE(1, 10);
+```
+
+데이터는 다음과 같이 생성됩니다.
+
+#### Customer
+
+| ID | USERNAME |
+|---:|---|
+| 1 | user1 |
+| 2 | user2 |
+| 3 | user3 |
+| ... | ... |
+| 10 | user10 |
+
+#### Address
+
+| ID | CUSTOMER_ID | LOCATION |
+|---:|---:|---|
+| 1 | 1 | Seoul-1 |
+| 2 | 2 | Seoul-2 |
+| 3 | 3 | Seoul-3 |
+| ... | ... | ... |
+| 10 | 10 | Seoul-10 |
+
+각 Customer는 자신의 ID에 대응하는 Address를 가집니다.
+
+---
+
+### 7. Spring Boot 설정
+
+`application.yml` 파일을 생성합니다.
+
+```yaml
+spring:
+  application:
+    name: spring-batch-jpa-paging
+
+  datasource:
+    url: jdbc:h2:mem:batchdb
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+
+  sql:
+    init:
+      mode: always
+
+  jpa:
+    hibernate:
+      ddl-auto: none
+
+    show-sql: true
+
+    properties:
+      hibernate:
+        format_sql: true
+
+  batch:
+    jdbc:
+      initialize-schema: always
+
+    job:
+      enabled: true
+```
+
+이 설정에서는 H2 데이터베이스를 사용합니다.
+
+`spring.sql.init.mode=always`는 schema.sql과 data.sql을 실행하기 위한 설정입니다.
+
+`spring.jpa.hibernate.ddl-auto=none`은 Hibernate가 테이블을 자동으로 생성하거나 변경하지 않도록 지정합니다.
+
+이번 예제에서는 schema.sql로 직접 테이블을 생성하므로 none을 사용했습니다.
+
+`spring.jpa.show-sql=true`는 Hibernate가 실행하는 SQL을 확인하기 위한 설정입니다.
+
+`format_sql=true`는 SQL 로그의 가독성을 높입니다.
+
+실제 운영 환경에서는 SQL 로그가 지나치게 많이 출력되지 않도록 설정을 조절하는 것이 좋습니다.
+
+---
+
+### 8. JpaPagingItemReader 생성
+
+이제 JpaPagingItemReader를 생성하겠습니다.
+
+이번에는 먼저 Customer만 조회하는 가장 단순한 형태를 살펴보겠습니다.
+
+```java
+@Bean
+@StepScope
+public JpaPagingItemReader<Customer> customerReader(
+        EntityManagerFactory entityManagerFactory
+) {
+
+    return new JpaPagingItemReaderBuilder<Customer>()
+            .name("customerJpaPagingReader")
+            .entityManagerFactory(entityManagerFactory)
+            .pageSize(10)
+            .queryString("""
+                    SELECT c
+                    FROM Customer c
+                    ORDER BY c.id
+                    """)
+            .saveState(true)
+            .build();
+}
+```
+
+설정은 매우 간단합니다.
+
+EntityManagerFactory를 전달합니다.
+
+Page Size를 10으로 지정합니다.
+
+JPQL을 설정합니다.
+
+마지막으로 build()를 호출하여 Reader를 생성합니다.
+
+#### 조회 과정
+
+현재 Customer 데이터는 10건입니다.
+
+Page Size도 10입니다.
+
+따라서 최초 페이지 조회에서 10건의 Customer를 가져옵니다.
+
+```text
+Page 0
+
+Customer 1
+Customer 2
+Customer 3
+Customer 4
+Customer 5
+Customer 6
+Customer 7
+Customer 8
+Customer 9
+Customer 10
+```
+
+이후 read()가 호출될 때마다 Customer 객체를 하나씩 반환합니다.
+
+---
+
+### 9. 전체 Job과 Step 구성
+
+이제 JpaPagingItemReader를 사용하는 Job과 Step을 구성하겠습니다.
+
+이번에는 Customer의 Address 정보까지 출력하겠습니다.
+
+따라서 JPQL에서 Fetch Join을 사용하여 연관 객체를 함께 조회하도록 구성합니다.
+
+```java
+package com.example.batch.config;
+
+import com.example.batch.domain.Customer;
+
+import jakarta.persistence.EntityManagerFactory;
+
+import org.springframework.batch.core.configuration.annotation.StepScope;
+
+import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.builder.JobBuilder;
+
+import org.springframework.batch.core.repository.JobRepository;
+
+import org.springframework.batch.core.step.Step;
+import org.springframework.batch.core.step.builder.StepBuilder;
+
+import org.springframework.batch.infrastructure.item.ItemWriter;
+
+import org.springframework.batch.infrastructure.item.database.JpaPagingItemReader;
+
+import org.springframework.batch.infrastructure.item.database.builder.JpaPagingItemReaderBuilder;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import org.springframework.transaction.PlatformTransactionManager;
+
+@Configuration
+public class JpaPagingBatchConfig {
+
+    @Bean
+    public Job customerJob(
+            JobRepository jobRepository,
+            Step customerStep
+    ) {
+
+        return new JobBuilder(
+                "customerJob",
+                jobRepository
+        )
+                .start(customerStep)
+                .build();
+    }
+
+    @Bean
+    public Step customerStep(
+            JobRepository jobRepository,
+            PlatformTransactionManager transactionManager,
+            JpaPagingItemReader<Customer> customerReader,
+            ItemWriter<Customer> customerWriter
+    ) {
+
+        return new StepBuilder(
+                "customerStep",
+                jobRepository
+        )
+                .<Customer, Customer>chunk(10)
+                .transactionManager(transactionManager)
+                .reader(customerReader)
+                .writer(customerWriter)
+                .build();
+    }
+
+    @Bean
+    @StepScope
+    public JpaPagingItemReader<Customer> customerReader(
+            EntityManagerFactory entityManagerFactory
+    ) {
+
+        return new JpaPagingItemReaderBuilder<Customer>()
+                .name("customerJpaPagingReader")
+                .entityManagerFactory(entityManagerFactory)
+                .pageSize(10)
+                .queryString("""
+                        SELECT c
+                        FROM Customer c
+                        LEFT JOIN FETCH c.address
+                        ORDER BY c.id
+                        """)
+                .saveState(true)
+                .build();
+    }
+
+    @Bean
+    public ItemWriter<Customer> customerWriter() {
+
+        return chunk -> {
+
+            System.out.println(
+                    "WRITE CHUNK SIZE: " + chunk.size()
+            );
+
+            for (Customer customer : chunk) {
+
+                String location =
+                        customer.getAddress() != null
+                                ? customer.getAddress().getLocation()
+                                : "NO_ADDRESS";
+
+                System.out.println(
+                        "Customer ID: " + customer.getId()
+                                + ", username: "
+                                + customer.getUsername()
+                                + ", location: "
+                                + location
+                );
+            }
+        };
+    }
+}
+```
+
+이번 예제에서 가장 중요한 부분은 다음 JPQL입니다.
+
+```java
+.queryString("""
+        SELECT c
+        FROM Customer c
+        LEFT JOIN FETCH c.address
+        ORDER BY c.id
+        """)
+```
+
+Customer와 Address를 Fetch Join으로 조회합니다.
+
+따라서 Customer 객체를 반환할 때 Address 정보도 함께 초기화할 수 있습니다.
+
+이후 Reader가 영속성 컨텍스트를 정리하더라도 이미 조회한 Address의 location 값을 사용할 수 있습니다.
+
+---
+
+### 10. Spring Boot 실행 클래스
+
+```java
+package com.example.batch;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BatchApplication {
+
+    public static void main(String[] args) {
+
+        SpringApplication.run(
+                BatchApplication.class,
+                args
+        );
+    }
+}
+```
+
+이후 애플리케이션을 실행합니다.
+
+```bash
+./gradlew bootRun
+```
+
+명령을 실행하면 Spring Boot가 시작되고 Job이 실행됩니다.
+
+---
+
+### 11. 실행 결과
+
+현재 Customer 테이블에는 10건의 데이터가 존재합니다.
+
+Page Size와 Chunk Size는 모두 10입니다.
+
+```text
+Page Size = 10
+
+Chunk Size = 10
+
+Customer Count = 10
+```
+
+따라서 첫 번째 페이지에서 10건을 조회합니다.
+
+이후 10개의 Customer 객체가 하나의 Chunk로 구성됩니다.
+
+예상 출력은 다음과 같습니다.
+
+```text
+WRITE CHUNK SIZE: 10
+
+Customer ID: 1, username: user1, location: Seoul-1
+Customer ID: 2, username: user2, location: Seoul-2
+Customer ID: 3, username: user3, location: Seoul-3
+Customer ID: 4, username: user4, location: Seoul-4
+Customer ID: 5, username: user5, location: Seoul-5
+Customer ID: 6, username: user6, location: Seoul-6
+Customer ID: 7, username: user7, location: Seoul-7
+Customer ID: 8, username: user8, location: Seoul-8
+Customer ID: 9, username: user9, location: Seoul-9
+Customer ID: 10, username: user10, location: Seoul-10
+```
+
+여기서 Customer와 Address의 데이터가 정상적으로 연결된 것을 확인할 수 있습니다.
+
+다만 **이러한 객체 그래프 탐색이 성공했다고 해서 Reader의 영속성 컨텍스트나 트랜잭션이 Writer까지 유지되고 있다고 단정해서는 안 됩니다.**
+
+이번 예제는 Fetch Join을 통해 Address 객체를 미리 초기화했기 때문에 Reader의 영속성 컨텍스트가 정리된 이후에도 해당 값을 사용할 수 있는 구조입니다.
+
+---
+
+### 조회 SQL이 두 번 실행되는 이유
+
+이번 예제에서는 Customer 데이터가 정확히 10건입니다.
+
+Page Size도 10입니다.
+
+이 경우 SQL이 두 번 실행될 수 있습니다.
+
+첫 번째 SQL은 실제 데이터 10건을 조회하기 위한 것입니다.
+
+```sql
+SELECT
+    c.id,
+    c.username,
+    a.id,
+    a.customer_id,
+    a.location
+FROM customer c
+LEFT JOIN address a
+    ON c.id = a.customer_id
+ORDER BY c.id
+OFFSET 0 ROWS
+FETCH FIRST 10 ROWS ONLY;
+```
+
+이 SQL은 동작을 설명하기 위한 예시이며 실제 생성 SQL은 Hibernate 버전과 DBMS에 따라 달라질 수 있습니다.
+
+첫 번째 조회 결과는 10건입니다.
+
+```text
+Page 0
+
+Customer 1 ~ 10
+```
+
+이후 Spring Batch는 더 이상 읽을 데이터가 존재하는지 확인해야 합니다.
+
+현재 페이지에 정확히 10건이 존재했기 때문에 조회 대상이 모두 소진되었는지 아직 알 수 없습니다.
+
+따라서 다음 페이지를 조회합니다.
+
+```sql
+SELECT
+    c.id,
+    c.username,
+    a.id,
+    a.customer_id,
+    a.location
+FROM customer c
+LEFT JOIN address a
+    ON c.id = a.customer_id
+ORDER BY c.id
+OFFSET 10 ROWS
+FETCH FIRST 10 ROWS ONLY;
+```
+
+두 번째 조회 결과는 0건입니다.
+
+```text
+Page 1
+
+조회 결과 없음
+```
+
+이때 Reader는 더 이상 읽을 데이터가 없다고 판단하고 null을 반환합니다.
+
+따라서 **동일한 형태의 SQL이 두 번 실행되었다고 해서 동일한 데이터가 중복 처리된 것은 아닙니다.**
+
+첫 번째 SQL은 실제 데이터를 조회하기 위한 것입니다.
+
+두 번째 SQL은 추가 데이터가 존재하는지 확인하는 역할을 합니다.
+
+---
+
+### Page Size를 4로 변경하면 어떻게 될까?
+
+이번에는 Page Size를 4로 변경하겠습니다.
+
+```java
+.pageSize(4)
+```
+
+Chunk Size는 10으로 유지합니다.
+
+```java
+.<Customer, Customer>chunk(10)
+```
+
+전체 Customer 데이터는 10건입니다.
+
+따라서 다음과 같이 조회됩니다.
+
+```text
+Page 0
+    ├── Customer 1
+    ├── Customer 2
+    ├── Customer 3
+    └── Customer 4
+
+Page 1
+    ├── Customer 5
+    ├── Customer 6
+    ├── Customer 7
+    └── Customer 8
+
+Page 2
+    ├── Customer 9
+    └── Customer 10
+```
+
+실제 데이터를 포함하는 페이지는 세 개입니다.
+
+하지만 Chunk Size는 10입니다.
+
+따라서 세 번의 페이지 조회를 통해 읽은 Customer 객체 10개가 하나의 Chunk에 포함됩니다.
+
+```text
+Page 0: 4건
+
+Page 1: 4건
+
+Page 2: 2건
+
+       │
+       ▼
+
+Chunk 1: 10건
+```
+
+여기서 중요한 것은 Page Size와 Chunk Size가 반드시 같아야 하는 것은 아니라는 점입니다.
+
+Page Size는 데이터베이스 조회 크기를 결정합니다.
+
+Chunk Size는 Spring Batch의 처리 및 커밋 단위를 결정합니다.
+
+---
+
+### JpaPagingItemReader에서 발생하는 N+1 문제
+
+이제 이번 예제에서 중요한 JPA 연관관계 조회 문제를 살펴보겠습니다.
+
+Customer와 Address는 일대일 관계입니다.
+
+```text
+Customer 1 ── Address 1
+
+Customer 2 ── Address 2
+
+Customer 3 ── Address 3
+```
+
+일반적인 JPQL로 Customer만 조회한다고 가정하겠습니다.
+
+```java
+.queryString("""
+        SELECT c
+        FROM Customer c
+        ORDER BY c.id
+        """)
+```
+
+이 쿼리는 Customer를 조회합니다.
+
+하지만 JPA 구현체가 Address 연관관계를 추가로 조회해야 할 수 있습니다.
+
+특히 일대일 연관관계에서 즉시 로딩이 적용되거나, 주인이 아닌 쪽의 연관 객체 존재 여부를 확인해야 한다면 추가 SQL이 발생할 수 있습니다.
+
+예를 들어 Customer를 조회하기 위한 SQL이 한 번 실행됩니다.
+
+```sql
+SELECT
+    c.id,
+    c.username
+FROM customer c
+ORDER BY c.id;
+```
+
+이후 Address를 조회하기 위한 SQL이 각각 실행될 수 있습니다.
+
+```sql
+SELECT *
+FROM address
+WHERE customer_id = 1;
+```
+
+```sql
+SELECT *
+FROM address
+WHERE customer_id = 2;
+```
+
+```sql
+SELECT *
+FROM address
+WHERE customer_id = 3;
+```
+
+이러한 방식으로 SQL이 반복 실행된다면 N+1 문제가 발생할 수 있습니다.
+
+---
+
+### N+1 문제란?
+
+N+1 문제는 연관된 데이터를 조회할 때 최초 조회 SQL 외에 각 데이터에 대한 추가 조회 SQL이 반복 실행되는 현상입니다.
+
+예를 들어 Customer가 10건이라고 가정하겠습니다.
+
+Customer 조회에 SQL 1회가 실행됩니다.
+
+그리고 각 Customer의 Address를 조회하기 위해 10회의 SQL이 추가로 실행될 수 있습니다.
+
+```text
+Customer 조회
+     │
+     ▼
+SELECT Customer
+
+SQL 1회
+     │
+     ▼
+Customer 10건
+     │
+     ├── Address 1 조회
+     ├── Address 2 조회
+     ├── Address 3 조회
+     │
+     ...
+     │
+     └── Address 10 조회
+
+추가 SQL 10회
+```
+
+따라서 전체 SQL 실행 횟수는 다음과 같습니다.
+
+```text
+전체 SQL 실행 횟수
+
+= 최초 조회 1회 + 연관 객체 조회 10회
+
+= 11회
+```
+
+이것이 대표적인 N+1 문제입니다.
+
+대량 데이터를 처리하는 배치에서는 이러한 문제가 처리 성능에 큰 영향을 줄 수 있습니다.
+
+예를 들어 Customer가 10만 건이고 각 Customer의 Address 조회가 개별 SQL로 실행된다면 매우 많은 데이터베이스 요청이 발생할 수 있습니다.
+
+다만 모든 일대일 연관관계에서 항상 N+1 문제가 발생하는 것은 아닙니다.
+
+실제 추가 조회 여부는 연관관계의 방향, FetchType, Hibernate의 로딩 전략, 바이트코드 향상 설정, 캐시 상태 등에 따라 달라집니다.
+
+---
+
+### Fetch Join을 이용한 N+1 문제 개선
+
+Fetch Join은 연관된 엔티티를 함께 조회하는 기능입니다.
+
+이번 예제에서는 Customer와 Address가 일대일 관계이므로 Fetch Join을 적용할 수 있습니다.
+
+```java
+.queryString("""
+        SELECT c
+        FROM Customer c
+        LEFT JOIN FETCH c.address
+        ORDER BY c.id
+        """)
+```
+
+여기서 중요한 부분은 다음과 같습니다.
+
+```sql
+LEFT JOIN FETCH c.address
+```
+
+이 설정은 Customer를 조회할 때 Address도 함께 가져오도록 지정합니다.
+
+개념적으로 다음과 같은 SQL이 실행될 수 있습니다.
+
+```sql
+SELECT
+    c.id,
+    c.username,
+    a.id,
+    a.customer_id,
+    a.location
+FROM customer c
+LEFT JOIN address a
+    ON c.id = a.customer_id
+ORDER BY c.id;
+```
+
+이렇게 하면 Customer와 Address를 하나의 SQL 결과로 가져올 수 있습니다.
+
+```text
+Database
+    │
+    ▼
+Customer + Address JOIN
+    │
+    ▼
+Customer 1 ── Address 1
+Customer 2 ── Address 2
+Customer 3 ── Address 3
+    │
+    ▼
+Java 객체 매핑
+```
+
+따라서 별도의 Address 조회 SQL을 줄일 수 있습니다.
+
+---
+
+### Fetch Join과 일반 Join의 차이
+
+일반 Join과 Fetch Join은 비슷해 보이지만 목적이 다릅니다.
+
+#### 일반 Join
+
+```java
+SELECT c
+FROM Customer c
+JOIN c.address a
+ORDER BY c.id
+```
+
+일반 Join은 연관 테이블을 이용하여 조회 조건을 구성할 수 있습니다.
+
+하지만 일반 Join 자체가 Address 엔티티를 반드시 초기화한다는 의미는 아닙니다.
+
+#### Fetch Join
+
+```java
+SELECT c
+FROM Customer c
+JOIN FETCH c.address
+ORDER BY c.id
+```
+
+Fetch Join은 Customer와 함께 Address 엔티티도 조회하여 초기화하도록 요청합니다.
+
+#### 비교
+
+| 구분 | 일반 Join | Fetch Join |
+|---|---|---|
+| 주요 목적 | 조회 조건 및 데이터 결합 | 연관 엔티티 함께 조회 |
+| 연관 객체 초기화 | 반드시 보장하지 않음 | 초기화 목적 |
+| N+1 개선 | 조회 방식에 따라 다름 | 개선에 유용 |
+| JPQL 문법 | JOIN | JOIN FETCH |
+| 사용 시점 | 조건 검색, 결과 결합 | 연관 객체가 필요한 조회 |
+
+이번 예제에서는 Customer의 Address.location을 출력해야 하므로 Fetch Join이 적합합니다.
+
+---
+
+### Fetch Join을 사용해도 페이징이 정상적으로 동작할까?
+
+이 부분은 반드시 구분해야 합니다.
+
+**일대일 관계의 Fetch Join과 일대다 컬렉션의 Fetch Join은 페이징 처리에서 서로 다른 특성을 가집니다.**
+
+#### 일대일 관계
+
+이번 예제의 구조는 다음과 같습니다.
+
+```text
+Customer 1 ── Address 1
+
+Customer 2 ── Address 2
+
+Customer 3 ── Address 3
+```
+
+Customer 한 건에 Address가 최대 한 건이므로 정상적인 일대일 관계에서는 Join으로 인해 Customer 행 수가 여러 배로 증가하지 않습니다.
+
+따라서 일반적으로 일대일 연관관계의 Fetch Join은 페이징과 함께 사용할 수 있습니다.
+
+#### 일대다 관계
+
+반면 다음과 같은 구조를 생각해 보겠습니다.
+
+```text
+Customer 1
+    │
+    ├── Order 1
+    ├── Order 2
+    └── Order 3
+
+Customer 2
+    │
+    ├── Order 4
+    └── Order 5
+```
+
+Customer와 Order는 일대다 관계입니다.
+
+이 관계를 Fetch Join하면 SQL 결과에서 Customer가 여러 행으로 중복될 수 있습니다.
+
+```text
+Customer 1 + Order 1
+
+Customer 1 + Order 2
+
+Customer 1 + Order 3
+
+Customer 2 + Order 4
+
+Customer 2 + Order 5
+```
+
+이 상태에서 단순하게 SQL 결과 행에 LIMIT를 적용하면 의도한 Customer 개수와 실제 조회 결과가 달라질 수 있습니다.
+
+따라서 컬렉션 Fetch Join과 페이징을 함께 사용할 때는 Hibernate 버전 및 DBMS의 지원 방식을 확인해야 합니다.
+
+일부 Hibernate 버전에서는 컬렉션 Fetch Join과 페이징을 함께 사용하면 SQL 수준에서 페이징을 적용하지 못하고 메모리에서 페이징하는 문제가 발생할 수 있습니다.
+
+반면 Hibernate 7.4에서는 지원되는 DBMS에서 서브쿼리 기반 페이징을 이용하여 이러한 문제를 처리하는 기능이 개선되었습니다.
+
+따라서 모든 Hibernate 버전에서 컬렉션 Fetch Join 페이징이 반드시 메모리 페이징으로 동작한다고 단정할 수는 없습니다.
+
+실무에서는 실행되는 SQL과 실제 조회 행 수를 확인하는 것이 중요합니다.
+
+---
+
+### JpaPagingItemReader의 영속성 컨텍스트와 지연 로딩
+
+이번에는 Fetch Join이 중요한 또 다른 이유를 살펴보겠습니다.
+
+JpaPagingItemReader는 페이지를 조회한 뒤 영속성 컨텍스트를 정리합니다.
+
+따라서 조회한 엔티티는 Detached 상태가 됩니다.
+
+이 상태에서 초기화되지 않은 지연 로딩 연관관계에 접근하면 문제가 발생할 수 있습니다.
+
+예를 들어 다음 코드가 있다고 가정하겠습니다.
+
+```java
+Customer customer = reader.read();
+
+String location =
+        customer.getAddress().getLocation();
+```
+
+만약 Address가 초기화되지 않았고 Customer가 이미 영속성 컨텍스트에서 분리된 상태라면 `LazyInitializationException`이 발생할 수 있습니다.
+
+개념적으로 다음과 같습니다.
+
+```text
+Customer 조회
+     │
+     ▼
+Customer 엔티티
+     │
+     ▼
+영속성 컨텍스트 clear()
+     │
+     ▼
+Customer Detached
+     │
+     ▼
+초기화되지 않은 Address 접근
+     │
+     ▼
+LazyInitializationException 가능
+```
+
+반면 Fetch Join을 사용하면 Address를 함께 초기화할 수 있습니다.
+
+```java
+SELECT c
+FROM Customer c
+LEFT JOIN FETCH c.address
+ORDER BY c.id
+```
+
+이 경우 개념적으로 다음과 같습니다.
+
+```text
+Customer + Address 조회
+        │
+        ▼
+두 객체 초기화
+        │
+        ▼
+영속성 컨텍스트 clear()
+        │
+        ▼
+Detached 상태
+        │
+        ▼
+이미 초기화된 Address.location 접근
+        │
+        ▼
+정상 처리
+```
+
+따라서 **JpaPagingItemReader에서 연관 객체의 값을 사용해야 한다면 해당 연관 객체가 Reader에서 반환되기 전에 초기화되는지 확인해야 합니다.**
+
+이 점은 일반적인 웹 서비스의 JPA 처리와 구분하여 이해할 필요가 있습니다.
+
+---
+
+### JpaPagingItemReader의 재시작 처리
+
+JpaPagingItemReader는 ExecutionContext에 읽기 상태를 저장하여 재시작을 지원합니다.
+
+예를 들어 총 100건의 Customer가 존재한다고 가정하겠습니다.
+
+Page Size와 Chunk Size는 모두 10입니다.
+
+```text
+Page 0
+Customer 1 ~ 10
+COMMIT
+
+Page 1
+Customer 11 ~ 20
+COMMIT
+
+Page 2
+Customer 21 ~ 30
+ERROR
+```
+
+Chunk 0과 Chunk 1은 정상적으로 커밋되었습니다.
+
+따라서 마지막으로 저장된 읽기 위치는 20입니다.
+
+배치가 재시작하면 Reader는 ExecutionContext를 통해 이전 읽기 위치를 복원할 수 있습니다.
+
+이때 이전 EntityManager나 조회 결과 List를 그대로 복원하는 것은 아닙니다.
+
+새로운 EntityManager와 Query를 이용하여 저장된 위치에 해당하는 데이터를 다시 조회합니다.
+
+---
+
+### 재시작 시 데이터가 변경되면 발생하는 문제
+
+JpaPagingItemReader는 일반적으로 OFFSET 기반 페이징을 사용합니다.
+
+따라서 조회 대상 데이터의 순서나 개수가 변경되면 재시작 시 문제가 발생할 수 있습니다.
+
+예를 들어 다음 데이터가 있다고 가정하겠습니다.
+
+```text
+READY 데이터
+
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+```
+
+Page Size는 5입니다.
+
+첫 번째 페이지를 조회합니다.
+
+```sql
+SELECT *
+FROM customer
+WHERE status = 'READY'
+ORDER BY id
+LIMIT 5 OFFSET 0;
+```
+
+결과는 다음과 같습니다.
+
+```text
+1
+2
+3
+4
+5
+```
+
+이후 Writer가 처리한 데이터를 DONE으로 변경했다고 가정하겠습니다.
+
+```sql
+UPDATE customer
+SET status = 'DONE'
+WHERE id IN (1, 2, 3, 4, 5);
+```
+
+이제 READY 상태인 데이터는 다음과 같습니다.
+
+```text
+6
+7
+8
+9
+10
+```
+
+그런데 다음 페이지에서 OFFSET 5를 적용하면 어떻게 될까요?
+
+```sql
+SELECT *
+FROM customer
+WHERE status = 'READY'
+ORDER BY id
+LIMIT 5 OFFSET 5;
+```
+
+현재 READY 상태 데이터는 5건뿐입니다.
+
+따라서 OFFSET 5를 적용하면 조회 결과가 없습니다.
+
+이로 인해 아직 처리하지 않은 6~10번 데이터가 누락될 수 있습니다.
+
+따라서 **JpaPagingItemReader에서 조회한 데이터의 상태를 변경하는 배치를 구성할 때는 조회 대상 집합의 변화에 특히 주의해야 합니다.**
+
+단순히 ORDER BY를 지정하는 것만으로 해결되는 문제는 아닙니다.
+
+---
+
+### 실무에서의 활용
+
+#### 1. Page Size와 Chunk Size를 반드시 동일하게 설정해야 할까?
+
+두 값은 반드시 같아야 하는 것은 아닙니다.
+
+Page Size는 JPA 조회 크기를 결정합니다.
+
+Chunk Size는 Spring Batch의 처리 및 커밋 단위를 결정합니다.
+
+다만 Page Size와 Chunk Size를 동일하게 설정하면 페이지 조회와 Chunk 처리의 경계가 맞아떨어져 운영과 성능 분석이 쉬울 수 있습니다.
+
+예를 들어 다음과 같습니다.
+
+```text
+Page Size = 100
+
+Chunk Size = 100
+```
+
+하지만 다음과 같은 설정도 가능합니다.
+
+```text
+Page Size = 500
+
+Chunk Size = 100
+```
+
+이 경우 한 번의 페이지 조회로 가져온 500건을 여러 Chunk에 나누어 처리할 수 있습니다.
+
+따라서 실제 성능을 측정하여 적절한 값을 결정하는 것이 좋습니다.
+
+#### 2. 페이지 크기가 크면 영속성 컨텍스트의 메모리 사용량도 증가할 수 있다
+
+JpaPagingItemReader는 페이지 단위로 영속성 컨텍스트를 정리합니다.
+
+하지만 페이지 조회 도중에는 해당 페이지의 엔티티 객체를 생성해야 합니다.
+
+따라서 Page Size가 지나치게 크면 많은 객체가 한꺼번에 생성될 수 있습니다.
+
+예를 들어 다음과 같은 설정은 메모리 사용량을 증가시킬 수 있습니다.
+
+```java
+.pageSize(50000)
+```
+
+특히 Customer에 여러 연관 객체가 포함되어 있다면 객체 그래프의 크기가 더 커질 수 있습니다.
+
+따라서 Page Size는 조회 건수뿐 아니라 실제 객체 크기까지 고려해야 합니다.
+
+#### 3. 조회한 엔티티가 Detached 상태라는 점을 고려
+
+JpaPagingItemReader는 페이지별로 영속성 컨텍스트를 정리합니다.
+
+따라서 조회한 엔티티를 Writer에서 변경하더라도 자동 변경 감지가 적용되지 않을 수 있습니다.
+
+예를 들어 다음과 같은 코드를 작성했다고 가정하겠습니다.
+
+```java
+customer.changeUsername("changed");
+```
+
+이 코드만으로 데이터베이스에 UPDATE SQL이 실행된다고 보장할 수 없습니다.
+
+변경 내용을 저장해야 한다면 Writer에서 명시적인 영속화 전략을 적용해야 합니다.
+
+예를 들어 EntityManager의 merge()를 이용하거나 별도의 UPDATE SQL을 실행하는 방식 등을 고려할 수 있습니다.
+
+#### 4. Fetch Join은 필요한 연관관계에만 적용
+
+Fetch Join은 N+1 문제를 개선하는 데 도움이 됩니다.
+
+하지만 모든 연관관계를 무조건 Fetch Join하는 것은 적절하지 않을 수 있습니다.
+
+연관 객체가 많아지면 조회 결과의 크기도 증가할 수 있기 때문입니다.
+
+특히 컬렉션 Fetch Join은 페이징과 결합했을 때 주의가 필요합니다.
+
+따라서 배치에서 실제로 필요한 데이터만 조회하는 것이 중요합니다.
+
+#### 5. DTO Projection을 이용하여 조회 비용 줄이기
+
+배치에서 엔티티를 수정할 필요가 없다면 DTO Projection을 고려할 수 있습니다.
+
+예를 들어 다음과 같은 DTO가 있다고 가정하겠습니다.
+
+```java
+public record CustomerAddressDto(
+        Long customerId,
+        String username,
+        String location
+) {
+}
+```
+
+JPQL에서는 다음과 같이 조회할 수 있습니다.
+
+```java
+SELECT new com.example.batch.dto.CustomerAddressDto(
+    c.id,
+    c.username,
+    a.location
+)
+FROM Customer c
+LEFT JOIN c.address a
+ORDER BY c.id
+```
+
+이 방식은 Customer와 Address 엔티티 전체를 반환하지 않고 필요한 데이터만 DTO로 조회합니다.
+
+따라서 엔티티 관리 비용과 불필요한 객체 그래프 생성을 줄이는 데 도움이 될 수 있습니다.
+
+특히 조회 전용 배치에서는 유용한 방법입니다.
+
+#### 6. 조회 결과에는 반드시 안정적인 정렬 기준을 지정
+
+JpaPagingItemReader의 queryString에는 ORDER BY를 명시하는 것이 좋습니다.
+
+```java
+.queryString("""
+        SELECT c
+        FROM Customer c
+        ORDER BY c.id
+        """)
+```
+
+ORDER BY가 없다면 조회 결과의 순서가 보장되지 않습니다.
+
+특히 페이지마다 새로운 SQL이 실행되므로 순서가 달라지면 중복이나 누락이 발생할 수 있습니다.
+
+가능하다면 Primary Key와 같이 고유한 정렬 기준을 사용해야 합니다.
+
+#### 7. 조회 대상 데이터가 변경되는 배치에서는 OFFSET에 주의
+
+JpaPagingItemReader는 일반적으로 OFFSET 기반으로 페이지를 조회합니다.
+
+따라서 Reader가 조회한 데이터의 상태를 변경하여 다음 조회에서 제외되는 구조에서는 데이터 누락 문제가 발생할 수 있습니다.
+
+이러한 작업에서는 처리 대상의 ID를 먼저 확정하거나, 변경되지 않는 조회 조건을 사용하거나, 별도의 처리 상태 테이블을 관리하는 방식 등을 고려해야 합니다.
+
+#### 8. 재시작 가능한 배치에서는 입력 데이터 집합을 안정적으로 유지
+
+ExecutionContext는 읽기 위치를 저장하지만 데이터베이스의 조회 결과 자체를 저장하는 것은 아닙니다.
+
+따라서 재시작 전에 데이터가 추가되거나 삭제되면 이전 위치와 실제 조회 결과가 달라질 수 있습니다.
+
+정산이나 데이터 이관처럼 정확한 처리 건수가 중요한 작업에서는 배치 실행 시점의 처리 대상을 명확하게 정의해야 합니다.
+
+#### 9. Reader의 트랜잭션과 Writer의 트랜잭션을 구분
+
+JpaPagingItemReader는 기본적으로 페이지 조회를 위한 자체 트랜잭션을 사용합니다.
+
+반면 Writer의 저장 작업은 Chunk 트랜잭션에서 수행될 수 있습니다.
+
+따라서 Reader에서 조회한 엔티티를 Writer에서 수정한다고 해서 동일한 영속성 컨텍스트가 유지된다고 생각해서는 안 됩니다.
+
+특히 EntityManager의 변경 감지에 의존하는 구조에서는 문제가 발생할 수 있습니다.
+
+#### 10. Lazy Loading이 필요한 데이터를 미리 조회
+
+JpaPagingItemReader는 페이지 조회 후 영속성 컨텍스트를 정리합니다.
+
+따라서 초기화되지 않은 연관 객체를 Processor나 Writer에서 접근하면 예외가 발생할 수 있습니다.
+
+이러한 경우 Fetch Join이나 EntityGraph, DTO Projection 등을 고려할 수 있습니다.
+
+단, 각 방식은 조회 결과의 크기와 SQL 실행 방식에 영향을 줄 수 있으므로 실제 쿼리를 확인해야 합니다.
+
+#### 11. Fetch Join과 페이징의 조합을 검증
+
+일대일이나 다대일 연관관계의 Fetch Join은 일반적으로 페이징과 함께 사용하기 좋습니다.
+
+반면 일대다 컬렉션의 Fetch Join은 Hibernate 버전과 DBMS에 따라 성능 특성이 달라질 수 있습니다.
+
+특히 구버전 Hibernate에서는 컬렉션 Fetch Join과 페이징을 함께 사용하면 메모리에서 페이징하는 문제가 발생할 수 있습니다.
+
+따라서 운영 환경에서 실제로 생성되는 SQL에 LIMIT 또는 OFFSET이 적용되는지 확인해야 합니다.
+
+#### 12. 멀티스레드 환경에서는 Reader의 상태 관리에 주의
+
+JpaPagingItemReader는 페이지 조회와 읽기 상태를 관리하는 내부 동기화 기능을 제공합니다.
+
+하지만 멀티스레드 환경에서 여러 스레드가 하나의 Reader를 공유한다면 재시작 상태 관리에 문제가 발생할 수 있습니다.
+
+따라서 여러 스레드에서 Reader를 공유하는 경우에는 다음 설정을 고려해야 합니다.
+
+```java
+.saveState(false)
+```
+
+이 설정은 Reader의 ExecutionContext 상태 저장을 비활성화합니다.
+
+다만 체크포인트 기반 재시작 기능을 사용할 수 없으므로 별도의 재처리 전략이 필요합니다.
+
+병렬 처리가 중요하다면 Partitioning을 이용하여 각 Step이 독립적인 Reader를 사용하도록 구성하는 방법도 고려할 수 있습니다.
+
+#### 13. 대용량 처리에서는 Page Size에 따른 SQL 실행 횟수를 측정
+
+예를 들어 100만 건의 데이터를 처리한다고 가정하겠습니다.
+
+| Page Size | 데이터가 포함되는 최소 페이지 수 |
+|---:|---:|
+| 100 | 10,000 |
+| 500 | 2,000 |
+| 1,000 | 1,000 |
+| 5,000 | 200 |
+| 10,000 | 100 |
+
+Page Size가 작으면 페이지 조회 SQL 실행 횟수가 증가합니다.
+
+반대로 Page Size가 크면 한 번에 많은 엔티티 객체를 생성하게 됩니다.
+
+따라서 SQL 실행 횟수와 메모리 사용량 사이의 균형을 고려해야 합니다.
+
+#### 14. N+1 문제를 SQL 로그로 확인
+
+JPA에서는 객체를 조회하는 코드만으로 실제 SQL 실행 횟수를 판단하기 어렵습니다.
+
+따라서 다음 사항을 확인하는 것이 좋습니다.
+
+- Customer 조회 SQL 실행 횟수
+- Address 조회 SQL 실행 횟수
+- Fetch Join 적용 전후 차이
+- 페이지별 실제 조회 건수
+- Page Size에 따른 SQL 실행 횟수
+- 영속성 컨텍스트 및 Heap 사용량
+
+특히 배치에서는 소량의 데이터로 실행했을 때 드러나지 않았던 N+1 문제가 대량 처리에서 심각한 병목으로 이어질 수 있습니다.
+
+#### 15. JDBC Paging과 JPA Paging을 목적에 따라 선택
+
+JDBC Paging과 JPA Paging은 서로 다른 장점을 가지고 있습니다.
+
+JDBC Paging은 RowMapper를 이용하여 필요한 데이터를 직접 Java 객체로 변환할 수 있습니다.
+
+JPA Paging은 엔티티 매핑과 연관관계 조회 기능을 활용할 수 있습니다.
+
+따라서 단순한 대량 조회 작업이라면 JDBC 기반 처리가 유리할 수 있습니다.
+
+반면 기존 도메인 모델과 JPA 엔티티의 연관관계를 활용해야 한다면 JpaPagingItemReader가 적합할 수 있습니다.
+
+하지만 실제 성능은 SQL 실행 계획, 조회 건수, 객체 크기, 인덱스, JPA 구현체 등에 영향을 받으므로 측정을 통해 판단해야 합니다.
+
+---
+
+### JdbcCursorItemReader, JdbcPagingItemReader, JpaCursorItemReader, JpaPagingItemReader 비교
+
+지금까지 살펴본 네 가지 데이터베이스 Reader를 비교하겠습니다.
+
+| 구분 | JdbcCursorItemReader | JdbcPagingItemReader | JpaCursorItemReader | JpaPagingItemReader |
+|---|---|---|---|---|
+| 접근 기술 | JDBC | JDBC | JPA | JPA |
+| 조회 방식 | Cursor | Paging | Cursor | Paging |
+| 쿼리 | SQL | SQL 구성 요소 | JPQL | JPQL |
+| 핵심 객체 | ResultSet | JdbcTemplate | EntityManager | EntityManager |
+| 데이터 조회 | ResultSet.next() | 페이지별 SQL | getResultStream() | getResultList() |
+| 객체 매핑 | RowMapper | RowMapper | JPA | JPA |
+| Fetch Size | 설정 가능 | JDBC 설정에 영향 | JPA 구현체에 영향 | JPA 구현체에 영향 |
+| Page Size | 사용하지 않음 | 사용 | 사용하지 않음 | 사용 |
+| 영속성 컨텍스트 | 없음 | 없음 | 있음 | 있음 |
+| 페이지별 Clear | 해당 없음 | 해당 없음 | 기본적인 페이지 처리 없음 | 지원 |
+| 재시작 | 지원 | 지원 | 지원 | 지원 |
+| 주요 주의사항 | Connection 점유 | Sort Key | Stream 및 영속성 컨텍스트 | OFFSET 및 연관관계 |
+
+네 가지 Reader는 내부 조회 방식에 차이가 있습니다.
+
+하지만 최종적으로는 Java 객체를 하나씩 반환한다는 공통점을 가집니다.
+
+따라서 이후의 ItemProcessor와 ItemWriter는 동일한 Spring Batch Chunk 처리 구조를 사용할 수 있습니다.
+
+---
+
+### 전체 구조
+
+지금까지 살펴본 JpaPagingItemReader의 전체 동작 구조를 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Job"] --> B["Step"]
+
+    B --> C["ItemStream.open()"]
+
+    C --> D["JpaPagingItemReader"]
+
+    D --> E["EntityManagerFactory"]
+
+    E --> F["EntityManager 생성"]
+
+    F --> G["doReadPage()"]
+
+    G --> H["페이지 조회 트랜잭션"]
+
+    H --> I["JPQL Query 생성"]
+
+    I --> J["setFirstResult()"]
+
+    J --> K["setMaxResults()"]
+
+    K --> L["getResultList()"]
+
+    L --> M["List<Customer>"]
+
+    M --> N["영속성 컨텍스트 정리"]
+
+    N --> O["Customer 반환"]
+
+    O --> P["Input Chunk"]
+
+    P --> Q["ItemProcessor"]
+
+    Q --> R["ItemWriter"]
+
+    R --> S["ExecutionContext 업데이트 및 Chunk Commit"]
+
+    S --> T{"다음 데이터 존재?"}
+
+    T -->|"예"| U["다음 Item 또는 다음 페이지"]
+
+    U --> G
+
+    T -->|"아니요"| V["ItemStream.close()"]
+
+    V --> W["EntityManager 종료"]
+```
+
+각 구성 요소의 역할을 정리하면 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| JpaPagingItemReader | JPA 기반 페이징 조회 |
+| EntityManagerFactory | EntityManager 생성 |
+| EntityManager | JPQL 실행 및 엔티티 관리 |
+| Query | JPQL 조회 객체 |
+| setFirstResult() | 조회 시작 위치 지정 |
+| setMaxResults() | 페이지 조회 크기 설정 |
+| getResultList() | 페이지 조회 결과 반환 |
+| Persistence Context | 엔티티 상태 관리 |
+| Flush/Clear | 영속성 컨텍스트 동기화 및 정리 |
+| Fetch Join | 연관 엔티티를 함께 조회 |
+| ExecutionContext | 재시작 상태 관리 |
+| Chunk | 데이터 처리 및 커밋 단위 |
+
+핵심은 JpaPagingItemReader가 EntityManager를 이용하여 페이지 단위로 데이터를 조회한 뒤, 조회한 결과를 Item 단위로 반환한다는 점입니다.
+
+또한 페이지 경계에서 영속성 컨텍스트를 정리하여 대량의 엔티티가 계속 누적되는 문제를 완화합니다.
+
+---
+
+### 정리
+
+Spring Batch의 `JpaPagingItemReader`는 JPA를 이용하여 데이터베이스의 데이터를 페이지 단위로 조회하는 ItemReader 구현체입니다.
+
+JpaCursorItemReader와 동일하게 EntityManagerFactory를 사용하며 JPQL을 통해 데이터를 조회할 수 있습니다.
+
+하지만 내부 조회 방식에는 차이가 있습니다.
+
+JpaCursorItemReader는 Query.getResultStream()을 이용하여 결과를 순차적으로 소비합니다.
+
+반면 JpaPagingItemReader는 setFirstResult()와 setMaxResults()를 이용하여 조회 범위를 지정한 뒤 getResultList()로 페이지 데이터를 가져옵니다.
+
+이후 read()가 호출될 때마다 현재 페이지의 객체를 하나씩 반환합니다.
+
+현재 페이지를 모두 소비하면 doReadPage()를 통해 다음 페이지를 조회합니다.
+
+이러한 구조 덕분에 전체 조회 결과를 한꺼번에 List로 가져오는 대신 일정한 크기로 나누어 처리할 수 있습니다.
+
+또한 JpaPagingItemReader는 페이지 단위로 영속성 컨텍스트를 정리합니다.
+
+따라서 조회한 엔티티는 일반적으로 Detached 상태로 반환됩니다.
+
+이 점은 대용량 처리에서 메모리 사용량을 줄이는 데 도움이 되지만, 변경 감지와 Lazy Loading을 사용하는 경우에는 주의해야 합니다.
+
+특히 Customer와 Address처럼 연관관계가 존재하는 경우 필요한 데이터를 미리 조회하지 않으면 추가 SQL이 발생할 수 있습니다.
+
+이러한 문제는 Fetch Join이나 DTO Projection 등을 이용하여 개선할 수 있습니다.
+
+다만 Fetch Join은 연관관계의 종류에 따라 페이징 성능에 다른 영향을 줄 수 있습니다.
+
+일대일이나 다대일 관계에서는 일반적으로 활용하기 좋지만, 일대다 컬렉션과 페이징을 함께 사용할 때는 Hibernate 버전과 DBMS의 동작을 확인해야 합니다.
+
+또한 JpaPagingItemReader는 일반적으로 OFFSET 기반 페이징을 사용합니다.
+
+따라서 조회 대상 데이터의 추가·삭제·상태 변경이 발생하면 페이지 조회 결과가 달라질 수 있습니다.
+
+특히 조회한 데이터를 처리하면서 조회 조건에서 제외하는 작업에서는 데이터 누락 가능성을 검토해야 합니다.
+
+실무에서 안정적인 JPA 기반 배치를 구축하려면 단순히 JpaPagingItemReader의 API를 설정하는 것뿐 아니라 **JPA 페이징 구조, 영속성 컨텍스트의 생명주기, Reader와 Writer의 트랜잭션 경계, Fetch Join, N+1 문제, 조회 데이터의 안정성, 재시작 정책까지 함께 이해해야 합니다.**
+
+#### 한 줄 요약
+
+**JpaPagingItemReader는 EntityManager를 이용하여 JPQL을 실행하고, setFirstResult()와 setMaxResults()로 페이지 범위를 지정한 뒤 getResultList()로 조회한 엔티티를 하나씩 반환하는 Spring Batch의 JPA 기반 ItemReader로, 대용량 처리 시 영속성 컨텍스트 초기화, Fetch Join, N+1 문제, OFFSET 기반 페이징의 정합성, 재시작 안정성을 함께 고려해야 합니다.**
+
+## ItemReaderAdapter
+
+
+### Spring Batch ItemReaderAdapter의 개념과 내부 구조 및 기존 Service 재사용 방법
+
+Spring Batch는 다양한 데이터 소스에서 데이터를 읽기 위한 ItemReader 구현체를 제공합니다.
+
+대표적인 구현체는 다음과 같습니다.
+
+| ItemReader | 주요 역할 |
+|---|---|
+| FlatFileItemReader | CSV, TXT 등 텍스트 파일 읽기 |
+| StaxEventItemReader | XML 파일 읽기 |
+| JsonItemReader | JSON 파일 읽기 |
+| JdbcCursorItemReader | JDBC Cursor 기반 데이터 조회 |
+| JdbcPagingItemReader | JDBC Paging 기반 데이터 조회 |
+| JpaCursorItemReader | JPA Cursor 기반 데이터 조회 |
+| JpaPagingItemReader | JPA Paging 기반 데이터 조회 |
+| ItemReaderAdapter | 기존 객체의 메서드를 ItemReader로 연결 |
+
+이 중 `ItemReaderAdapter`는 앞서 살펴본 ItemReader들과 조금 다른 목적을 가지고 있습니다.
+
+기존의 ItemReader들은 특정 데이터 소스에서 데이터를 읽는 기능을 직접 제공합니다.
+
+반면 ItemReaderAdapter는 **이미 존재하는 Service나 DAO의 메서드를 호출하여 데이터를 읽는 역할을 위임합니다.**
+
+예를 들어 기존 애플리케이션에 다음과 같은 서비스가 있다고 가정하겠습니다.
+
+```java
+@Service
+public class CustomerService {
+
+    public Customer readNextCustomer() {
+        // 기존 시스템에서 고객 데이터를 하나 읽는 로직
+        return ...;
+    }
+}
+```
+
+이 서비스는 Spring Batch와 무관하게 만들어진 일반적인 서비스입니다.
+
+그런데 새로운 요구사항이 발생하여 기존 서비스의 데이터 조회 기능을 Spring Batch에서 사용해야 한다고 가정하겠습니다.
+
+이때 가장 단순한 방법은 새로운 ItemReader를 직접 구현하는 것입니다.
+
+```java
+public class CustomerItemReader
+        implements ItemReader<Customer> {
+
+    private final CustomerService customerService;
+
+    public CustomerItemReader(
+            CustomerService customerService
+    ) {
+        this.customerService = customerService;
+    }
+
+    @Override
+    public Customer read() {
+        return customerService.readNextCustomer();
+    }
+}
+```
+
+이렇게 작성해도 기존 서비스를 Spring Batch에 연결할 수 있습니다.
+
+하지만 단순히 기존 메서드를 호출하기 위해 새로운 ItemReader 클래스를 계속 생성하는 것은 불필요한 코드 중복을 발생시킬 수 있습니다.
+
+Spring Batch는 이러한 문제를 해결하기 위해 `ItemReaderAdapter`를 제공합니다.
+
+```java
+ItemReaderAdapter<Customer> adapter =
+        new ItemReaderAdapter<>();
+
+adapter.setTargetObject(customerService);
+
+adapter.setTargetMethod("readNextCustomer");
+```
+
+이 설정만으로 기존 CustomerService의 `readNextCustomer()` 메서드를 ItemReader의 `read()`와 연결할 수 있습니다.
+
+즉, ItemReaderAdapter는 기존 서비스의 구현을 변경하지 않고 Spring Batch에서 재사용할 수 있도록 도와주는 어댑터입니다.
+
+---
+
+### 개념
+
+#### ItemReaderAdapter란?
+
+`ItemReaderAdapter<T>`는 기존 객체의 특정 메서드를 호출하여 하나의 Item을 반환하는 Spring Batch의 ItemReader 구현체입니다.
+
+기존 서비스에 Spring Batch의 ItemReader 인터페이스를 직접 구현할 필요가 없습니다.
+
+대신 호출할 객체와 메서드를 지정하면 ItemReaderAdapter가 해당 메서드를 호출합니다.
+
+기본 구조는 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Step"] --> B["ItemReaderAdapter"]
+
+    B --> C["targetObject"]
+    B --> D["targetMethod"]
+
+    C --> E["기존 CustomerService"]
+    D --> F["readNextCustomer()"]
+
+    E --> G["메서드 호출"]
+    F --> G
+
+    G --> H["Customer 객체 반환"]
+
+    H --> I["Input Chunk"]
+
+    I --> J["ItemProcessor"]
+
+    J --> K["ItemWriter"]
+```
+
+여기서 중요한 설정은 두 가지입니다.
+
+**targetObject**는 실제로 호출할 메서드를 가지고 있는 객체입니다.
+
+**targetMethod**는 해당 객체에서 호출할 메서드의 이름입니다.
+
+예를 들어 다음과 같이 설정할 수 있습니다.
+
+```java
+adapter.setTargetObject(customerService);
+
+adapter.setTargetMethod("readNextCustomer");
+```
+
+이 경우 ItemReaderAdapter의 read()가 호출되면 내부적으로 다음 메서드를 실행합니다.
+
+```java
+customerService.readNextCustomer();
+```
+
+따라서 기존 서비스의 구현을 유지하면서 Spring Batch의 Chunk 처리 구조에 연결할 수 있습니다.
+
+#### 주요 특징
+
+| 구분 | 설명 |
+|---|---|
+| 구현체 | ItemReaderAdapter |
+| 주요 목적 | 기존 Service 또는 DAO 재사용 |
+| 구현 인터페이스 | ItemReader |
+| 상위 클래스 | AbstractMethodInvokingDelegator |
+| 메서드 호출 | Reflection 기반 동적 메서드 호출 |
+| 대상 객체 | targetObject |
+| 대상 메서드 | targetMethod |
+| 메서드 인자 | setArguments() |
+| 반환 단위 | Item 하나 |
+| 종료 조건 | 대상 메서드가 null 반환 |
+| Chunk 처리 | 지원 |
+| ItemStream | 직접 구현하지 않음 |
+| 재시작 상태 관리 | 별도 구현 필요 |
+| 스레드 안전성 | 위임 대상 객체에 따라 달라짐 |
+
+ItemReaderAdapter는 데이터 조회 방식 자체를 구현하는 클래스가 아닙니다.
+
+따라서 JDBC Cursor나 Paging과 같은 기능을 자동으로 제공하지 않습니다.
+
+실제 데이터 조회 방식은 위임받은 Service 또는 DAO가 결정합니다.
+
+---
+
+### 왜 ItemReaderAdapter를 사용하는가?
+
+#### 1. 기존 서비스의 비즈니스 로직을 재사용하기 위해
+
+이미 운영 중인 애플리케이션에는 다양한 서비스가 존재합니다.
+
+예를 들어 다음과 같은 서비스가 있다고 가정하겠습니다.
+
+```text
+기존 시스템
+
+CustomerController
+       │
+       ▼
+CustomerService
+       │
+       ▼
+CustomerRepository
+       │
+       ▼
+Database
+```
+
+이후 고객 데이터를 대량으로 처리하는 Spring Batch Job을 추가해야 하는 상황입니다.
+
+기존 서비스의 조회 로직을 다시 구현하면 다음과 같은 문제가 발생할 수 있습니다.
+
+- 동일한 데이터 조회 로직이 여러 곳에 존재합니다.
+- 기존 서비스의 조회 조건이 변경되면 배치 코드도 수정해야 합니다.
+- 기존 서비스에서 처리하던 데이터 검증 로직이 누락될 수 있습니다.
+- 중복된 코드의 유지보수 비용이 증가합니다.
+
+ItemReaderAdapter를 이용하면 기존 서비스의 메서드를 그대로 재사용할 수 있습니다.
+
+```text
+기존 시스템
+
+CustomerController
+       │
+       ▼
+CustomerService
+       │
+       ▼
+CustomerRepository
+
+
+Spring Batch
+
+Job
+ │
+ ▼
+Step
+ │
+ ▼
+ItemReaderAdapter
+ │
+ ▼
+CustomerService
+ │
+ ▼
+CustomerRepository
+```
+
+기존 서비스는 Spring Batch에 의존하지 않아도 됩니다.
+
+Spring Batch는 ItemReaderAdapter를 통해 필요한 메서드를 호출합니다.
+
+#### 2. 기존 코드의 변경을 최소화하기 위해
+
+기존 서비스가 다음과 같이 구현되어 있다고 가정하겠습니다.
+
+```java
+public class LegacyCustomerService {
+
+    public Customer fetchCustomer() {
+        // 기존 고객 조회 로직
+        return ...;
+    }
+}
+```
+
+이 서비스를 Spring Batch에 연결하기 위해 다음과 같이 수정할 수도 있습니다.
+
+```java
+public class LegacyCustomerService
+        implements ItemReader<Customer> {
+
+    @Override
+    public Customer read() {
+        return fetchCustomer();
+    }
+}
+```
+
+하지만 이 방식에서는 기존 서비스가 Spring Batch의 ItemReader 인터페이스에 직접 의존하게 됩니다.
+
+기존 서비스가 웹 애플리케이션에서도 사용되고 있다면 불필요한 의존성이 발생할 수 있습니다.
+
+ItemReaderAdapter를 이용하면 기존 서비스를 변경할 필요가 없습니다.
+
+```java
+ItemReaderAdapter<Customer> adapter =
+        new ItemReaderAdapter<>();
+
+adapter.setTargetObject(legacyCustomerService);
+
+adapter.setTargetMethod("fetchCustomer");
+```
+
+이러한 구조는 기존 코드를 유지하면서 새로운 프레임워크와 연결하는 데 유용합니다.
+
+#### 3. Adapter 패턴을 적용하기 위해
+
+ItemReaderAdapter에는 객체지향 설계 패턴인 Adapter 패턴의 개념이 적용되어 있습니다.
+
+Adapter 패턴은 서로 다른 인터페이스를 가진 두 객체를 연결하기 위한 패턴입니다.
+
+여기서는 Spring Batch가 기대하는 인터페이스와 기존 서비스의 인터페이스가 다릅니다.
+
+Spring Batch는 다음 메서드를 기대합니다.
+
+```java
+T read() throws Exception;
+```
+
+하지만 기존 서비스는 다음과 같은 메서드를 제공합니다.
+
+```java
+Customer fetchCustomer();
+```
+
+두 메서드의 이름과 인터페이스는 다릅니다.
+
+ItemReaderAdapter는 이 차이를 연결합니다.
+
+```mermaid
+flowchart LR
+    A["Spring Batch"] --> B["ItemReader.read()"]
+
+    B --> C["ItemReaderAdapter"]
+
+    C --> D["LegacyService.fetchCustomer()"]
+
+    D --> E["Customer"]
+```
+
+결과적으로 Spring Batch는 기존 서비스가 ItemReader를 직접 구현한 것처럼 사용할 수 있습니다.
+
+---
+
+### ItemReaderAdapter의 클래스 구조
+
+ItemReaderAdapter는 `AbstractMethodInvokingDelegator`를 상속합니다.
+
+전체적인 상속 관계는 다음과 같습니다.
+
+```mermaid
+classDiagram
+    class ItemReader {
+        <<interface>>
+        +read() T
+    }
+
+    class InitializingBean {
+        <<interface>>
+        +afterPropertiesSet()
+    }
+
+    class AbstractMethodInvokingDelegator {
+        -Object targetObject
+        -String targetMethod
+        -Object[] arguments
+        +setTargetObject(Object)
+        +setTargetMethod(String)
+        +setArguments(Object[])
+        +invokeDelegateMethod() T
+        +afterPropertiesSet()
+    }
+
+    class ItemReaderAdapter {
+        +read() T
+    }
+
+    AbstractMethodInvokingDelegator <|-- ItemReaderAdapter
+    ItemReader <|.. ItemReaderAdapter
+    InitializingBean <|.. AbstractMethodInvokingDelegator
+```
+
+여기서 중요한 클래스는 두 가지입니다.
+
+`ItemReaderAdapter`는 ItemReader 인터페이스를 구현하며 read() 메서드를 제공합니다.
+
+`AbstractMethodInvokingDelegator`는 targetObject와 targetMethod를 이용하여 실제 메서드를 동적으로 호출하는 역할을 담당합니다.
+
+각 클래스의 역할을 살펴보겠습니다.
+
+---
+
+### ItemReaderAdapter의 read()
+
+ItemReaderAdapter의 가장 중요한 메서드는 read()입니다.
+
+```java
+@Override
+public T read() throws Exception {
+    return invokeDelegateMethod();
+}
+```
+
+위 코드는 핵심 호출 관계를 보여주는 형태입니다.
+
+ItemReaderAdapter는 실제 데이터를 조회하는 로직을 직접 실행하지 않습니다.
+
+대신 상위 클래스의 `invokeDelegateMethod()`를 호출합니다.
+
+```text
+ItemReaderAdapter.read()
+          │
+          ▼
+invokeDelegateMethod()
+          │
+          ▼
+설정한 targetObject의 targetMethod 실행
+          │
+          ▼
+데이터 반환
+```
+
+즉, ItemReaderAdapter가 담당하는 역할은 메서드 호출을 위임하는 것입니다.
+
+실제 데이터 조회 로직은 targetObject에 존재합니다.
+
+---
+
+### AbstractMethodInvokingDelegator
+
+#### 기본 개념
+
+`AbstractMethodInvokingDelegator`는 설정된 객체의 메서드를 동적으로 호출하기 위한 공통 기능을 제공하는 클래스입니다.
+
+ItemReaderAdapter뿐 아니라 다른 Adapter 구현체에서도 사용합니다.
+
+대표적인 하위 클래스는 다음과 같습니다.
+
+| 구현체 | 역할 |
+|---|---|
+| ItemReaderAdapter | 기존 메서드를 호출하여 Item 읽기 |
+| ItemProcessorAdapter | 기존 메서드를 호출하여 Item 처리 |
+| ItemWriterAdapter | 기존 메서드를 호출하여 Item 쓰기 |
+| MethodInvokingTaskletAdapter | 기존 메서드를 Tasklet으로 실행 |
+
+공통적으로 기존 객체의 메서드를 호출하는 기능이 필요합니다.
+
+따라서 Spring Batch는 이러한 기능을 AbstractMethodInvokingDelegator에 구현하여 재사용합니다.
+
+#### 주요 메서드
+
+| 메서드 | 역할 |
+|---|---|
+| setTargetObject() | 호출 대상 객체 설정 |
+| setTargetMethod() | 호출할 메서드 이름 설정 |
+| setArguments() | 호출할 메서드의 인자 설정 |
+| invokeDelegateMethod() | 설정된 메서드 실행 |
+| invokeDelegateMethodWithArgument() | 인자 하나를 전달하여 실행 |
+| invokeDelegateMethodWithArguments() | 여러 인자를 전달하여 실행 |
+| afterPropertiesSet() | 초기화 시 설정 검증 |
+
+여기서 가장 중요한 메서드는 `invokeDelegateMethod()`입니다.
+
+---
+
+### Reflection을 이용한 메서드 호출
+
+ItemReaderAdapter는 Java의 Reflection 기반 메서드 호출 기능을 활용합니다.
+
+#### Reflection이란?
+
+Reflection은 실행 중에 객체의 클래스 정보를 확인하거나 메서드를 동적으로 호출할 수 있는 Java 기능입니다.
+
+예를 들어 다음과 같은 서비스가 있다고 가정하겠습니다.
+
+```java
+public class CustomService {
+
+    public String read() {
+        return "item0";
+    }
+}
+```
+
+일반적인 Java 코드에서는 다음과 같이 메서드를 호출합니다.
+
+```java
+CustomService service = new CustomService();
+
+String item = service.read();
+```
+
+하지만 Reflection을 사용하면 메서드 이름을 문자열로 지정하여 호출할 수도 있습니다.
+
+```java
+CustomService service = new CustomService();
+
+Method method = service.getClass()
+        .getMethod("read");
+
+String item = (String) method.invoke(service);
+```
+
+이 코드는 다음 작업을 수행합니다.
+
+1. CustomService 객체를 생성합니다.
+2. Reflection으로 read 메서드를 검색합니다.
+3. Method 객체를 획득합니다.
+4. Method.invoke()로 read 메서드를 실행합니다.
+5. 반환값을 String으로 변환합니다.
+
+ItemReaderAdapter 역시 이러한 동적 메서드 호출 원리를 사용합니다.
+
+다만 직접 Reflection API를 작성하는 대신 Spring이 제공하는 메서드 호출 기능을 이용합니다.
+
+---
+
+### MethodInvoker의 역할
+
+Spring Framework는 메서드를 동적으로 호출하기 위한 `MethodInvoker`를 제공합니다.
+
+MethodInvoker는 다음과 같은 정보를 이용합니다.
+
+- 호출 대상 객체
+- 호출 대상 메서드
+- 메서드 인자
+
+ItemReaderAdapter의 내부 흐름을 개념적으로 나타내면 다음과 같습니다.
+
+```java
+// 실제 구현을 단순화한 의사 코드
+
+MethodInvoker invoker = new MethodInvoker();
+
+invoker.setTargetObject(targetObject);
+
+invoker.setTargetMethod(targetMethod);
+
+invoker.setArguments(arguments);
+
+invoker.prepare();
+
+Object result = invoker.invoke();
+```
+
+각 메서드의 역할은 다음과 같습니다.
+
+| 메서드 | 역할 |
+|---|---|
+| setTargetObject() | 실제 호출할 객체 지정 |
+| setTargetMethod() | 메서드 이름 지정 |
+| setArguments() | 호출 인자 지정 |
+| prepare() | 호출 대상 메서드 확인 및 준비 |
+| invoke() | 메서드 실행 |
+
+이러한 처리를 통해 기존 서비스의 메서드를 호출합니다.
+
+#### 실제 호출 흐름
+
+```mermaid
+sequenceDiagram
+    participant Step as Spring Batch Step
+    participant Adapter as ItemReaderAdapter
+    participant Delegator as AbstractMethodInvokingDelegator
+    participant Invoker as MethodInvoker
+    participant Service as CustomService
+
+    Step->>Adapter: read()
+
+    Adapter->>Delegator: invokeDelegateMethod()
+
+    Delegator->>Invoker: targetObject 설정
+
+    Delegator->>Invoker: targetMethod 설정
+
+    Delegator->>Invoker: 인자 설정
+
+    Delegator->>Invoker: prepare()
+
+    Delegator->>Invoker: invoke()
+
+    Invoker->>Service: read()
+
+    Service-->>Invoker: "item0"
+
+    Invoker-->>Delegator: "item0"
+
+    Delegator-->>Adapter: "item0"
+
+    Adapter-->>Step: "item0"
+```
+
+이 구조에서 중요한 것은 Spring Batch가 CustomService를 직접 호출하지 않는다는 점입니다.
+
+Spring Batch는 ItemReader 인터페이스의 read()만 호출합니다.
+
+ItemReaderAdapter는 설정된 targetObject의 targetMethod를 호출하여 그 결과를 반환합니다.
+
+---
+
+### ItemReaderAdapter의 주요 API
+
+ItemReaderAdapter는 별도의 Builder를 사용하지 않고 객체를 직접 생성하여 설정할 수 있습니다.
+
+대표적인 설정은 다음과 같습니다.
+
+```java
+ItemReaderAdapter<String> adapter =
+        new ItemReaderAdapter<>();
+
+adapter.setTargetObject(customService);
+
+adapter.setTargetMethod("read");
+```
+
+각 설정을 살펴보겠습니다.
+
+#### setTargetObject()
+
+```java
+adapter.setTargetObject(customService);
+```
+
+실제로 호출할 메서드를 가지고 있는 객체를 설정합니다.
+
+예를 들어 다음과 같은 서비스가 존재한다고 가정하겠습니다.
+
+```java
+public class CustomService {
+
+    public String read() {
+        return "item0";
+    }
+}
+```
+
+이 객체를 targetObject로 지정합니다.
+
+```java
+adapter.setTargetObject(customService);
+```
+
+그러면 ItemReaderAdapter는 CustomService를 메서드 호출 대상으로 사용합니다.
+
+#### setTargetMethod()
+
+```java
+adapter.setTargetMethod("read");
+```
+
+targetObject에서 호출할 메서드 이름을 지정합니다.
+
+여기서는 CustomService의 read() 메서드를 호출하도록 설정했습니다.
+
+메서드 이름은 문자열로 지정합니다.
+
+따라서 메서드 이름이 잘못되었거나 적합한 메서드를 찾을 수 없다면 초기화 또는 호출 과정에서 오류가 발생할 수 있습니다.
+
+#### setArguments()
+
+호출할 메서드에 인자가 있다면 `setArguments()`를 사용할 수 있습니다.
+
+예를 들어 다음과 같은 메서드가 있다고 가정하겠습니다.
+
+```java
+public String read(String prefix) {
+    return prefix + "0";
+}
+```
+
+ItemReaderAdapter에서는 다음과 같이 설정할 수 있습니다.
+
+```java
+ItemReaderAdapter<String> adapter =
+        new ItemReaderAdapter<>();
+
+adapter.setTargetObject(customService);
+
+adapter.setTargetMethod("read");
+
+adapter.setArguments(
+        new Object[]{"customer"}
+);
+```
+
+이 설정은 개념적으로 다음 메서드를 호출합니다.
+
+```java
+customService.read("customer");
+```
+
+다만 setArguments()로 지정한 값은 일반적으로 호출할 때마다 동일하게 전달되는 인자입니다.
+
+매번 자동으로 증가하는 ID나 현재 Chunk 정보를 전달하는 기능은 아닙니다.
+
+따라서 메서드가 호출될 때마다 다른 값을 사용해야 한다면 해당 값을 관리할 별도의 구조가 필요합니다.
+
+---
+
+### ItemReaderAdapter의 전체 실행 과정
+
+이제 Spring Batch의 Chunk 처리 과정에서 ItemReaderAdapter가 어떻게 동작하는지 살펴보겠습니다.
+
+```mermaid
+flowchart TD
+    A["Step 시작"] --> B["Chunk 처리 시작"]
+
+    B --> C["ItemReaderAdapter.read()"]
+
+    C --> D["invokeDelegateMethod()"]
+
+    D --> E["CustomService.read()"]
+
+    E --> F{"반환값이 null인가?"}
+
+    F -->|"아니요"| G["Item 반환"]
+
+    G --> H["Input Chunk에 추가"]
+
+    H --> I{"Chunk Size 충족?"}
+
+    I -->|"아니요"| C
+
+    I -->|"예"| J["ItemProcessor"]
+
+    J --> K["ItemWriter"]
+
+    K --> L["Chunk Commit"]
+
+    L --> C
+
+    F -->|"예"| M["입력 종료 확인"]
+
+    M --> N["남은 Item 처리"]
+
+    N --> O["Step 종료"]
+```
+
+여기서 중요한 부분은 CustomService의 read()가 반환하는 값입니다.
+
+ItemReaderAdapter는 대상 메서드가 반환한 값을 그대로 Item으로 사용합니다.
+
+따라서 CustomService는 Spring Batch의 ItemReader가 기대하는 반환 규칙을 충족해야 합니다.
+
+---
+
+### ItemReaderAdapter의 종료 조건
+
+ItemReaderAdapter를 사용할 때 반드시 이해해야 하는 부분입니다.
+
+Spring Batch의 ItemReader는 더 이상 읽을 데이터가 없으면 `null`을 반환해야 합니다.
+
+```java
+T read() throws Exception;
+```
+
+이 메서드의 반환 규칙은 다음과 같습니다.
+
+| 반환값 | 의미 |
+|---|---|
+| Item 객체 | 읽을 데이터가 존재함 |
+| null | 더 이상 읽을 데이터가 없음 |
+| Exception | 데이터를 읽는 과정에서 오류 발생 |
+
+ItemReaderAdapter는 기존 서비스의 메서드를 호출합니다.
+
+따라서 기존 서비스의 메서드 역시 동일한 규칙을 따라야 합니다.
+
+예를 들어 다음과 같은 코드를 생각해 보겠습니다.
+
+```java
+public class CustomService {
+
+    private int count = 0;
+
+    public String read() {
+        return "item" + count++;
+    }
+}
+```
+
+이 메서드는 호출될 때마다 새로운 문자열을 반환합니다.
+
+```text
+read() → item0
+
+read() → item1
+
+read() → item2
+
+read() → item3
+
+...
+```
+
+하지만 종료 조건이 없습니다.
+
+따라서 read()가 계속 호출되더라도 null을 반환하지 않습니다.
+
+Spring Batch는 더 이상 읽을 데이터가 없다는 사실을 알 수 없습니다.
+
+이 경우 Job이 정상적으로 종료되지 않고 계속해서 Item을 생성할 수 있습니다.
+
+**ItemReaderAdapter가 자동으로 데이터의 개수를 확인하거나 종료 시점을 결정하는 것은 아닙니다.**
+
+종료 조건은 위임 대상 서비스가 제공해야 합니다.
+
+---
+
+### 무한 반복을 방지하는 CustomService
+
+이번에는 종료 조건을 추가하겠습니다.
+
+```java
+public class CustomService {
+
+    private int count = 0;
+
+    private static final int MAX_COUNT = 25;
+
+    public String read() {
+
+        if (count >= MAX_COUNT) {
+            return null;
+        }
+
+        return "item" + count++;
+    }
+}
+```
+
+이제 read()는 최대 25개의 Item을 반환합니다.
+
+```text
+read() → item0
+
+read() → item1
+
+read() → item2
+
+...
+
+read() → item23
+
+read() → item24
+
+read() → null
+```
+
+최종적으로 null을 반환하므로 Spring Batch가 입력 종료를 확인할 수 있습니다.
+
+Chunk Size가 10이라면 다음과 같이 처리할 수 있습니다.
+
+```text
+Chunk 1
+    item0 ~ item9
+
+Chunk 2
+    item10 ~ item19
+
+Chunk 3
+    item20 ~ item24
+
+입력 종료
+    null 반환
+```
+
+즉, 세 개의 Chunk를 처리하고 Job이 정상적으로 종료됩니다.
+
+---
+
+### 예제: ItemReaderAdapter를 이용하여 기존 CustomService 연결하기
+
+이번에는 실제 Spring Batch Job을 구성하여 ItemReaderAdapter를 사용하는 방법을 살펴보겠습니다.
+
+Spring Boot 4.x와 Spring Batch 6.x 환경을 기준으로 작성합니다.
+
+#### 구현 요구사항
+
+다음과 같은 작업을 구현하겠습니다.
+
+1. 기존 CustomService를 생성합니다.
+2. CustomService에는 read() 메서드를 구현합니다.
+3. read()는 item0부터 item24까지 반환합니다.
+4. 모든 데이터를 반환하면 null을 반환합니다.
+5. ItemReaderAdapter를 이용하여 CustomService.read()를 연결합니다.
+6. Chunk Size를 10으로 설정합니다.
+7. ItemWriter에서 각 Chunk의 데이터를 출력합니다.
+8. 총 25개의 데이터가 정상적으로 처리되는지 확인합니다.
+
+---
+
+### 1. 프로젝트 구조
+
+다음과 같은 구조로 프로젝트를 구성하겠습니다.
+
+```text
+src
+ ├── main
+ │   ├── java
+ │   │   └── com/example/batch
+ │   │       ├── BatchApplication.java
+ │   │       │
+ │   │       ├── service
+ │   │       │   └── CustomService.java
+ │   │       │
+ │   │       └── config
+ │   │           └── ItemReaderAdapterConfig.java
+ │   │
+ │   └── resources
+ │       └── application.properties
+ │
+ └── test
+     └── java
+         └── com/example/batch
+             └── ItemReaderAdapterTest.java
+```
+
+이번 예제에서는 데이터베이스에서 실제 데이터를 조회하지 않습니다.
+
+CustomService가 문자열 데이터를 생성하도록 구성합니다.
+
+다만 Spring Batch의 JobRepository 메타데이터를 관리하기 위해 H2 데이터베이스를 사용하겠습니다.
+
+---
+
+### 2. 의존성 설정
+
+기존 Spring Boot 4.x 프로젝트에 다음 의존성을 추가합니다.
+
+```gradle
+dependencies {
+
+    implementation 'org.springframework.boot:spring-boot-starter-batch-jdbc'
+
+    runtimeOnly 'com.h2database:h2'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}
+```
+
+각 의존성의 역할은 다음과 같습니다.
+
+| 의존성 | 역할 |
+|---|---|
+| spring-boot-starter-batch-jdbc | Spring Batch 및 JDBC 기반 JobRepository |
+| h2 | 배치 실행 메타데이터 저장 |
+| spring-boot-starter-test | JUnit 기반 테스트 |
+
+여기서 ItemReaderAdapter 자체를 사용하기 위해 특별한 외부 라이브러리가 필요한 것은 아닙니다.
+
+Spring Batch에서 기본적으로 제공하는 구현체이기 때문입니다.
+
+---
+
+### 3. CustomService 생성
+
+먼저 기존 시스템에 존재하는 서비스 역할을 하는 CustomService를 생성하겠습니다.
+
+```java
+package com.example.batch.service;
+
+public class CustomService {
+
+    private final int maxCount;
+
+    private int count = 0;
+
+    public CustomService(int maxCount) {
+        this.maxCount = maxCount;
+    }
+
+    public String read() {
+
+        if (count >= maxCount) {
+            return null;
+        }
+
+        String item = "item" + count;
+
+        count++;
+
+        return item;
+    }
+}
+```
+
+이 서비스는 Spring Batch의 ItemReader 인터페이스를 구현하지 않습니다.
+
+일반적인 Java 클래스입니다.
+
+여기서 중요한 부분은 다음과 같습니다.
+
+```java
+private int count = 0;
+```
+
+현재까지 생성한 Item의 개수를 관리합니다.
+
+```java
+if (count >= maxCount) {
+    return null;
+}
+```
+
+모든 Item을 생성했다면 null을 반환합니다.
+
+그리고 다음 코드에서 Item을 생성합니다.
+
+```java
+String item = "item" + count;
+
+count++;
+
+return item;
+```
+
+예를 들어 maxCount가 25라면 다음과 같이 동작합니다.
+
+| 호출 | count | 반환값 |
+|---:|---:|---|
+| 1 | 0 | item0 |
+| 2 | 1 | item1 |
+| 3 | 2 | item2 |
+| ... | ... | ... |
+| 24 | 23 | item23 |
+| 25 | 24 | item24 |
+| 26 | 25 | null |
+
+이러한 반환 규칙을 통해 Spring Batch가 입력 종료를 확인할 수 있습니다.
+
+---
+
+### 4. ItemReaderAdapter Bean 생성
+
+이제 CustomService를 ItemReaderAdapter에 연결하겠습니다.
+
+```java
+@Bean
+@StepScope
+public ItemReaderAdapter<String> itemReader(
+        CustomService customService
+) {
+
+    ItemReaderAdapter<String> adapter =
+            new ItemReaderAdapter<>();
+
+    adapter.setTargetObject(customService);
+
+    adapter.setTargetMethod("read");
+
+    return adapter;
+}
+```
+
+각 설정을 살펴보겠습니다.
+
+#### ItemReaderAdapter 생성
+
+```java
+ItemReaderAdapter<String> adapter =
+        new ItemReaderAdapter<>();
+```
+
+String 타입의 Item을 읽는 Adapter를 생성합니다.
+
+#### targetObject 설정
+
+```java
+adapter.setTargetObject(customService);
+```
+
+CustomService를 호출 대상 객체로 지정합니다.
+
+#### targetMethod 설정
+
+```java
+adapter.setTargetMethod("read");
+```
+
+CustomService의 read() 메서드를 호출하도록 설정합니다.
+
+이렇게 설정하면 Spring Batch의 다음 호출은
+
+```java
+itemReader.read();
+```
+
+개념적으로 다음 호출로 연결됩니다.
+
+```java
+customService.read();
+```
+
+ItemReaderAdapter가 두 메서드를 연결하는 역할을 담당합니다.
+
+---
+
+### 5. StepScope를 사용하는 이유
+
+이번 예제의 CustomService에는 다음과 같은 상태가 존재합니다.
+
+```java
+private int count = 0;
+```
+
+즉, CustomService는 내부 상태를 가지고 있습니다.
+
+만약 이 객체를 Singleton Bean으로 등록한다면 동일한 애플리케이션에서 여러 Job 실행이 해당 상태를 공유할 수 있습니다.
+
+예를 들어 첫 번째 Job에서 25개의 Item을 모두 처리했다고 가정하겠습니다.
+
+```text
+첫 번째 Job 실행
+
+count = 0
+    │
+    ▼
+25개 처리
+    │
+    ▼
+count = 25
+```
+
+동일한 서비스 객체를 재사용한다면 두 번째 실행에서도 count는 25일 수 있습니다.
+
+```text
+두 번째 Job 실행
+
+count = 25
+    │
+    ▼
+read()
+    │
+    ▼
+null
+```
+
+이 경우 새로운 Job이 시작되더라도 데이터를 읽지 못할 수 있습니다.
+
+따라서 이번 예제에서는 CustomService를 StepScope Bean으로 생성하겠습니다.
+
+```java
+@Bean
+@StepScope
+public CustomService customService() {
+
+    return new CustomService(25);
+}
+```
+
+StepScope를 이용하면 Step 실행마다 독립적인 CustomService 인스턴스를 사용할 수 있습니다.
+
+```text
+StepExecution 1
+       │
+       ▼
+CustomService A
+count = 0
+
+
+StepExecution 2
+       │
+       ▼
+CustomService B
+count = 0
+```
+
+이렇게 하면 서로 다른 Step 실행이 동일한 count 상태를 공유하는 문제를 방지할 수 있습니다.
+
+다만 **StepScope가 ExecutionContext를 통한 상태 저장과 복원을 자동으로 제공하는 것은 아닙니다.**
+
+따라서 재시작 시 이전에 처리한 위치를 복원하려면 별도의 구현이 필요합니다.
+
+---
+
+### 6. Job과 Step 전체 구성
+
+이번에는 ItemReaderAdapter를 사용하는 Spring Batch 설정을 작성하겠습니다.
+
+```java
+package com.example.batch.config;
+
+import com.example.batch.service.CustomService;
+
+import org.springframework.batch.core.configuration.annotation.StepScope;
+
+import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.builder.JobBuilder;
+
+import org.springframework.batch.core.repository.JobRepository;
+
+import org.springframework.batch.core.step.Step;
+import org.springframework.batch.core.step.builder.StepBuilder;
+
+import org.springframework.batch.infrastructure.item.ItemWriter;
+
+import org.springframework.batch.infrastructure.item.adapter.ItemReaderAdapter;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import org.springframework.transaction.PlatformTransactionManager;
+
+@Configuration
+public class ItemReaderAdapterConfig {
+
+    @Bean
+    public Job adapterJob(
+            JobRepository jobRepository,
+            Step adapterStep
+    ) {
+
+        return new JobBuilder(
+                "adapterJob",
+                jobRepository
+        )
+                .start(adapterStep)
+                .build();
+    }
+
+    @Bean
+    public Step adapterStep(
+            JobRepository jobRepository,
+            PlatformTransactionManager transactionManager,
+            ItemReaderAdapter<String> itemReader,
+            ItemWriter<String> itemWriter
+    ) {
+
+        return new StepBuilder(
+                "adapterStep",
+                jobRepository
+        )
+                .<String, String>chunk(10)
+                .transactionManager(transactionManager)
+                .reader(itemReader)
+                .writer(itemWriter)
+                .build();
+    }
+
+    @Bean
+    @StepScope
+    public CustomService customService() {
+
+        return new CustomService(25);
+    }
+
+    @Bean
+    @StepScope
+    public ItemReaderAdapter<String> itemReader(
+            CustomService customService
+    ) {
+
+        ItemReaderAdapter<String> adapter =
+                new ItemReaderAdapter<>();
+
+        adapter.setTargetObject(customService);
+
+        adapter.setTargetMethod("read");
+
+        return adapter;
+    }
+
+    @Bean
+    public ItemWriter<String> itemWriter() {
+
+        return chunk -> {
+
+            System.out.println(
+                    "WRITE CHUNK SIZE: " + chunk.size()
+            );
+
+            for (String item : chunk) {
+
+                System.out.println(
+                        "WRITE: " + item
+                );
+            }
+        };
+    }
+}
+```
+
+이 설정에서 가장 중요한 부분은 다음과 같습니다.
+
+```java
+.<String, String>chunk(10)
+```
+
+Chunk Size를 10으로 설정했습니다.
+
+따라서 Spring Batch는 최대 10개의 Item을 하나의 Chunk로 구성합니다.
+
+Reader는 다음과 같이 설정했습니다.
+
+```java
+.reader(itemReader)
+```
+
+여기에 전달되는 객체는 ItemReaderAdapter입니다.
+
+따라서 Spring Batch는 ItemReaderAdapter의 read()를 호출합니다.
+
+ItemReaderAdapter는 내부적으로 CustomService의 read()를 호출합니다.
+
+---
+
+### 7. Spring Boot 설정
+
+`application.properties`를 작성합니다.
+
+```properties
+spring.application.name=spring-batch-item-reader-adapter
+
+spring.datasource.url=jdbc:h2:mem:batchdb
+spring.datasource.driver-class-name=org.h2.Driver
+spring.datasource.username=sa
+spring.datasource.password=
+
+spring.batch.jdbc.initialize-schema=always
+
+spring.batch.job.enabled=true
+```
+
+이 설정에서는 H2 데이터베이스를 Spring Batch 메타데이터 저장소로 사용합니다.
+
+Customer 데이터를 데이터베이스에서 직접 읽는 것은 아닙니다.
+
+실제 Item은 CustomService가 생성합니다.
+
+#### Spring Boot 실행 클래스
+
+```java
+package com.example.batch;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BatchApplication {
+
+    public static void main(String[] args) {
+
+        SpringApplication.run(
+                BatchApplication.class,
+                args
+        );
+    }
+}
+```
+
+애플리케이션을 실행합니다.
+
+```bash
+./gradlew bootRun
+```
+
+이 명령은 Gradle의 bootRun 작업을 실행합니다.
+
+Spring Boot가 시작되면 등록된 Job이 실행됩니다.
+
+---
+
+### 8. 실행 결과
+
+이번 예제의 설정은 다음과 같습니다.
+
+```text
+CustomService 최대 생성 개수 = 25
+
+Chunk Size = 10
+```
+
+따라서 총 25개의 Item이 생성됩니다.
+
+#### 첫 번째 Chunk
+
+Spring Batch는 read()를 반복 호출합니다.
+
+```text
+read() → item0
+read() → item1
+read() → item2
+read() → item3
+read() → item4
+read() → item5
+read() → item6
+read() → item7
+read() → item8
+read() → item9
+```
+
+10개의 Item이 생성되었습니다.
+
+Chunk Size에 도달했으므로 ItemWriter가 실행됩니다.
+
+예상 출력은 다음과 같습니다.
+
+```text
+WRITE CHUNK SIZE: 10
+
+WRITE: item0
+WRITE: item1
+WRITE: item2
+WRITE: item3
+WRITE: item4
+WRITE: item5
+WRITE: item6
+WRITE: item7
+WRITE: item8
+WRITE: item9
+```
+
+#### 두 번째 Chunk
+
+이후 다음 Item을 읽습니다.
+
+```text
+read() → item10
+read() → item11
+read() → item12
+read() → item13
+read() → item14
+read() → item15
+read() → item16
+read() → item17
+read() → item18
+read() → item19
+```
+
+다시 10개의 Item이 생성되었습니다.
+
+ItemWriter에서 두 번째 Chunk를 처리합니다.
+
+```text
+WRITE CHUNK SIZE: 10
+
+WRITE: item10
+WRITE: item11
+WRITE: item12
+WRITE: item13
+WRITE: item14
+WRITE: item15
+WRITE: item16
+WRITE: item17
+WRITE: item18
+WRITE: item19
+```
+
+#### 세 번째 Chunk
+
+마지막 데이터를 읽습니다.
+
+```text
+read() → item20
+read() → item21
+read() → item22
+read() → item23
+read() → item24
+```
+
+현재까지 25개의 데이터를 읽었습니다.
+
+다음 read() 호출에서는 다음 코드가 실행됩니다.
+
+```java
+if (count >= maxCount) {
+    return null;
+}
+```
+
+따라서 null을 반환합니다.
+
+```text
+read() → null
+```
+
+Spring Batch는 더 이상 읽을 데이터가 없다고 판단합니다.
+
+마지막 Chunk에는 5개의 Item이 존재합니다.
+
+따라서 다음과 같이 출력됩니다.
+
+```text
+WRITE CHUNK SIZE: 5
+
+WRITE: item20
+WRITE: item21
+WRITE: item22
+WRITE: item23
+WRITE: item24
+```
+
+이후 Job은 정상적으로 종료됩니다.
+
+#### 최종 결과
+
+| Chunk | 처리 데이터 | 처리 건수 |
+|---|---|---:|
+| Chunk 1 | item0 ~ item9 | 10 |
+| Chunk 2 | item10 ~ item19 | 10 |
+| Chunk 3 | item20 ~ item24 | 5 |
+| 합계 | item0 ~ item24 | 25 |
+
+정상 실행 시 데이터에 대한 read() 결과는 다음과 같습니다.
+
+```text
+유효한 Item 반환: 25회
+
+입력 종료를 위한 null 반환: 1회
+
+총 read() 호출: 26회
+```
+
+Chunk Size가 10이더라도 마지막 Chunk는 남은 5건으로 정상 처리됩니다.
+
+이것이 ItemReaderAdapter를 이용한 Chunk 처리의 기본적인 동작 방식입니다.
+
+---
+
+### ItemReaderAdapter 단위 테스트
+
+이번에는 Spring Batch Job을 실행하지 않고 ItemReaderAdapter 자체의 동작을 검증하겠습니다.
+
+테스트에서 확인할 내용은 다음과 같습니다.
+
+1. 첫 번째 read() 호출에서 item0을 반환하는가?
+2. 두 번째 read() 호출에서 item1을 반환하는가?
+3. 마지막 Item을 정상적으로 반환하는가?
+4. 모든 Item을 반환하면 null을 반환하는가?
+
+다음은 JUnit 기반 테스트 코드입니다.
+
+```java
+package com.example.batch;
+
+import com.example.batch.service.CustomService;
+
+import org.junit.jupiter.api.Test;
+
+import org.springframework.batch.infrastructure.item.adapter.ItemReaderAdapter;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+
+class ItemReaderAdapterTest {
+
+    @Test
+    void 기존_서비스의_메서드를_호출하여_Item을_읽는다()
+            throws Exception {
+
+        CustomService service =
+                new CustomService(3);
+
+        ItemReaderAdapter<String> adapter =
+                new ItemReaderAdapter<>();
+
+        adapter.setTargetObject(service);
+
+        adapter.setTargetMethod("read");
+
+        adapter.afterPropertiesSet();
+
+        assertEquals("item0", adapter.read());
+
+        assertEquals("item1", adapter.read());
+
+        assertEquals("item2", adapter.read());
+
+        assertNull(adapter.read());
+    }
+}
+```
+
+이 테스트에서는 CustomService가 최대 3개의 Item만 생성하도록 설정했습니다.
+
+```java
+CustomService service =
+        new CustomService(3);
+```
+
+따라서 read()를 세 번 호출하면 다음 결과가 반환됩니다.
+
+```text
+item0
+
+item1
+
+item2
+```
+
+네 번째 호출에서는 null을 반환합니다.
+
+이 테스트를 통해 ItemReaderAdapter가 기존 서비스의 메서드를 정상적으로 호출하는지 확인할 수 있습니다.
+
+---
+
+### ItemReaderAdapter와 ItemStream의 차이
+
+지금까지 살펴본 다른 ItemReader들과 비교할 때 중요한 차이점이 있습니다.
+
+`ItemReaderAdapter`는 ItemReader를 구현하지만 **ItemStream을 직접 구현하지 않습니다.**
+
+앞서 살펴본 JdbcCursorItemReader와 JpaPagingItemReader는 ItemStream 기능을 제공합니다.
+
+따라서 다음과 같은 메서드를 사용합니다.
+
+```java
+open(ExecutionContext executionContext);
+
+update(ExecutionContext executionContext);
+
+close();
+```
+
+이러한 메서드는 Reader의 초기화, 상태 저장, 리소스 종료를 담당합니다.
+
+반면 ItemReaderAdapter는 기본적으로 다음 메서드를 제공합니다.
+
+```java
+read();
+```
+
+물론 상위 클래스에서 targetObject, targetMethod 설정과 메서드 호출 기능을 제공합니다.
+
+하지만 자체적으로 현재 몇 번째 Item을 읽었는지 ExecutionContext에 저장하고 복원하는 기능은 제공하지 않습니다.
+
+#### 비교
+
+| 구분 | JdbcCursorItemReader | ItemReaderAdapter |
+|---|---|---|
+| ItemReader 구현 | 지원 | 지원 |
+| ItemStream 구현 | 지원 | 직접 구현하지 않음 |
+| open() | 지원 | 직접 제공하지 않음 |
+| update() | 지원 | 직접 제공하지 않음 |
+| close() | 지원 | 직접 제공하지 않음 |
+| 재시작 위치 관리 | 지원 | 별도 구현 필요 |
+| 데이터 조회 방식 | JDBC Cursor | 기존 메서드에 위임 |
+
+이 차이는 실제 운영 환경에서 중요합니다.
+
+---
+
+### ItemReaderAdapter의 재시작 문제
+
+이번 예제에서는 CustomService가 다음 상태를 가지고 있습니다.
+
+```java
+private int count = 0;
+```
+
+그리고 read()를 호출할 때마다 count가 증가합니다.
+
+```java
+count++;
+```
+
+문제는 이 count가 메모리에만 존재한다는 것입니다.
+
+예를 들어 다음과 같은 상황을 생각해 보겠습니다.
+
+```text
+Chunk 1
+
+item0 ~ item9
+
+COMMIT
+```
+
+첫 번째 Chunk가 정상적으로 완료되었습니다.
+
+이후 두 번째 Chunk를 처리하는 과정에서 오류가 발생했다고 가정하겠습니다.
+
+```text
+Chunk 2
+
+item10 ~ item19
+
+ERROR
+```
+
+이때 Job이 실패했습니다.
+
+Spring Batch의 JobRepository에는 첫 번째 Chunk의 실행 상태가 저장될 수 있습니다.
+
+하지만 CustomService의 count는 ExecutionContext에 자동으로 저장되지 않습니다.
+
+이후 Job을 재시작하면 StepScope에 따라 새로운 CustomService가 생성될 수 있습니다.
+
+```text
+Job 재시작
+    │
+    ▼
+새로운 CustomService
+    │
+    ▼
+count = 0
+    │
+    ▼
+read() → item0
+```
+
+이 경우 이미 처리했던 item0부터 다시 반환할 수 있습니다.
+
+따라서 중복 처리가 발생할 수 있습니다.
+
+**StepScope는 객체의 생명주기를 분리하는 기능이지, Reader의 상태를 자동으로 저장하는 기능이 아닙니다.**
+
+이러한 차이를 이해해야 합니다.
+
+---
+
+### 재시작 가능한 ItemReader를 구성하려면?
+
+재시작이 중요한 작업이라면 다음과 같은 방법을 고려할 수 있습니다.
+
+#### 방법 1. ItemStreamReader를 직접 구현
+
+현재 읽기 위치를 ExecutionContext에 저장하고 복원해야 한다면 `ItemStreamReader`를 직접 구현할 수 있습니다.
+
+예를 들어 다음과 같은 구조입니다.
+
+```java
+public class RestartableCustomerReader
+        implements ItemStreamReader<Customer> {
+
+    @Override
+    public void open(ExecutionContext context) {
+        // 이전 읽기 위치 복원
+    }
+
+    @Override
+    public Customer read() {
+        // 다음 Customer 반환
+        return null;
+    }
+
+    @Override
+    public void update(ExecutionContext context) {
+        // 현재 읽기 위치 저장
+    }
+
+    @Override
+    public void close() {
+        // 리소스 정리
+    }
+}
+```
+
+이 코드는 구조를 설명하기 위한 예제입니다.
+
+실제 구현에서는 CustomerService의 조회 로직과 현재 읽기 위치를 연결해야 합니다.
+
+#### 방법 2. 처리 상태를 데이터베이스에 저장
+
+기존 서비스가 데이터베이스에서 처리 대상을 조회하는 구조라면 별도의 처리 상태를 관리할 수 있습니다.
+
+예를 들어 다음과 같은 컬럼을 사용할 수 있습니다.
+
+```text
+CUSTOMER
+
+ID
+NAME
+STATUS
+```
+
+STATUS는 다음 상태를 가질 수 있습니다.
+
+```text
+READY
+
+PROCESSING
+
+DONE
+```
+
+이미 처리한 데이터는 DONE으로 관리하고, 다음 실행에서는 처리되지 않은 데이터를 조회하도록 구성할 수 있습니다.
+
+다만 조회와 처리 상태 변경 사이에 동시성 문제가 발생하지 않도록 트랜잭션과 잠금 정책을 함께 설계해야 합니다.
+
+#### 방법 3. 기존 서비스가 재시작 위치를 지원하도록 구성
+
+기존 서비스가 다음과 같은 메서드를 지원한다고 가정하겠습니다.
+
+```java
+public Customer findNextCustomer(long lastProcessedId) {
+    // 마지막 처리 ID 이후의 고객 조회
+    return ...;
+}
+```
+
+이 경우 마지막 처리 ID를 별도로 관리하고 재시작 시 해당 값을 복원하는 구조를 구성할 수 있습니다.
+
+다만 ItemReaderAdapter의 setArguments()는 고정된 인자를 전달하는 기능이므로 매번 변경되는 lastProcessedId를 자동으로 관리하지 않습니다.
+
+따라서 상태 관리가 복잡하다면 ItemReaderAdapter보다 전용 ItemStreamReader 구현체가 적합할 수 있습니다.
+
+---
+
+### ItemReaderAdapter의 스레드 안전성
+
+ItemReaderAdapter 자체는 위임 대상 객체가 스레드 안전하다면 여러 스레드에서 사용할 수 있습니다.
+
+하지만 위임 대상 서비스가 스레드 안전하지 않다면 ItemReaderAdapter를 사용해도 동시성 문제는 해결되지 않습니다.
+
+이번 예제의 CustomService를 살펴보겠습니다.
+
+```java
+public class CustomService {
+
+    private int count = 0;
+
+    public String read() {
+
+        return "item" + count++;
+    }
+}
+```
+
+count는 여러 스레드가 공유할 수 있는 상태입니다.
+
+여러 스레드가 동시에 read()를 호출하면 count 증가 연산에 경쟁 조건이 발생할 수 있습니다.
+
+```text
+Thread 1
+    │
+    ▼
+count 읽기
+    │
+    ▼
+count 증가
+
+
+Thread 2
+    │
+    ▼
+count 읽기
+    │
+    ▼
+count 증가
+```
+
+이때 두 스레드가 동일한 count 값을 읽을 가능성이 있습니다.
+
+그 결과 중복된 Item이 반환되거나 일부 Item이 누락될 수 있습니다.
+
+따라서 여러 스레드가 동일한 CustomService를 공유한다면 별도의 동기화 처리가 필요합니다.
+
+예를 들어 다음과 같이 구현할 수 있습니다.
+
+```java
+public class CustomService {
+
+    private int count = 0;
+
+    private final int maxCount;
+
+    public CustomService(int maxCount) {
+        this.maxCount = maxCount;
+    }
+
+    public synchronized String read() {
+
+        if (count >= maxCount) {
+            return null;
+        }
+
+        return "item" + count++;
+    }
+}
+```
+
+이 코드는 read() 호출에 대한 동시 접근을 제한합니다.
+
+하지만 동기화만으로 재시작 안정성이나 전체 Chunk 처리의 순서를 보장할 수는 없습니다.
+
+멀티스레드 배치에서는 Reader뿐 아니라 Processor, Writer, 트랜잭션, 체크포인트 관리도 함께 고려해야 합니다.
+
+---
+
+### ItemReaderAdapter와 IteratorItemReader의 차이
+
+기존 서비스가 데이터를 반환하는 방식에 따라 ItemReaderAdapter보다 다른 구현체가 더 적합할 수 있습니다.
+
+예를 들어 기존 서비스가 다음과 같이 데이터를 반환한다고 가정하겠습니다.
+
+```java
+public List<String> findAllItems() {
+
+    return List.of(
+            "item0",
+            "item1",
+            "item2"
+    );
+}
+```
+
+이 메서드를 ItemReaderAdapter로 호출하면 어떻게 될까요?
+
+```java
+adapter.setTargetObject(service);
+
+adapter.setTargetMethod("findAllItems");
+```
+
+이 경우 대상 메서드는 List를 반환합니다.
+
+ItemReaderAdapter는 메서드의 반환값을 하나의 Item으로 취급합니다.
+
+따라서 List에 포함된 문자열을 자동으로 하나씩 분리하여 반환하지 않습니다.
+
+개념적으로 다음과 같습니다.
+
+```text
+read()
+   │
+   ▼
+findAllItems()
+   │
+   ▼
+List<String>
+   │
+   ▼
+하나의 Item으로 반환
+```
+
+반면 `IteratorItemReader`는 Iterator 또는 Iterable에 포함된 데이터를 하나씩 반환하는 데 사용할 수 있습니다.
+
+```java
+IteratorItemReader<String> reader =
+        new IteratorItemReader<>(
+                List.of(
+                        "item0",
+                        "item1",
+                        "item2"
+                )
+        );
+```
+
+이 경우 다음과 같이 동작합니다.
+
+```text
+read() → item0
+
+read() → item1
+
+read() → item2
+
+read() → null
+```
+
+따라서 기존 서비스가 List나 Iterable 형태로 데이터를 제공한다면 IteratorItemReader를 고려할 수 있습니다.
+
+다만 대량의 데이터를 한 번에 List로 가져오는 방식은 메모리 사용량이 증가할 수 있습니다.
+
+따라서 대용량 데이터를 처리할 때는 IteratorItemReader의 사용 여부뿐 아니라 기존 서비스가 데이터를 어떤 방식으로 생성하는지도 함께 확인해야 합니다.
+
+---
+
+### ItemReaderAdapter와 직접 ItemReader 구현 비교
+
+두 방식은 각각 장단점이 있습니다.
+
+| 구분 | ItemReaderAdapter | 직접 ItemReader 구현 |
+|---|---|---|
+| 기존 메서드 재사용 | 간편함 | 직접 호출 코드 작성 |
+| 초기 구현 코드 | 적음 | 상대적으로 많음 |
+| 메서드 연결 | 문자열 기반 | Java 코드 기반 |
+| 컴파일 시 메서드 검증 | 제한적 | 가능 |
+| 종료 조건 | 기존 서비스가 제공 | 직접 구현 |
+| 상태 관리 | 기본 제공하지 않음 | 직접 구현 가능 |
+| ItemStream 지원 | 직접 구현하지 않음 | 구현 가능 |
+| 리소스 관리 | 기존 서비스에 의존 | 직접 설계 가능 |
+| 복잡한 조회 로직 | 기존 서비스에 의존 | 세밀하게 제어 가능 |
+
+ItemReaderAdapter는 기존 메서드를 단순하게 연결할 때 유용합니다.
+
+반면 읽기 위치 저장, 재시작, 리소스 관리, 복잡한 조회 상태가 중요하다면 직접 ItemReader를 구현하는 것이 더 적합할 수 있습니다.
+
+---
+
+### 실무에서의 활용
+
+ItemReaderAdapter는 단순한 API를 제공하지만 운영 환경에서는 몇 가지 사항을 반드시 고려해야 합니다.
+
+#### 1. 기존 Service의 반환 규칙 확인
+
+ItemReaderAdapter는 대상 메서드가 반환한 값을 그대로 Item으로 사용합니다.
+
+따라서 대상 메서드가 하나의 Item을 반환하는 구조인지 확인해야 합니다.
+
+예를 들어 다음 메서드는 ItemReaderAdapter와 연결하기 적합합니다.
+
+```java
+public Customer readNextCustomer() {
+    // 다음 고객 하나 반환
+    return ...;
+}
+```
+
+반면 다음 메서드는 List 전체를 반환합니다.
+
+```java
+public List<Customer> findAllCustomers() {
+    return ...;
+}
+```
+
+이 경우 List 자체가 하나의 Item으로 반환될 수 있으므로 의도한 처리 방식인지 확인해야 합니다.
+
+#### 2. 반드시 종료 조건을 구현
+
+대상 메서드는 더 이상 읽을 데이터가 없을 때 null을 반환해야 합니다.
+
+예를 들어 다음 코드에는 문제가 있습니다.
+
+```java
+public String read() {
+    return UUID.randomUUID().toString();
+}
+```
+
+이 메서드는 호출될 때마다 새로운 값을 반환합니다.
+
+따라서 ItemReaderAdapter를 통해 사용하면 종료 조건이 존재하지 않습니다.
+
+이러한 구조에서는 Job이 계속 실행될 수 있습니다.
+
+반드시 명확한 종료 조건을 정의해야 합니다.
+
+#### 3. null은 유효한 데이터로 사용할 수 없다
+
+Spring Batch에서 ItemReader의 null 반환은 입력 종료를 의미합니다.
+
+따라서 기존 서비스가 유효한 데이터가 없다는 의미로 중간에 null을 반환한다면 문제가 발생할 수 있습니다.
+
+예를 들어 다음과 같은 데이터를 처리한다고 가정하겠습니다.
+
+```text
+item0
+
+item1
+
+null
+
+item3
+
+item4
+```
+
+세 번째 read()에서 null이 반환되면 Spring Batch는 입력이 종료되었다고 판단합니다.
+
+따라서 이후의 item3과 item4는 읽지 않을 수 있습니다.
+
+이러한 경우에는 유효한 데이터와 입력 종료를 구분할 수 있도록 서비스의 반환 규칙을 재설계해야 합니다.
+
+#### 4. 기존 Service에 상태가 있다면 Scope를 고려
+
+기존 서비스가 현재 읽기 위치를 필드로 관리한다면 여러 Job 실행 사이에 상태가 공유될 수 있습니다.
+
+```java
+private int currentIndex = 0;
+```
+
+이러한 경우 StepScope를 이용하여 실행마다 별도의 서비스 객체를 사용하는 방법을 고려할 수 있습니다.
+
+하지만 Scope 설정만으로 재시작 상태 저장까지 해결되는 것은 아닙니다.
+
+#### 5. 기존 Service의 트랜잭션 범위를 확인
+
+ItemReaderAdapter는 기존 서비스의 메서드를 호출합니다.
+
+따라서 대상 메서드에 `@Transactional`이 적용되어 있다면 Spring의 트랜잭션 정책에 따라 실행될 수 있습니다.
+
+예를 들어 다음과 같은 코드가 있다고 가정하겠습니다.
+
+```java
+@Transactional(readOnly = true)
+public Customer readNextCustomer() {
+    return ...;
+}
+```
+
+이 메서드를 호출할 때는 기존 트랜잭션 참여 여부와 propagation 설정 등을 고려해야 합니다.
+
+특히 ItemReaderAdapter를 사용한다고 해서 기존 Service의 트랜잭션 정책이 자동으로 변경되는 것은 아닙니다.
+
+#### 6. Reader에서 외부 시스템의 상태를 변경하지 않도록 주의
+
+일반적으로 ItemReader는 데이터를 읽는 역할을 담당합니다.
+
+하지만 기존 서비스에는 조회와 상태 변경이 함께 구현되어 있을 수 있습니다.
+
+예를 들어 다음과 같은 메서드입니다.
+
+```java
+public Customer readAndMarkProcessed() {
+    // 데이터를 조회하고 처리 상태까지 변경
+    return ...;
+}
+```
+
+이 메서드를 Reader에서 호출하면 Writer가 실행되기 전에 외부 시스템의 상태가 변경될 수 있습니다.
+
+이후 Writer에서 오류가 발생하면 읽기 단계에서 수행한 상태 변경과 Chunk 트랜잭션의 결과가 일치하지 않을 수 있습니다.
+
+따라서 가능하다면 Reader는 조회 역할에 집중하고, 실제 처리 상태 변경은 Processor나 Writer 또는 별도의 트랜잭션 처리 단계에서 수행하도록 설계하는 것이 좋습니다.
+
+#### 7. Reflection 기반 메서드 호출의 특성 이해
+
+ItemReaderAdapter는 메서드 이름을 문자열로 지정합니다.
+
+```java
+adapter.setTargetMethod("read");
+```
+
+따라서 메서드 이름을 변경하더라도 문자열 설정이 자동으로 수정되지 않을 수 있습니다.
+
+또한 대상 객체의 메서드가 적합하지 않은 인자를 요구하거나 접근할 수 없는 메서드라면 호출 과정에서 오류가 발생할 수 있습니다.
+
+따라서 ItemReaderAdapter를 사용하는 경우에는 실제 대상 메서드가 올바르게 호출되는지 테스트하는 것이 중요합니다.
+
+#### 8. 예외 발생 시 Spring Batch의 실패 처리 정책 고려
+
+위임 대상 서비스에서 예외가 발생하면 ItemReaderAdapter의 read() 호출도 실패할 수 있습니다.
+
+예를 들어 다음과 같습니다.
+
+```java
+public String read() {
+
+    throw new IllegalStateException(
+            "데이터 조회 오류"
+    );
+}
+```
+
+이 경우 대상 메서드의 예외는 Adapter의 메서드 호출 경로를 통해 전달됩니다.
+
+Spring Batch는 Reader에서 예외가 발생한 것으로 처리합니다.
+
+Fault Tolerant Step으로 구성했다면 예외 유형에 따라 Retry나 Skip 정책을 적용할 수 있습니다.
+
+다만 기존 서비스가 외부 API를 호출하거나 상태를 변경한다면 재시도 시 중복 요청이 발생할 수 있으므로 멱등성도 함께 고려해야 합니다.
+
+#### 9. 기존 DAO가 페이지 단위로 데이터를 제공한다면 별도 Reader 고려
+
+기존 DAO가 다음과 같은 메서드를 제공한다고 가정하겠습니다.
+
+```java
+public List<Customer> findCustomers(
+        int offset,
+        int limit
+) {
+    return ...;
+}
+```
+
+이 경우 단순히 ItemReaderAdapter에 연결하는 것만으로 자동 페이징이 구현되지는 않습니다.
+
+ItemReaderAdapter는 지정된 메서드를 호출하고 반환값을 하나의 Item으로 취급합니다.
+
+페이지 번호 증가, 읽기 위치 저장, 현재 페이지의 Item 소비 등의 처리는 별도로 구현해야 합니다.
+
+따라서 이런 경우에는 JdbcPagingItemReader, JpaPagingItemReader 또는 직접 구현한 ItemStreamReader가 더 적합할 수 있습니다.
+
+#### 10. 여러 Step이 동일한 Service를 공유하는 경우 주의
+
+기존 서비스가 Singleton으로 등록되어 있고 읽기 위치와 같은 상태를 관리한다면 여러 Step이 동일한 상태를 공유할 수 있습니다.
+
+이 경우 서로 다른 Job이 동일한 데이터를 중복해서 읽거나 일부 데이터를 건너뛸 가능성이 있습니다.
+
+따라서 상태를 가진 서비스는 실행 범위에 따라 분리하는 것이 좋습니다.
+
+특히 동시에 여러 Job을 실행하는 환경에서는 이러한 문제를 사전에 검증해야 합니다.
+
+#### 11. 기존 서비스의 데이터 조회 방식까지 검토
+
+ItemReaderAdapter는 기존 서비스를 재사용할 수 있도록 연결하지만, 기존 서비스의 성능 문제를 해결해 주지는 않습니다.
+
+예를 들어 기존 서비스가 read()를 호출할 때마다 전체 테이블을 조회한다면 ItemReaderAdapter를 사용하더라도 비효율적인 SQL이 반복 실행됩니다.
+
+따라서 다음 사항을 함께 확인해야 합니다.
+
+- read() 호출마다 SQL이 실행되는가?
+- 동일한 데이터를 중복 조회하는가?
+- 조회 결과를 메모리에 계속 누적하는가?
+- 인덱스를 효율적으로 사용하는가?
+- 외부 API 호출이 포함되어 있는가?
+- 서비스의 내부 상태가 안전하게 관리되는가?
+
+기존 메서드를 재사용하는 것과 해당 메서드가 대용량 배치에 적합한 것은 서로 다른 문제입니다.
+
+#### 12. ItemReaderAdapter를 사용할지 직접 구현할지 판단
+
+ItemReaderAdapter는 다음과 같은 상황에서 특히 유용합니다.
+
+- 기존 Service나 DAO를 변경하기 어려운 경우
+- 대상 메서드가 Item 하나를 반환하는 경우
+- 종료 조건이 명확한 경우
+- 별도의 복잡한 상태 관리가 필요하지 않은 경우
+- 기존 코드 재사용이 중요한 경우
+
+반면 다음과 같은 상황에서는 직접 ItemReader를 구현하는 방법이 더 적합할 수 있습니다.
+
+- 읽기 위치를 ExecutionContext에 저장해야 하는 경우
+- 재시작 시 정확한 위치 복원이 필요한 경우
+- 데이터베이스 Cursor나 Paging을 직접 관리해야 하는 경우
+- 외부 API의 페이지 토큰을 관리해야 하는 경우
+- Reader의 리소스를 open(), close()에서 관리해야 하는 경우
+- 복잡한 동시성 제어가 필요한 경우
+
+따라서 ItemReaderAdapter를 모든 커스텀 Reader의 대체제로 이해하기보다는 기존 메서드를 재사용하기 위한 간단한 연결 도구로 이해하는 것이 좋습니다.
+
+---
+
+### ItemReaderAdapter와 다른 Adapter 구현체 비교
+
+Spring Batch는 ItemReaderAdapter 외에도 기존 서비스의 메서드를 재사용할 수 있는 구현체를 제공합니다.
+
+| 구현체 | 역할 | 메서드 호출 |
+|---|---|---|
+| ItemReaderAdapter | 데이터 읽기 | 대상 메서드 호출 후 Item 반환 |
+| ItemProcessorAdapter | 데이터 처리 | Item을 전달하여 결과 반환 |
+| ItemWriterAdapter | 데이터 쓰기 | Item을 전달하여 대상 메서드 실행 |
+| MethodInvokingTaskletAdapter | Tasklet 실행 | 지정한 메서드 실행 |
+
+예를 들어 기존 서비스가 다음과 같은 메서드를 가지고 있다고 가정하겠습니다.
+
+```java
+public class CustomerService {
+
+    public Customer readNext() {
+        return ...;
+    }
+
+    public Customer convert(Customer customer) {
+        return ...;
+    }
+
+    public void save(Customer customer) {
+        // 저장
+    }
+}
+```
+
+각 메서드를 다음과 같이 연결할 수 있습니다.
+
+```text
+ItemReaderAdapter
+        │
+        ▼
+CustomerService.readNext()
+        │
+        ▼
+Customer
+        │
+        ▼
+ItemProcessorAdapter
+        │
+        ▼
+CustomerService.convert()
+        │
+        ▼
+Customer
+        │
+        ▼
+ItemWriterAdapter
+        │
+        ▼
+CustomerService.save()
+```
+
+이처럼 Adapter 계열의 구현체를 활용하면 기존 Service의 메서드를 Spring Batch의 Reader, Processor, Writer에 연결할 수 있습니다.
+
+다만 각 Adapter는 서로 다른 인터페이스 계약을 따르므로 대상 메서드의 인자와 반환 규칙을 맞춰야 합니다.
+
+---
+
+### 전체 구조
+
+지금까지 살펴본 ItemReaderAdapter의 전체 동작 과정을 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Job"] --> B["Step"]
+
+    B --> C["Chunk 처리 시작"]
+
+    C --> D["ItemReaderAdapter.read()"]
+
+    D --> E["AbstractMethodInvokingDelegator"]
+
+    E --> F["invokeDelegateMethod()"]
+
+    F --> G["MethodInvoker"]
+
+    G --> H["targetObject"]
+
+    G --> I["targetMethod"]
+
+    H --> J["CustomService"]
+    I --> K["read()"]
+
+    J --> L["Reflection 기반 메서드 호출"]
+    K --> L
+
+    L --> M{"반환값 확인"}
+
+    M -->|"Item"| N["Input Chunk"]
+
+    N --> O{"Chunk Size 충족?"}
+
+    O -->|"아니요"| D
+
+    O -->|"예"| P["ItemProcessor"]
+
+    P --> Q["ItemWriter"]
+
+    Q --> R["Chunk Commit"]
+
+    R --> D
+
+    M -->|"null"| S["남은 Item 처리"]
+
+    S --> T["Step 종료"]
+```
+
+각 구성 요소의 역할은 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| ItemReaderAdapter | ItemReader 인터페이스 제공 |
+| AbstractMethodInvokingDelegator | 동적 메서드 호출 기능 제공 |
+| MethodInvoker | 실제 메서드 호출 수행 |
+| targetObject | 호출할 대상 객체 |
+| targetMethod | 호출할 메서드 |
+| CustomService | 실제 데이터 생성 및 조회 |
+| ItemReader.read() | Item 하나 반환 |
+| null | 입력 종료 신호 |
+| Chunk | Item 처리 단위 |
+| ItemProcessor | 비즈니스 로직 처리 |
+| ItemWriter | 최종 데이터 처리 |
+
+이 구조에서 핵심은 Spring Batch가 기존 Service를 직접 알 필요가 없다는 점입니다.
+
+Spring Batch는 ItemReaderAdapter를 ItemReader로 사용합니다.
+
+ItemReaderAdapter는 targetObject와 targetMethod를 이용하여 기존 Service의 메서드를 호출합니다.
+
+그 결과를 하나의 Item으로 반환하고 Chunk 처리 과정에 전달합니다.
+
+---
+
+### 정리
+
+Spring Batch의 `ItemReaderAdapter`는 이미 존재하는 Service나 DAO의 메서드를 ItemReader로 재사용하기 위한 구현체입니다.
+
+기존 Service가 Spring Batch의 ItemReader 인터페이스를 직접 구현하지 않아도 됩니다.
+
+대신 ItemReaderAdapter의 targetObject와 targetMethod를 설정하여 기존 메서드를 연결할 수 있습니다.
+
+ItemReaderAdapter는 내부적으로 AbstractMethodInvokingDelegator를 상속합니다.
+
+AbstractMethodInvokingDelegator는 Spring의 MethodInvoker를 활용하여 설정된 객체의 메서드를 동적으로 호출합니다.
+
+이 과정에서 Reflection 기반의 메서드 호출 기능이 사용됩니다.
+
+Spring Batch의 Chunk 처리 엔진이 ItemReaderAdapter의 read()를 호출하면, ItemReaderAdapter는 invokeDelegateMethod()를 실행합니다.
+
+이후 targetObject에 설정한 객체의 targetMethod를 호출하여 반환값을 가져옵니다.
+
+반환된 데이터는 하나의 Item으로 처리됩니다.
+
+이 과정이 Chunk Size만큼 반복되면 ItemProcessor와 ItemWriter가 실행됩니다.
+
+ItemReaderAdapter에서 가장 중요한 것은 대상 메서드의 반환 규칙입니다.
+
+기존 Service는 데이터를 하나씩 반환해야 하며, 더 이상 읽을 데이터가 없을 때 반드시 null을 반환해야 합니다.
+
+만약 종료 조건이 없다면 Job이 계속해서 Item을 읽는 문제가 발생할 수 있습니다.
+
+또한 ItemReaderAdapter는 ItemStream을 직접 구현하지 않습니다.
+
+따라서 ExecutionContext를 이용한 읽기 위치 저장과 복원 기능을 자동으로 제공하지 않습니다.
+
+기존 Service가 내부 상태를 가지고 있다면 StepScope를 이용하여 실행 범위를 분리할 수 있지만, 이것만으로 재시작 안정성이 확보되는 것은 아닙니다.
+
+멀티스레드 환경에서는 위임 대상 서비스의 스레드 안전성도 확인해야 합니다.
+
+ItemReaderAdapter가 Thread-Safe한 방식으로 호출되더라도 실제 데이터를 생성하는 서비스가 공유 상태를 안전하게 관리하지 못한다면 중복이나 누락이 발생할 수 있습니다.
+
+따라서 실무에서는 단순히 기존 Service를 연결하는 것뿐 아니라 **종료 조건, 상태 관리, 재시작, 동시성, 트랜잭션, 기존 메서드의 실제 데이터 조회 방식까지 함께 고려해야 합니다.**
+
+ItemReaderAdapter는 기존 코드의 변경을 최소화하면서 Spring Batch의 Chunk 처리 구조에 연결할 수 있다는 장점을 가지고 있습니다.
+
+특히 이미 운영 중인 시스템에 Spring Batch를 단계적으로 도입해야 하는 경우 유용하게 활용할 수 있습니다.
+
+#### 한 줄 요약
+
+**ItemReaderAdapter는 기존 Service나 DAO의 메서드를 targetObject와 targetMethod로 지정하고, Reflection 기반으로 해당 메서드를 호출하여 하나의 Item을 반환하는 Spring Batch의 Adapter 구현체로, 기존 코드 재사용에 유용하지만 종료 조건, 상태 관리, 재시작과 동시성은 별도로 고려해야 합니다.**

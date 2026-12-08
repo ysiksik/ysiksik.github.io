@@ -10,7 +10,7 @@ comments: true
 
 ---
 
-# 스프링 OAuth2 클라이언트 JWT - 17. 재로그인 무한 루프 오류ㄴ
+# 스프링 OAuth2 클라이언트 JWT - 17. 재로그인 무한 루프 오류
 [https://youtu.be/OCssYnZbLOU?si=sqyonS8AWYqCmeXG](https://youtu.be/OCssYnZbLOU?si=sqyonS8AWYqCmeXG)
 
 # 스프링 OAuth2 클라이언트 JWT - 17. 재로그인 무한 루프 오류

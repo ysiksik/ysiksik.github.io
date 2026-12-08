@@ -143,6 +143,8 @@ menu:
                 url: /spring-oauth2-client-session/
               - title: 스프링 OAuth2 클라이언트 JWT
                 url: /spring-oauth2-client-jwt/
+              - title: 스프링 JWT 심화
+                url: /spring-jwt-advanced/
       - title: 스터디 랩
         url: /study-lab/
       - title: 스파르타
