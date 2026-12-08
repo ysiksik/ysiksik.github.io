@@ -2296,3 +2296,2325 @@ Helm Chart의 핵심은 Kubernetes YAML 파일을 단순히 모아 놓는 것이
 #### 한 줄 요약
 
 > Helm Chart는 Kubernetes 리소스를 배포하기 위한 Template, Values, 메타데이터 및 의존성을 하나의 패키지로 구성한 것이다. `Chart.yaml`은 Chart 정보를 정의하고, `templates/`는 Kubernetes 리소스 구조를, `values.yaml`은 기본 설정값을 관리한다. 또한 `charts/`를 통해 의존성 Chart를 관리하고, `crds/`를 통해 Kubernetes의 사용자 정의 리소스를 지원할 수 있다.
+
+## Helm 차트 실습
+
+### Helm Chart 직접 만들기: Nginx Pod와 Service 생성부터 Lint, Template, Install까지
+
+Helm은 Kubernetes 애플리케이션을 설치하고 관리하기 위한 패키지 관리자이다.
+
+Helm을 이용하면 Deployment, Pod, Service, ConfigMap, Secret 등 여러 Kubernetes 리소스를 하나의 Chart로 정의하고 배포할 수 있다.
+
+이미 공개된 Chart를 사용하는 것도 가능하지만, 실제 개발 환경에서는 애플리케이션에 맞는 Helm Chart를 직접 작성해야 하는 경우가 많다.
+
+예를 들어 Spring Boot 애플리케이션을 Kubernetes에 배포한다고 가정하자.
+
+애플리케이션을 실행하기 위한 Deployment가 필요하고, 다른 서비스에서 접근할 수 있도록 Service도 생성해야 한다.
+
+또한 환경 설정과 인증 정보를 관리하기 위해 ConfigMap과 Secret을 사용할 수 있다.
+
+이러한 리소스를 각각 YAML로 작성할 수도 있지만, Helm Chart를 사용하면 여러 리소스를 하나의 배포 단위로 관리할 수 있다.
+
+이번에는 Helm Chart의 기본 구조를 이해하기 위해 Nginx Pod와 LoadBalancer Service를 배포하는 간단한 Chart를 직접 작성한다.
+
+전체 과정은 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["Helm Chart 디렉터리 생성"] --> B["Chart.yaml 작성"]
+    B --> C["values.yaml 작성"]
+    C --> D["templates 디렉터리 생성"]
+
+    D --> E["Nginx Pod YAML 생성"]
+    D --> F["LoadBalancer Service YAML 생성"]
+
+    E --> G["Label과 Selector 연결"]
+    F --> G
+
+    G --> H["helm lint"]
+    H --> I["helm template"]
+    I --> J["helm install"]
+
+    J --> K["Kubernetes Pod 생성"]
+    J --> L["Kubernetes Service 생성"]
+
+    L --> M["Nginx 접속 확인"]
+```
+
+이 과정에서 Helm Chart에 어떤 파일이 필요한지, Chart Template이 어떻게 Kubernetes 리소스로 변환되는지, 그리고 설치 이후 Helm이 리소스를 어떻게 관리하는지 확인할 수 있다.
+
+---
+
+### Helm Chart의 기본 개념
+
+Helm Chart는 Kubernetes 애플리케이션을 배포하기 위해 필요한 리소스 정의와 설정을 묶어 놓은 패키지이다.
+
+일반적으로 다음 세 가지 구성 요소를 사용한다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| `Chart.yaml` | Chart의 이름, 버전 등 메타데이터 정의 |
+| `values.yaml` | Kubernetes 리소스에 적용할 기본 설정값 |
+| `templates/` | Kubernetes Manifest를 생성하기 위한 Template 저장 |
+
+세 구성 요소의 관계를 살펴보자.
+
+```mermaid
+flowchart TD
+    A["Helm Chart"] --> B["Chart.yaml"]
+    A --> C["values.yaml"]
+    A --> D["templates/"]
+
+    B --> E["Chart 메타데이터"]
+    C --> F["설정값"]
+    D --> G["Kubernetes 리소스 정의"]
+
+    E --> H["Helm CLI"]
+    F --> H
+    G --> H
+
+    H --> I["Kubernetes Manifest"]
+    I --> J["Kubernetes API Server"]
+```
+
+여기서 `Chart.yaml`은 Chart 자체의 정보를 정의한다.
+
+`values.yaml`은 Template에서 사용할 설정값을 관리한다.
+
+`templates/`에는 실제 Kubernetes 리소스를 생성하기 위한 YAML 파일을 저장한다.
+
+엄밀히 말하면 Helm Chart 형식에서 반드시 필요한 파일은 `Chart.yaml`이며, `values.yaml`이나 `templates/`는 Chart의 목적에 따라 생략할 수 있다.
+
+하지만 실제 애플리케이션을 배포하는 Chart에서는 세 가지를 함께 사용하는 것이 일반적이다.
+
+이번에는 이 구조를 바탕으로 가장 단순한 Helm Chart를 작성해보자.
+
+---
+
+### Helm Chart 개발 환경 준비하기
+
+Helm Chart를 생성하고 Kubernetes에 배포하려면 Helm CLI와 Kubernetes 클러스터가 필요하다.
+
+먼저 Helm 버전을 확인한다.
+
+```bash
+helm version
+```
+
+**출력 예시**
+
+```text
+version.BuildInfo{Version:"v3.x.x", ...}
+```
+
+실제 출력은 설치된 Helm 버전에 따라 달라진다.
+
+Helm 3과 Helm 4 모두 이번에 사용하는 기본적인 Chart 작성 및 설치 기능을 지원한다.
+
+다음으로 Kubernetes 클러스터에 연결할 수 있는지 확인한다.
+
+```bash
+kubectl get nodes
+```
+
+**출력 예시**
+
+```text
+NAME       STATUS   ROLES           AGE   VERSION
+minikube   Ready    control-plane   10m   v1.xx.x
+```
+
+여기서 확인해야 할 부분은 Node의 `STATUS`이다.
+
+Node가 `Ready` 상태라면 Kubernetes가 해당 Node를 정상적으로 사용할 수 있는 상태라는 의미이다.
+
+다만 애플리케이션을 실행하기 위한 CPU, Memory 등의 자원이 충분한지는 별도로 확인해야 한다.
+
+Minikube를 사용하는 경우에는 다음 명령어로 실행 상태도 확인할 수 있다.
+
+```bash
+minikube status
+```
+
+**출력 예시**
+
+```text
+minikube: Running
+host: Running
+kubelet: Running
+apiserver: Running
+kubeconfig: Configured
+```
+
+이제 Helm Chart를 작성할 준비가 되었다.
+
+---
+
+### Helm Chart 디렉터리 생성하기
+
+먼저 Chart를 저장할 디렉터리를 생성한다.
+
+이번에는 `myapp`이라는 이름을 사용한다.
+
+```bash
+mkdir myapp
+```
+
+생성한 디렉터리로 이동한다.
+
+```bash
+cd myapp
+```
+
+현재 작업 위치를 확인한다.
+
+```bash
+pwd
+```
+
+**출력 예시**
+
+```text
+/home/user/myapp
+```
+
+이 디렉터리가 Helm Chart의 최상위 디렉터리가 된다.
+
+앞으로 생성할 파일들은 모두 이 디렉터리 안에 저장한다.
+
+최종적으로 다음과 같은 구조를 만들 예정이다.
+
+```text
+myapp/
+├── Chart.yaml
+├── values.yaml
+└── templates/
+    ├── pod.yaml
+    └── service.yaml
+```
+
+이번에는 `helm create`를 사용하지 않고 필요한 파일을 직접 생성한다.
+
+`helm create`를 사용하면 기본 Chart 구조를 자동으로 생성할 수 있지만, 이번에는 각 파일이 어떤 역할을 하는지 명확하게 이해하기 위해 수동으로 구성한다.
+
+---
+
+### Chart.yaml 작성하기
+
+먼저 Helm Chart의 메타데이터를 정의하는 `Chart.yaml` 파일을 작성한다.
+
+```bash
+touch Chart.yaml
+```
+
+`Chart.yaml`에는 Chart의 이름과 버전 등을 정의한다.
+
+가장 기본적으로 다음 세 가지 필드가 필요하다.
+
+```yaml
+apiVersion: v2
+name: myapp
+version: 0.1.0
+```
+
+각 필드의 의미는 다음과 같다.
+
+| 필드 | 설정값 | 설명 |
+|---|---|---|
+| `apiVersion` | `v2` | Helm Chart API 버전 |
+| `name` | `myapp` | Chart 이름 |
+| `version` | `0.1.0` | Chart 패키지 버전 |
+
+#### apiVersion
+
+```yaml
+apiVersion: v2
+```
+
+이 값은 Kubernetes API 버전이 아니라 Helm Chart의 형식 버전이다.
+
+Helm 3에서는 Chart API `v2`를 사용하며, Helm 4에서도 기존 Chart API `v2`를 지원한다.
+
+따라서 이번에는 `v2`를 사용한다.
+
+#### name
+
+```yaml
+name: myapp
+```
+
+Chart 이름을 지정한다.
+
+이 값은 Helm에서 Chart를 식별하는 데 사용된다.
+
+예를 들어 설치 이후 다음과 같은 정보가 출력될 수 있다.
+
+```text
+CHART
+myapp-0.1.0
+```
+
+#### version
+
+```yaml
+version: 0.1.0
+```
+
+Chart의 버전을 지정한다.
+
+이 값은 Chart 패키지의 버전이다.
+
+Chart 내부의 Kubernetes 리소스나 애플리케이션 설정이 변경되면 Chart Version도 적절하게 관리하는 것이 좋다.
+
+여기서는 처음 작성하는 Chart이므로 `0.1.0`으로 지정한다.
+
+#### appVersion은 반드시 필요할까?
+
+Chart에는 다음과 같은 필드를 추가할 수 있다.
+
+```yaml
+appVersion: "1.0.0"
+```
+
+하지만 `appVersion`은 선택 필드이다.
+
+이번에는 별도로 지정하지 않는다.
+
+따라서 Chart Version은 존재하지만 App Version은 표시되지 않을 수 있다.
+
+또한 `appVersion`은 애플리케이션 버전을 설명하는 메타데이터이다.
+
+**`appVersion`을 변경한다고 해서 실제 컨테이너 이미지가 자동으로 변경되는 것은 아니다.**
+
+실제 실행할 이미지는 Pod 또는 Deployment의 `image` 필드에 의해 결정된다.
+
+---
+
+### helm lint로 Chart 검증하기
+
+이제 기본적인 `Chart.yaml`만 작성한 상태에서 Helm Chart를 검사해보자.
+
+Helm은 Chart의 구조와 Template을 검사하기 위한 `helm lint` 명령어를 제공한다.
+
+기본 문법은 다음과 같다.
+
+```bash
+helm lint CHART_PATH
+```
+
+현재 디렉터리에서 실행한다면 다음과 같이 작성할 수 있다.
+
+```bash
+helm lint .
+```
+
+여기서 `.`은 현재 디렉터리를 의미한다.
+
+즉 `myapp` 디렉터리를 Chart로 해석하여 검사한다는 의미이다.
+
+`helm lint`는 Chart의 메타데이터와 Template, Values 등에 대한 기본적인 검사를 수행한다.
+
+#### Chart.yaml만 존재하는 경우
+
+현재 구조는 다음과 같다.
+
+```text
+myapp/
+└── Chart.yaml
+```
+
+이 상태에서 다음 명령어를 실행한다.
+
+```bash
+helm lint .
+```
+
+Helm 버전에 따라 다음과 같은 안내 메시지가 출력될 수 있다.
+
+**출력 예시**
+
+```text
+==> Linting .
+[INFO] Chart.yaml: icon is recommended
+[INFO] values.yaml: file does not exist
+[WARNING] templates/: directory not found
+
+1 chart(s) linted, 0 chart(s) failed
+```
+
+위 결과는 Chart 구성 과정을 설명하기 위한 예시이며, 실제 메시지와 심각도는 Helm 버전에 따라 달라질 수 있다.
+
+중요한 것은 각 메시지의 의미이다.
+
+| 메시지 | 의미 |
+|---|---|
+| `icon is recommended` | Chart 아이콘을 추가하는 것이 권장됨 |
+| `values.yaml: file does not exist` | 기본 Values 파일이 없음 |
+| `templates/: directory not found` | Template 디렉터리가 없음 |
+| `0 chart(s) failed` | Lint 검사에서 실패한 Chart가 없음 |
+
+여기서 `INFO`와 `WARNING`, `ERROR`를 구분해야 한다.
+
+`INFO`는 참고할 내용을 알려준다.
+
+`WARNING`은 확인이 필요한 문제나 권장사항을 나타낸다.
+
+반면 `ERROR`는 Chart의 구조나 Template 등에 문제가 있어 검사가 실패할 수 있음을 의미한다.
+
+다만 **Lint가 성공했다고 해서 Kubernetes에서 실제로 정상 실행된다는 의미는 아니다.**
+
+Helm Lint는 Chart의 정적 검사를 수행하는 도구이며 컨테이너 실행 여부나 애플리케이션의 기능적 정상 상태까지 검증하지는 않는다.
+
+---
+
+### values.yaml 생성하기
+
+이제 `values.yaml` 파일을 생성한다.
+
+```bash
+touch values.yaml
+```
+
+현재 구조는 다음과 같다.
+
+```text
+myapp/
+├── Chart.yaml
+└── values.yaml
+```
+
+이번에는 `values.yaml`을 비워 둔다.
+
+왜냐하면 먼저 Template에 변수를 사용하지 않고 Kubernetes 리소스를 그대로 정의한 Chart를 만들어볼 것이기 때문이다.
+
+즉 초기 단계에서는 Template에서 `.Values`를 참조하지 않는다.
+
+이 상태에서도 Chart를 설치할 수 있다.
+
+`values.yaml`에 설정이 존재한다고 해서 반드시 사용해야 하는 것은 아니며, 반대로 파일이 비어 있어도 Template이 필요한 설정 없이 동작한다면 문제가 없다.
+
+필요하다면 빈 Mapping을 명시할 수도 있다.
+
+```yaml
+{}
+```
+
+이제 Template 디렉터리를 생성하자.
+
+---
+
+### templates 디렉터리 생성하기
+
+Helm Chart의 Kubernetes 리소스 정의는 일반적으로 `templates/` 디렉터리에 저장한다.
+
+다음 명령어를 실행한다.
+
+```bash
+mkdir templates
+```
+
+현재 디렉터리 구조는 다음과 같다.
+
+```text
+myapp/
+├── Chart.yaml
+├── values.yaml
+└── templates/
+```
+
+이 상태에서 다시 Lint를 수행한다.
+
+```bash
+helm lint .
+```
+
+이전과 비교하면 `values.yaml`과 `templates/`가 존재하지 않는다는 메시지는 사라질 수 있다.
+
+**출력 예시**
+
+```text
+==> Linting .
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+```
+
+이제 Chart의 기본 구조가 준비되었다.
+
+하지만 아직 Kubernetes에 생성할 리소스를 작성하지 않았다.
+
+따라서 다음 단계에서는 Nginx Pod와 Service를 정의한다.
+
+---
+
+### kubectl로 Kubernetes YAML 생성하기
+
+Kubernetes 리소스를 작성할 때 반드시 YAML을 처음부터 직접 작성해야 하는 것은 아니다.
+
+`kubectl`은 명령어 옵션을 기반으로 Kubernetes Manifest를 생성하는 기능을 제공한다.
+
+특히 `--dry-run=client`와 `-o yaml`을 함께 사용하면 실제 리소스를 생성하지 않고 YAML만 출력할 수 있다.
+
+예를 들어 다음 명령어를 살펴보자.
+
+```bash
+kubectl run nginx \
+  --image=nginx:stable \
+  --port=80 \
+  --dry-run=client \
+  -o yaml
+```
+
+각 옵션의 의미는 다음과 같다.
+
+| 옵션 | 설명 |
+|---|---|
+| `kubectl run nginx` | `nginx`라는 이름의 Pod 생성 명세 작성 |
+| `--image=nginx:stable` | Nginx 컨테이너 이미지 지정 |
+| `--port=80` | 컨테이너 포트 지정 |
+| `--dry-run=client` | 실제 리소스를 생성하지 않고 명세 작성 |
+| `-o yaml` | 생성 결과를 YAML 형식으로 출력 |
+
+`--dry-run=client`는 클라이언트 측에서 객체를 생성하고 출력하지만 Kubernetes API Server에 생성 요청을 보내지는 않는다.
+
+따라서 실제 Pod가 생성되지 않은 상태에서 YAML 구조를 확인할 수 있다.
+
+이 기능은 Kubernetes Manifest를 작성하는 시간을 줄이는 데 유용하다.
+
+다만 자동 생성된 YAML을 운영 환경에서 그대로 사용하는 것은 적절하지 않을 수 있다.
+
+필요한 Label, Resource Requests, SecurityContext 등의 설정을 검토해야 하기 때문이다.
+
+---
+
+### Nginx Pod YAML 생성하기
+
+이번에는 Pod의 Label을 명시적으로 지정하여 YAML을 생성한다.
+
+다음 명령어를 실행한다.
+
+```bash
+kubectl run nginx \
+  --image=nginx:stable \
+  --port=80 \
+  --labels=app=nginx \
+  --dry-run=client \
+  -o yaml
+```
+
+`--labels=app=nginx`는 생성할 Pod에 다음 Label을 지정한다.
+
+```yaml
+labels:
+  app: nginx
+```
+
+이 Label은 이후 Service가 연결할 Pod를 찾는 데 사용한다.
+
+출력되는 YAML은 Kubernetes 버전에 따라 일부 필드가 달라질 수 있다.
+
+핵심적인 구조는 다음과 같다.
+
+**출력 예시**
+
+```yaml
+apiVersion: v1
+kind: Pod
+
+metadata:
+  name: nginx
+  labels:
+    app: nginx
+
+spec:
+  containers:
+    - name: nginx
+      image: nginx:stable
+      ports:
+        - containerPort: 80
+          protocol: TCP
+
+  restartPolicy: Always
+```
+
+각 필드의 역할은 다음과 같다.
+
+| 필드 | 역할 |
+|---|---|
+| `apiVersion: v1` | Kubernetes Pod API 버전 |
+| `kind: Pod` | 생성할 리소스 종류 |
+| `metadata.name` | Pod 이름 |
+| `metadata.labels` | Pod를 식별하기 위한 Label |
+| `spec.containers` | 실행할 컨테이너 목록 |
+| `containers.name` | 컨테이너 이름 |
+| `containers.image` | 컨테이너 이미지 |
+| `containerPort` | 컨테이너가 사용하는 포트 |
+| `restartPolicy` | 컨테이너 재시작 정책 |
+
+여기서 중요한 부분은 `metadata.labels`이다.
+
+```yaml
+metadata:
+  labels:
+    app: nginx
+```
+
+이 Label은 Service가 해당 Pod를 찾아 트래픽을 전달할 때 사용한다.
+
+이제 생성된 YAML을 Helm Chart의 Template으로 저장하자.
+
+---
+
+### Pod YAML을 templates/pod.yaml에 저장하기
+
+앞서 생성한 YAML을 파일로 저장하려면 Shell의 출력 리다이렉션을 사용할 수 있다.
+
+```bash
+kubectl run nginx \
+  --image=nginx:stable \
+  --port=80 \
+  --labels=app=nginx \
+  --dry-run=client \
+  -o yaml > templates/pod.yaml
+```
+
+여기서 `>`는 명령어의 표준 출력을 파일에 저장하는 역할을 한다.
+
+따라서 출력된 YAML이 `templates/pod.yaml`에 저장된다.
+
+파일을 확인한다.
+
+```bash
+cat templates/pod.yaml
+```
+
+최종적으로 다음과 같이 정리할 수 있다.
+
+**templates/pod.yaml**
+
+```yaml
+apiVersion: v1
+kind: Pod
+
+metadata:
+  name: nginx
+  labels:
+    app: nginx
+
+spec:
+  containers:
+    - name: nginx
+      image: nginx:stable
+
+      ports:
+        - name: http
+          containerPort: 80
+          protocol: TCP
+
+  restartPolicy: Always
+```
+
+이 파일은 일반적인 Kubernetes Pod Manifest와 동일한 형태이다.
+
+아직 Helm Template 표현식인 `{{ ... }}`은 사용하지 않았다.
+
+따라서 Helm이 이 파일을 렌더링하더라도 실질적인 설정값 치환은 발생하지 않는다.
+
+즉 현재 단계에서 Helm은 Pod YAML을 그대로 Kubernetes Manifest로 사용할 수 있다.
+
+---
+
+### Kubernetes Service란?
+
+Pod를 생성했다면 해당 Pod에 네트워크 요청을 전달할 방법이 필요하다.
+
+Kubernetes에서는 Service를 이용하여 Pod에 대한 안정적인 네트워크 접근 지점을 제공할 수 있다.
+
+Pod는 생성과 삭제를 반복하면서 IP 주소가 변경될 수 있다.
+
+반면 Service는 Pod를 선택하여 일정한 네트워크 접근 경로를 제공한다.
+
+```mermaid
+flowchart TD
+    A["Client"] --> B["Kubernetes Service"]
+
+    B --> C["Nginx Pod"]
+
+    C --> D["Nginx Container"]
+```
+
+Service는 여러 유형을 지원한다.
+
+| Service Type | 역할 |
+|---|---|
+| ClusterIP | 클러스터 내부 통신 |
+| NodePort | Node의 특정 포트를 통해 접근 |
+| LoadBalancer | 외부 Load Balancer를 이용한 접근 |
+| ExternalName | 외부 DNS 이름과 연결 |
+
+이번에는 브라우저에서 Nginx에 접근할 수 있도록 `LoadBalancer` 타입의 Service를 생성한다.
+
+다만 로컬 Minikube 환경에서는 LoadBalancer를 자동으로 제공하지 않을 수 있으므로 이후 `minikube tunnel`을 사용할 예정이다.
+
+---
+
+### LoadBalancer Service YAML 생성하기
+
+`kubectl create service` 명령어를 사용하면 Service Manifest를 생성할 수 있다.
+
+먼저 지원하는 Service 유형을 확인한다.
+
+```bash
+kubectl create service --help
+```
+
+대표적으로 다음과 같은 명령어를 제공한다.
+
+```text
+clusterip
+externalname
+loadbalancer
+nodeport
+```
+
+이번에는 `loadbalancer`를 사용한다.
+
+다음 명령어를 실행한다.
+
+```bash
+kubectl create service loadbalancer myservice \
+  --tcp=80:80 \
+  --dry-run=client \
+  -o yaml
+```
+
+각 옵션은 다음과 같다.
+
+| 옵션 | 설명 |
+|---|---|
+| `service loadbalancer` | LoadBalancer 타입의 Service 생성 |
+| `myservice` | Service 이름 |
+| `--tcp=80:80` | Service Port 80을 Target Port 80으로 연결 |
+| `--dry-run=client` | 실제 생성 없이 객체 생성 |
+| `-o yaml` | YAML 형식으로 출력 |
+
+`--tcp=80:80`에서 첫 번째 `80`은 Service Port이고, 두 번째 `80`은 Pod로 전달할 Target Port이다.
+
+명령어를 실행하면 다음과 같은 구조의 YAML이 출력될 수 있다.
+
+**출력 예시**
+
+```yaml
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: myservice
+
+spec:
+  type: LoadBalancer
+
+  ports:
+    - port: 80
+      targetPort: 80
+      protocol: TCP
+
+  selector:
+    app: myservice
+```
+
+여기서 주의해야 할 부분이 있다.
+
+바로 `selector`이다.
+
+자동 생성된 Service의 Selector가 현재 Pod의 Label과 다를 수 있다.
+
+이 경우 Service를 생성하더라도 Nginx Pod로 요청을 전달하지 못할 수 있다.
+
+따라서 Service YAML을 저장한 뒤 반드시 Selector를 확인해야 한다.
+
+---
+
+### Service Selector와 Pod Label의 관계
+
+Kubernetes Service는 Selector를 사용하여 요청을 전달할 Pod를 찾는다.
+
+예를 들어 Nginx Pod의 Label은 다음과 같다.
+
+```yaml
+metadata:
+  labels:
+    app: nginx
+```
+
+그런데 Service가 다음과 같은 Selector를 사용한다고 가정하자.
+
+```yaml
+spec:
+  selector:
+    app: myservice
+```
+
+이 경우 Service가 찾는 Label과 Pod가 가진 Label이 서로 다르다.
+
+| 구분 | Key | Value |
+|---|---|---|
+| Pod Label | `app` | `nginx` |
+| Service Selector | `app` | `myservice` |
+
+따라서 Service가 해당 Pod를 선택하지 못한다.
+
+```mermaid
+flowchart TD
+    A["Service"] --> B["selector: app=myservice"]
+
+    C["Nginx Pod"] --> D["label: app=nginx"]
+
+    B --> E{"Label 일치?"}
+    D --> E
+
+    E -->|"No"| F["Pod 선택 실패"]
+```
+
+이 상태에서는 Pod가 정상적으로 실행되고 Service가 존재하더라도 Service를 통한 접속이 실패할 수 있다.
+
+**Service는 Pod의 이름으로 연결되는 것이 아니라 Selector와 Pod Label을 비교하여 연결된다.**
+
+따라서 두 값을 일치시켜야 한다.
+
+---
+
+### Service Selector 수정하기
+
+앞서 생성한 Pod에는 다음 Label이 존재한다.
+
+```yaml
+labels:
+  app: nginx
+```
+
+따라서 Service Selector를 다음과 같이 수정한다.
+
+```yaml
+selector:
+  app: nginx
+```
+
+이제 Service는 `app=nginx`라는 Label을 가진 Pod를 선택할 수 있다.
+
+```mermaid
+flowchart TD
+    A["LoadBalancer Service"] --> B["selector: app=nginx"]
+
+    C["Nginx Pod"] --> D["label: app=nginx"]
+
+    B --> E{"Label 일치?"}
+    D --> E
+
+    E -->|"Yes"| F["Service Endpoint 연결"]
+
+    F --> G["Nginx Container: 80"]
+```
+
+이렇게 Label과 Selector를 일치시키는 것이 Kubernetes 네트워크 연결에서 중요한 부분이다.
+
+Pod의 Label은 단순한 설명 정보가 아니다.
+
+Service뿐 아니라 다양한 Kubernetes 리소스에서 대상을 선택하고 그룹화하는 데 사용된다.
+
+---
+
+### Service YAML을 templates/service.yaml에 저장하기
+
+먼저 생성 명령어의 결과를 파일로 저장한다.
+
+```bash
+kubectl create service loadbalancer myservice \
+  --tcp=80:80 \
+  --dry-run=client \
+  -o yaml > templates/service.yaml
+```
+
+이후 파일을 열어 불필요한 필드를 정리하고 Selector를 수정한다.
+
+최종적인 파일은 다음과 같다.
+
+**templates/service.yaml**
+
+```yaml
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: myservice
+
+spec:
+  type: LoadBalancer
+
+  selector:
+    app: nginx
+
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+```
+
+각 설정의 의미는 다음과 같다.
+
+| 필드 | 설정 | 의미 |
+|---|---|---|
+| `kind` | Service | Kubernetes Service 생성 |
+| `metadata.name` | myservice | Service 이름 |
+| `spec.type` | LoadBalancer | LoadBalancer 타입 |
+| `spec.selector.app` | nginx | `app=nginx` Pod 선택 |
+| `ports.name` | http | Service Port 이름 |
+| `ports.port` | 80 | Service가 제공하는 포트 |
+| `ports.targetPort` | 80 | Pod로 전달할 포트 |
+| `ports.protocol` | TCP | 통신 프로토콜 |
+
+여기서 가장 중요한 부분은 다음 설정이다.
+
+```yaml
+selector:
+  app: nginx
+```
+
+이 설정이 앞서 작성한 Pod의 Label과 정확히 일치해야 한다.
+
+---
+
+### Helm Chart의 전체 파일 확인하기
+
+현재까지 작성한 Chart의 구조는 다음과 같다.
+
+```text
+myapp/
+├── Chart.yaml
+├── values.yaml
+└── templates/
+    ├── pod.yaml
+    └── service.yaml
+```
+
+각 파일의 내용을 다시 정리하면 다음과 같다.
+
+#### Chart.yaml
+
+```yaml
+apiVersion: v2
+name: myapp
+version: 0.1.0
+```
+
+#### values.yaml
+
+```yaml
+{}
+```
+
+#### templates/pod.yaml
+
+```yaml
+apiVersion: v1
+kind: Pod
+
+metadata:
+  name: nginx
+  labels:
+    app: nginx
+
+spec:
+  containers:
+    - name: nginx
+      image: nginx:stable
+
+      ports:
+        - name: http
+          containerPort: 80
+          protocol: TCP
+
+  restartPolicy: Always
+```
+
+#### templates/service.yaml
+
+```yaml
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: myservice
+
+spec:
+  type: LoadBalancer
+
+  selector:
+    app: nginx
+
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+```
+
+이제 Helm Chart에 필요한 기본 구성이 완성되었다.
+
+현재는 Values를 이용한 동적 치환 기능이 없다.
+
+즉 Helm Chart가 두 개의 Kubernetes 리소스를 그대로 생성하도록 구성한 상태이다.
+
+이러한 Chart도 정상적인 Helm Chart로 사용할 수 있다.
+
+---
+
+### helm lint로 Chart 검증하기
+
+이제 작성한 Chart에 문제가 없는지 확인해보자.
+
+현재 위치가 `myapp` 디렉터리라면 다음 명령어를 실행한다.
+
+```bash
+helm lint .
+```
+
+**출력 예시**
+
+```text
+==> Linting .
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+```
+
+이 결과는 Helm이 Chart를 검사했으며 실패한 항목이 없음을 의미한다.
+
+`icon is recommended`는 Chart에 아이콘을 추가하면 좋겠다는 권장사항이다.
+
+이번처럼 간단한 Chart에서는 반드시 아이콘을 추가할 필요가 없다.
+
+다만 여기서 주의할 점이 있다.
+
+**`helm lint`가 성공했다고 해서 Kubernetes에서 Pod와 Service가 정상적으로 연결된다는 의미는 아니다.**
+
+예를 들어 다음과 같은 설정이 있다고 가정하자.
+
+Pod:
+
+```yaml
+labels:
+  app: nginx
+```
+
+Service:
+
+```yaml
+selector:
+  app: myservice
+```
+
+이러한 구성은 Kubernetes YAML 문법상 유효하다.
+
+따라서 Lint 검사가 성공할 수 있다.
+
+하지만 Service는 Nginx Pod를 선택하지 못한다.
+
+즉 Lint는 Helm Chart의 기본적인 문제를 검사할 수 있지만, Kubernetes 리소스 간 논리적 관계를 모두 검증하지는 못한다.
+
+그래서 실제 설치 이후 Service Endpoint까지 확인하는 과정이 필요하다.
+
+---
+
+### helm template으로 Kubernetes Manifest 확인하기
+
+Helm Chart를 실제로 설치하기 전에 렌더링된 Manifest를 확인할 수 있다.
+
+이때 사용하는 명령어가 `helm template`이다.
+
+기본 문법은 다음과 같다.
+
+```bash
+helm template RELEASE_NAME CHART_PATH
+```
+
+예를 들어 다음과 같이 실행한다.
+
+```bash
+helm template myfirst-app .
+```
+
+이 명령어는 현재 Chart를 `myfirst-app`이라는 Release 이름으로 렌더링한다.
+
+실제 Kubernetes 클러스터에 리소스를 생성하지는 않는다.
+
+출력에는 Pod와 Service의 Kubernetes Manifest가 포함된다.
+
+**출력 예시**
+
+```yaml
+---
+# Source: myapp/templates/pod.yaml
+apiVersion: v1
+kind: Pod
+
+metadata:
+  name: nginx
+  labels:
+    app: nginx
+
+spec:
+  containers:
+    - name: nginx
+      image: nginx:stable
+
+      ports:
+        - name: http
+          containerPort: 80
+          protocol: TCP
+
+  restartPolicy: Always
+
+---
+# Source: myapp/templates/service.yaml
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: myservice
+
+spec:
+  type: LoadBalancer
+
+  selector:
+    app: nginx
+
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+```
+
+여기서 `---`는 YAML 문서를 구분하는 구분자이다.
+
+또한 다음과 같은 주석이 포함되어 있다.
+
+```yaml
+# Source: myapp/templates/pod.yaml
+```
+
+이 주석은 해당 Kubernetes Manifest가 어떤 Chart Template에서 생성되었는지 나타낸다.
+
+`helm template`은 Chart가 실제로 어떤 Kubernetes YAML로 변환되는지 확인할 수 있다는 점에서 중요하다.
+
+특히 Values와 Template을 사용하는 복잡한 Chart에서는 배포 전에 반드시 확인하는 것이 좋다.
+
+Helm은 Chart에 포함된 Template 파일들을 렌더링하여 Kubernetes Manifest를 생성한다.
+
+---
+
+### Helm Chart 설치하기
+
+이제 실제 Kubernetes 클러스터에 Chart를 설치해보자.
+
+먼저 별도의 Namespace를 생성한다.
+
+```bash
+kubectl create namespace helm-lab
+```
+
+**출력 예시**
+
+```text
+namespace/helm-lab created
+```
+
+다음으로 현재 Chart를 설치한다.
+
+```bash
+helm install myfirst-app . \
+  -n helm-lab
+```
+
+이 명령어의 의미는 다음과 같다.
+
+| 구성 요소 | 의미 |
+|---|---|
+| `helm install` | 새로운 Release 설치 |
+| `myfirst-app` | Release 이름 |
+| `.` | 현재 디렉터리의 Chart 사용 |
+| `-n helm-lab` | 설치 대상 Namespace |
+
+여기서 `myfirst-app`은 Release 이름이다.
+
+`myapp`은 `Chart.yaml`에 정의한 Chart 이름이다.
+
+두 개념은 서로 다르다.
+
+정상적으로 설치되면 다음과 유사한 결과가 출력될 수 있다.
+
+**출력 예시**
+
+```text
+NAME: myfirst-app
+NAMESPACE: helm-lab
+STATUS: deployed
+REVISION: 1
+```
+
+이 결과는 Helm이 Release를 생성했다는 의미이다.
+
+하지만 실제 Pod가 정상적으로 실행되고 Service를 통해 접근할 수 있는지는 아직 확인하지 않았다.
+
+따라서 이후 Kubernetes 리소스를 조회해야 한다.
+
+---
+
+### Helm Release 확인하기
+
+설치된 Release 목록을 확인한다.
+
+```bash
+helm list -n helm-lab
+```
+
+**출력 예시**
+
+```text
+NAME          NAMESPACE   REVISION   STATUS     CHART
+myfirst-app   helm-lab    1          deployed   myapp-0.1.0
+```
+
+여기서 중요한 정보는 다음과 같다.
+
+| 필드 | 의미 |
+|---|---|
+| NAME | Release 이름 |
+| NAMESPACE | Release가 설치된 Namespace |
+| REVISION | Release Revision |
+| STATUS | Helm Release 상태 |
+| CHART | Chart 이름 및 Chart Version |
+
+`CHART` 항목에는 다음과 같은 값이 표시된다.
+
+```text
+myapp-0.1.0
+```
+
+이 값은 `Chart.yaml`에 정의했던 설정을 기반으로 한다.
+
+```yaml
+name: myapp
+version: 0.1.0
+```
+
+또한 최초 설치이므로 Revision은 1이다.
+
+이후 Upgrade를 수행하면 새로운 Revision이 생성될 수 있다.
+
+---
+
+### Kubernetes에 생성된 Pod 확인하기
+
+Helm Release가 생성되었다면 실제 Pod를 조회한다.
+
+```bash
+kubectl get pods -n helm-lab
+```
+
+Nginx 이미지가 정상적으로 다운로드되고 Pod가 실행되었다면 다음과 같은 결과가 나타날 수 있다.
+
+**출력 예시**
+
+```text
+NAME    READY   STATUS    RESTARTS   AGE
+nginx   1/1     Running   0          30s
+```
+
+여기서 `nginx`라는 이름의 Pod가 생성되었다.
+
+이 이름은 `templates/pod.yaml`에서 지정한 값이다.
+
+```yaml
+metadata:
+  name: nginx
+```
+
+컨테이너 이미지도 마찬가지이다.
+
+```yaml
+containers:
+  - name: nginx
+    image: nginx:stable
+```
+
+Helm은 Template에서 생성한 Manifest를 Kubernetes API Server에 전달한다.
+
+Kubernetes는 해당 Manifest에 따라 Pod를 생성한다.
+
+즉 Helm이 Nginx 컨테이너를 직접 실행하는 것은 아니다.
+
+Helm은 Kubernetes에 리소스 생성을 요청하고, 실제 컨테이너 실행은 Kubernetes가 수행한다.
+
+---
+
+### Helm이 생성한 Pod의 YAML 확인하기
+
+이제 실제 Kubernetes에 생성된 Pod의 YAML을 확인해보자.
+
+```bash
+kubectl get pod nginx \
+  -n helm-lab \
+  -o yaml
+```
+
+출력에는 Pod의 메타데이터와 실제 상태 등이 포함된다.
+
+여기서 다음과 같은 메타데이터를 확인할 수 있다.
+
+```yaml
+metadata:
+  name: nginx
+  namespace: helm-lab
+
+  labels:
+    app: nginx
+    app.kubernetes.io/managed-by: Helm
+
+  annotations:
+    meta.helm.sh/release-name: myfirst-app
+    meta.helm.sh/release-namespace: helm-lab
+```
+
+이 정보는 Helm이 생성한 리소스의 소유권을 식별하는 데 사용된다.
+
+특히 다음 Annotation이 중요하다.
+
+```yaml
+meta.helm.sh/release-name: myfirst-app
+```
+
+이 값은 해당 리소스가 어떤 Helm Release에 속해 있는지를 나타낸다.
+
+다음 Annotation도 확인할 수 있다.
+
+```yaml
+meta.helm.sh/release-namespace: helm-lab
+```
+
+이 값은 Release가 설치된 Namespace를 나타낸다.
+
+또한 Helm은 리소스의 관리 주체를 식별하기 위해 다음 Label을 활용한다.
+
+```yaml
+app.kubernetes.io/managed-by: Helm
+```
+
+Helm은 Release에 속한 리소스를 관리하기 위해 이러한 소유권 메타데이터를 사용한다.
+
+이러한 정보는 Helm으로 생성한 리소스와 다른 방법으로 생성한 리소스를 구분할 때 중요하다.
+
+---
+
+### Helm이 추가하는 메타데이터의 의미
+
+Helm Release의 소유권 정보는 단순히 보기 좋은 설명용 데이터가 아니다.
+
+Helm은 Install과 Upgrade 과정에서 기존 Kubernetes 리소스를 관리할 수 있는지 판단해야 한다.
+
+예를 들어 다음과 같은 상황을 가정하자.
+
+이미 Kubernetes에 `nginx`라는 Pod가 존재한다.
+
+```bash
+kubectl get pod nginx -n helm-lab
+```
+
+그런데 다른 Helm Release에서 같은 이름의 Pod를 생성하려고 한다.
+
+이 경우 Helm은 기존 리소스가 해당 Release의 관리 대상인지 확인해야 한다.
+
+그렇지 않으면 다른 애플리케이션이 사용하는 리소스를 의도하지 않게 덮어쓸 수 있기 때문이다.
+
+Helm은 Release 소유권 정보를 이용하여 이러한 충돌을 방지한다.
+
+따라서 다음과 같은 메타데이터는 중요한 역할을 수행한다.
+
+| 메타데이터 | 역할 |
+|---|---|
+| `meta.helm.sh/release-name` | Release 이름 |
+| `meta.helm.sh/release-namespace` | Release Namespace |
+| `app.kubernetes.io/managed-by` | 관리 주체 식별 |
+
+다만 Helm이 추가하는 소유권 메타데이터와 Chart 작성자가 직접 정의하는 Label을 구분해야 한다.
+
+예를 들어 다음 Label은 이번 Chart에서 직접 작성했다.
+
+```yaml
+app: nginx
+```
+
+이 Label은 Service가 Pod를 선택하기 위해 사용한다.
+
+반면 Helm Release 소유권 메타데이터는 해당 리소스를 어떤 Release가 관리하는지 식별하기 위한 것이다.
+
+두 메타데이터는 사용 목적이 다르다.
+
+---
+
+### Kubernetes Service 확인하기
+
+이제 Service가 생성되었는지 확인한다.
+
+```bash
+kubectl get services -n helm-lab
+```
+
+**출력 예시**
+
+```text
+NAME        TYPE           CLUSTER-IP      EXTERNAL-IP
+myservice   LoadBalancer   10.96.100.10    <pending>
+```
+
+여기서 Service 이름은 `myservice`이다.
+
+이는 `templates/service.yaml`에 지정한 값이다.
+
+```yaml
+metadata:
+  name: myservice
+```
+
+Service 타입은 LoadBalancer이다.
+
+```yaml
+spec:
+  type: LoadBalancer
+```
+
+따라서 Kubernetes는 외부 접근을 위한 LoadBalancer 구성을 요청한다.
+
+하지만 로컬 Minikube 환경에서는 `EXTERNAL-IP`가 `<pending>`으로 표시될 수 있다.
+
+이 상태는 LoadBalancer Service 자체가 잘못되었다는 의미가 아니다.
+
+외부 LoadBalancer를 제공하는 구성 요소가 아직 외부 IP를 할당하지 않았을 수 있다는 의미이다.
+
+---
+
+### Service와 Pod가 연결되었는지 확인하기
+
+Service가 생성되었다고 해서 Pod와 정상적으로 연결되었다는 사실까지 보장되지는 않는다.
+
+앞에서 설명한 것처럼 Service의 Selector와 Pod의 Label이 일치해야 한다.
+
+이번에 작성한 Pod의 Label은 다음과 같다.
+
+```yaml
+labels:
+  app: nginx
+```
+
+Service의 Selector도 다음과 같다.
+
+```yaml
+selector:
+  app: nginx
+```
+
+따라서 Service는 Nginx Pod를 선택할 수 있다.
+
+실제로 연결된 Endpoint를 확인해보자.
+
+```bash
+kubectl get endpoints myservice \
+  -n helm-lab
+```
+
+**출력 예시**
+
+```text
+NAME        ENDPOINTS       AGE
+myservice   10.244.0.5:80   1m
+```
+
+이 결과는 Service가 Nginx Pod로 요청을 전달할 수 있는 Endpoint를 가지고 있음을 나타낸다.
+
+실제 Pod IP는 Kubernetes 환경에 따라 달라진다.
+
+최신 Kubernetes에서는 EndpointSlice를 이용하여 Service의 Endpoint 정보를 관리하므로 다음 명령어도 함께 사용할 수 있다.
+
+```bash
+kubectl get endpointslices \
+  -n helm-lab \
+  -l kubernetes.io/service-name=myservice
+```
+
+이렇게 하면 Service와 연결된 EndpointSlice를 확인할 수 있다.
+
+만약 Selector가 잘못되었다면 Endpoint가 비어 있을 수 있다.
+
+예를 들어 다음과 같은 구성이다.
+
+```yaml
+selector:
+  app: myservice
+```
+
+반면 Pod에는 다음 Label이 존재한다.
+
+```yaml
+labels:
+  app: nginx
+```
+
+이 경우 Service가 Pod를 선택하지 못한다.
+
+따라서 Service는 존재하지만 Nginx로 요청을 전달하지 못하는 상황이 발생할 수 있다.
+
+**Kubernetes에서 네트워크 접속이 실패한다면 Service의 존재 여부뿐 아니라 Selector, Pod Label, Endpoint를 함께 확인해야 한다.**
+
+---
+
+### Minikube에서 LoadBalancer 접속하기
+
+이제 Nginx에 실제로 접근해보자.
+
+LoadBalancer Service는 일반적으로 외부에서 접근할 수 있는 IP를 제공하는 데 사용된다.
+
+하지만 Minikube에서는 클라우드 환경과 달리 외부 LoadBalancer가 자동으로 제공되지 않을 수 있다.
+
+이때 사용할 수 있는 기능이 `minikube tunnel`이다.
+
+별도의 터미널을 실행하고 다음 명령어를 입력한다.
+
+```bash
+minikube tunnel
+```
+
+Minikube Tunnel은 로컬 시스템에서 LoadBalancer Service에 접근할 수 있도록 네트워크 경로를 구성한다.
+
+환경에 따라 관리자 권한이 필요할 수 있다.
+
+명령어를 실행한 터미널은 계속 열어 두어야 한다.
+
+다시 다른 터미널에서 Service를 확인한다.
+
+```bash
+kubectl get svc myservice \
+  -n helm-lab
+```
+
+**출력 예시**
+
+```text
+NAME        TYPE           CLUSTER-IP      EXTERNAL-IP
+myservice   LoadBalancer   10.96.100.10    10.96.100.10
+```
+
+실제 출력되는 IP 주소는 환경에 따라 달라진다.
+
+Minikube에서는 Tunnel을 사용하여 LoadBalancer Service에 접근할 수 있으며, 사용 중인 Driver와 운영체제의 네트워크 환경에 따라 접근 방식이 달라질 수 있다.
+
+이제 브라우저에서 할당된 주소로 접근할 수 있다.
+
+```text
+http://10.96.100.10
+```
+
+정상적으로 연결된다면 Nginx 기본 웹 화면이 표시된다.
+
+---
+
+### Port Forwarding으로 접속하기
+
+LoadBalancer의 External IP에 접근하기 어려운 환경이라면 Port Forwarding을 사용할 수 있다.
+
+예를 들어 macOS에서 Minikube의 Docker Driver를 사용하는 경우 네트워크 구성에 따라 직접 접근이 제한될 수 있다.
+
+이때 다음 명령어를 실행한다.
+
+```bash
+kubectl port-forward \
+  -n helm-lab \
+  svc/myservice \
+  8080:80
+```
+
+이 명령어는 로컬 시스템의 8080 포트를 Kubernetes Service의 80 포트에 연결한다.
+
+```mermaid
+flowchart LR
+    A["Browser localhost:8080"] --> B["kubectl port-forward"]
+
+    B --> C["Service: myservice"]
+
+    C --> D["Nginx Pod"]
+
+    D --> E["Nginx Container: 80"]
+```
+
+이제 브라우저에서 다음 주소로 접근한다.
+
+```text
+http://localhost:8080
+```
+
+정상적으로 연결된다면 Nginx의 기본 페이지를 확인할 수 있다.
+
+LoadBalancer와 Port Forwarding은 서로 다른 접근 방식이다.
+
+| 구분 | LoadBalancer | Port Forwarding |
+|---|---|---|
+| 목적 | Service를 외부 네트워크에 노출 | 로컬 포트를 Kubernetes 리소스에 연결 |
+| 사용 방식 | 외부 IP 및 LoadBalancer | `kubectl port-forward` |
+| 로컬 Minikube | Tunnel이 필요할 수 있음 | 별도 외부 IP 없이 사용 가능 |
+| 주요 활용 | 서비스 노출 | 로컬 개발 및 디버깅 |
+
+이번처럼 단순히 Nginx의 실행 여부를 확인하는 상황에서는 Port Forwarding이 더 간단할 수 있다.
+
+---
+
+### Helm Chart에서 Values를 사용하지 않아도 될까?
+
+이번에 작성한 Helm Chart에서는 `values.yaml`을 비워 두었다.
+
+```yaml
+{}
+```
+
+또한 Pod와 Service Template에서는 다음과 같은 Helm 표현식을 사용하지 않았다.
+
+```text
+{{ .Values.name }}
+```
+
+따라서 Helm이 Template을 렌더링하더라도 별도의 값 치환이 발생하지 않는다.
+
+예를 들어 현재 Pod Template은 다음과 같다.
+
+```yaml
+apiVersion: v1
+kind: Pod
+
+metadata:
+  name: nginx
+  labels:
+    app: nginx
+
+spec:
+  containers:
+    - name: nginx
+      image: nginx:stable
+
+      ports:
+        - containerPort: 80
+```
+
+Helm은 이 YAML을 Kubernetes Manifest로 생성할 수 있다.
+
+그렇다면 일반적인 Kubernetes YAML을 `kubectl apply`로 배포하는 것과 어떤 차이가 있을까?
+
+핵심적인 차이는 Helm이 **Release라는 관리 단위를 생성한다는 점**이다.
+
+예를 들어 다음 명령어를 실행하면,
+
+```bash
+helm install myfirst-app .
+```
+
+Helm은 Chart를 설치하고 `myfirst-app`이라는 Release를 생성한다.
+
+이후 다음과 같은 명령어를 사용할 수 있다.
+
+```bash
+helm list
+```
+
+```bash
+helm history myfirst-app
+```
+
+```bash
+helm get manifest myfirst-app
+```
+
+```bash
+helm uninstall myfirst-app
+```
+
+즉 Template에 Values를 사용하지 않더라도 Helm의 Release 관리 기능은 활용할 수 있다.
+
+다만 환경별 설정이나 재사용성을 높이려면 Values를 사용하는 방식이 더 유용하다.
+
+---
+
+### Helm Template을 사용하면 무엇이 달라질까?
+
+현재는 Pod의 이름이 고정되어 있다.
+
+```yaml
+metadata:
+  name: nginx
+```
+
+Service 이름도 고정되어 있다.
+
+```yaml
+metadata:
+  name: myservice
+```
+
+이러한 방식에는 한계가 있다.
+
+예를 들어 동일한 Namespace에 같은 Chart를 여러 번 설치한다고 가정하자.
+
+첫 번째 Release는 다음과 같다.
+
+```bash
+helm install first-app .
+```
+
+두 번째 Release는 다음과 같다.
+
+```bash
+helm install second-app .
+```
+
+두 Release 모두 다음 Pod를 생성하려고 한다.
+
+```text
+nginx
+```
+
+Service도 동일한 이름을 사용한다.
+
+```text
+myservice
+```
+
+따라서 두 번째 설치에서는 기존 Kubernetes 리소스와 이름이 충돌할 수 있다.
+
+이 문제를 해결하려면 Release 이름을 이용해 리소스 이름을 동적으로 생성하는 것이 좋다.
+
+예를 들어 다음과 같이 작성할 수 있다.
+
+```yaml
+metadata:
+  name: {{ .Release.Name }}-nginx
+```
+
+이 표현식은 Helm에서 제공하는 `.Release.Name` 값을 사용한다.
+
+Release 이름이 `first-app`이라면 다음과 같이 렌더링된다.
+
+```yaml
+metadata:
+  name: first-app-nginx
+```
+
+Release 이름이 `second-app`이라면 다음과 같이 렌더링된다.
+
+```yaml
+metadata:
+  name: second-app-nginx
+```
+
+이처럼 Helm Template을 사용하면 동일한 Chart를 여러 Release로 설치할 때 발생하는 리소스 이름 충돌을 줄일 수 있다.
+
+이번에는 Helm Chart의 가장 기본적인 구성에 집중했으며, 이러한 동적 설정은 Values와 Template의 관계를 이해할 때 더 자세히 살펴볼 수 있다.
+
+---
+
+### Pod를 직접 생성하는 방식의 한계
+
+이번에는 Kubernetes Pod를 직접 생성하는 Chart를 작성했다.
+
+```yaml
+kind: Pod
+```
+
+하지만 실제 운영 환경에서는 일반적으로 Pod를 직접 생성하는 것보다 Deployment를 사용하는 것이 적절하다.
+
+이유는 Kubernetes의 Controller를 활용할 수 있기 때문이다.
+
+직접 생성한 Pod는 삭제되거나 Node 장애로 실행할 수 없게 되었을 때 원하는 Pod 수량을 유지해 주는 별도의 Workload Controller가 없다.
+
+반면 Deployment는 ReplicaSet을 통해 원하는 Replica 수량을 유지한다.
+
+예를 들어 다음과 같은 설정이 있다고 가정하자.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+
+metadata:
+  name: nginx
+
+spec:
+  replicas: 3
+```
+
+Deployment는 세 개의 Pod를 유지하도록 Kubernetes에 원하는 상태를 선언한다.
+
+```mermaid
+flowchart TD
+    A["Deployment"] --> B["ReplicaSet"]
+
+    B --> C["Pod 1"]
+    B --> D["Pod 2"]
+    B --> E["Pod 3"]
+
+    F["Pod 장애"] --> B
+    B --> G["필요한 Pod 재생성"]
+```
+
+따라서 실무에서는 다음과 같이 구분할 수 있다.
+
+| 구분 | 직접 생성한 Pod | Deployment |
+|---|---|---|
+| 주요 목적 | 단순 테스트, 일회성 확인 | 일반적인 애플리케이션 운영 |
+| Replica 관리 | 직접 수행 | ReplicaSet 이용 |
+| Pod 수량 유지 | Workload Controller 없음 | 원하는 Replica 수량 유지 |
+| Rolling Update | 직접 관리 필요 | 지원 |
+| 장애 대응 | 제한적 | Controller를 통한 복구 |
+| 실무 활용 | 간단한 검증 | 웹 서버, API 서버 등 |
+
+이번 예제에서 Pod를 직접 생성한 이유는 Helm Chart가 Kubernetes 리소스를 어떻게 배포하는지 단순하게 이해하기 위해서이다.
+
+실제 Spring Boot API 서버나 Nginx 웹 서버를 운영할 때는 Deployment를 사용하는 것이 일반적이다.
+
+---
+
+### Helm Chart 개발 시 고려해야 할 10가지 사항
+
+직접 Helm Chart를 작성할 때는 단순히 `helm install`에 성공하는 것보다 리소스의 관리 가능성과 재사용성을 함께 고려해야 한다.
+
+| 번호 | 고려사항 | 이유 및 적용 방법 |
+|---|---|---|
+| 1 | Chart 메타데이터 관리 | `Chart.yaml`의 이름과 버전을 명확하게 정의하여 변경 이력을 관리한다. |
+| 2 | Chart 검사 | `helm lint`를 이용하여 기본적인 구조와 Template 오류를 확인한다. |
+| 3 | Manifest 사전 확인 | `helm template`으로 최종 Kubernetes 리소스 정의를 검토한다. |
+| 4 | Label과 Selector 일치 | Service가 올바른 Pod를 선택할 수 있도록 설정한다. |
+| 5 | Release별 리소스 이름 구분 | `.Release.Name` 등을 이용하여 이름 충돌을 방지한다. |
+| 6 | 이미지 버전 관리 | 재현 가능한 배포를 위해 이미지 태그나 Digest를 명시적으로 관리한다. |
+| 7 | Deployment 활용 | 운영용 애플리케이션에는 Pod 수량 유지와 Rolling Update를 지원하는 Controller를 사용한다. |
+| 8 | Resource Requests 및 Limits | 애플리케이션이 사용할 CPU와 Memory를 적절하게 설정한다. |
+| 9 | Network 접근 방식 구분 | ClusterIP, NodePort, LoadBalancer, Port Forwarding의 목적을 구분한다. |
+| 10 | 배포 후 상태 검증 | Helm Release뿐 아니라 Pod, Service, Endpoint, 실제 HTTP 응답까지 확인한다. |
+
+이 중에서 특히 중요한 항목을 조금 더 살펴보자.
+
+#### 이미지 버전을 고정하는 이유
+
+현재 예제에서는 다음 이미지를 사용한다.
+
+```yaml
+image: nginx:stable
+```
+
+`stable`과 같은 이동 가능한 태그는 시간이 지나면 다른 이미지 내용을 가리킬 수 있다.
+
+따라서 동일한 Chart를 다시 설치해도 실제 실행 이미지가 달라질 가능성이 있다.
+
+운영 환경에서는 검증한 이미지 버전을 명시하거나 이미지 Digest를 사용하는 방식이 재현성을 높이는 데 도움이 된다.
+
+#### Resource Requests와 Limits를 설정하는 이유
+
+이번 Pod Template에는 Resource 설정을 추가하지 않았다.
+
+하지만 실제 운영에서는 다음과 같이 설정하는 것이 좋다.
+
+```yaml
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+
+  limits:
+    memory: 256Mi
+```
+
+`requests`는 Pod의 스케줄링과 자원 보장에 사용된다.
+
+`limits`는 컨테이너의 자원 사용을 제한하는 데 사용된다.
+
+CPU Limit은 상황에 따라 CPU Throttling을 유발할 수 있으므로 워크로드의 특성을 고려하여 설정해야 한다.
+
+특히 JVM 기반 Spring Boot 애플리케이션은 Heap뿐 아니라 Metaspace, Thread Stack, Direct Memory 등의 사용량도 고려해야 한다.
+
+따라서 단순히 Java Heap 크기와 Kubernetes Memory Limit을 동일하게 설정하는 것은 적절하지 않을 수 있다.
+
+---
+
+### Helm과 Kubernetes의 역할 구분하기
+
+이번 과정에서 사용한 Helm과 Kubernetes의 역할을 정리해보자.
+
+Helm은 Chart를 읽고 Kubernetes Manifest를 생성한다.
+
+Kubernetes는 전달된 Manifest를 기반으로 실제 리소스를 생성하고 관리한다.
+
+```mermaid
+flowchart TD
+    A["Chart.yaml"] --> D["Helm CLI"]
+    B["values.yaml"] --> D
+    C["templates/"] --> D
+
+    D --> E["Template Rendering"]
+
+    E --> F["Kubernetes Manifest"]
+
+    F --> G["Kubernetes API Server"]
+
+    G --> H["Pod"]
+    G --> I["Service"]
+
+    I --> J["EndpointSlice"]
+    J --> H
+
+    H --> K["Nginx Container"]
+```
+
+각 구성 요소의 책임은 다음과 같다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| Helm Chart | 애플리케이션 배포 정의 |
+| Helm CLI | Template Rendering 및 Release 관리 |
+| Kubernetes API Server | 리소스 생성 및 변경 요청 처리 |
+| Scheduler | Pod를 실행할 Node 결정 |
+| Kubelet | 컨테이너 실행 및 상태 관리 |
+| Service | Pod에 대한 네트워크 접근 제공 |
+| EndpointSlice | Service와 연결할 Endpoint 정보 관리 |
+
+여기서 Helm은 컨테이너를 직접 실행하지 않는다.
+
+Kubernetes도 Helm Chart의 Template 문법을 직접 해석하지 않는다.
+
+Helm이 Template을 Kubernetes Manifest로 변환하고, Kubernetes가 그 Manifest를 이용해 리소스를 관리한다.
+
+이 책임 구분을 이해하면 Helm을 사용할 때 발생하는 문제를 더 정확하게 분석할 수 있다.
+
+---
+
+### 배포 과정에서 발생할 수 있는 주요 문제
+
+#### 1. helm lint는 성공하지만 Pod가 실행되지 않는 경우
+
+Chart의 문법이 정상적이더라도 컨테이너 이미지 다운로드나 실행 과정에서 오류가 발생할 수 있다.
+
+다음 명령어로 Pod 상태를 확인한다.
+
+```bash
+kubectl get pods -n helm-lab
+```
+
+Pod가 `ImagePullBackOff` 상태라면 다음 명령어로 상세 정보를 확인한다.
+
+```bash
+kubectl describe pod nginx -n helm-lab
+```
+
+출력의 Events 부분에서 이미지 다운로드 실패 원인을 확인할 수 있다.
+
+#### 2. Service는 존재하지만 접속되지 않는 경우
+
+먼저 Service를 확인한다.
+
+```bash
+kubectl get svc myservice -n helm-lab
+```
+
+다음으로 Endpoint를 확인한다.
+
+```bash
+kubectl get endpoints myservice -n helm-lab
+```
+
+Endpoint가 비어 있다면 Service Selector와 Pod Label을 확인해야 한다.
+
+Pod의 Label을 조회한다.
+
+```bash
+kubectl get pod nginx \
+  -n helm-lab \
+  --show-labels
+```
+
+Service의 Selector를 확인한다.
+
+```bash
+kubectl get svc myservice \
+  -n helm-lab \
+  -o jsonpath='{.spec.selector}'
+```
+
+두 값이 일치하는지 비교한다.
+
+#### 3. EXTERNAL-IP가 pending인 경우
+
+Minikube에서는 LoadBalancer에 외부 IP가 자동으로 할당되지 않을 수 있다.
+
+다음 명령어를 실행한다.
+
+```bash
+minikube tunnel
+```
+
+또는 Port Forwarding을 사용한다.
+
+```bash
+kubectl port-forward \
+  -n helm-lab \
+  svc/myservice \
+  8080:80
+```
+
+#### 4. 두 번째 Release 설치가 실패하는 경우
+
+현재 Chart에서는 Pod와 Service의 이름이 고정되어 있다.
+
+```yaml
+metadata:
+  name: nginx
+```
+
+```yaml
+metadata:
+  name: myservice
+```
+
+따라서 동일한 Namespace에 다른 Release 이름으로 설치하면 기존 리소스와 이름이 충돌할 수 있다.
+
+이 문제는 Template에서 Release 이름을 사용하도록 변경하여 해결할 수 있다.
+
+```yaml
+metadata:
+  name: {{ .Release.Name }}-nginx
+```
+
+#### 5. Helm Release는 deployed인데 애플리케이션이 동작하지 않는 경우
+
+Helm Release의 `deployed` 상태와 실제 애플리케이션의 정상 동작은 서로 다르다.
+
+다음 항목들을 함께 확인해야 한다.
+
+```bash
+helm status myfirst-app -n helm-lab
+```
+
+```bash
+kubectl get pods -n helm-lab
+```
+
+```bash
+kubectl get svc -n helm-lab
+```
+
+```bash
+kubectl get endpoints -n helm-lab
+```
+
+```bash
+kubectl logs nginx -n helm-lab
+```
+
+이러한 명령어를 통해 Helm 배포 문제인지, Kubernetes 네트워크 문제인지, 애플리케이션 실행 문제인지 구분할 수 있다.
+
+---
+
+### Helm Chart 전체 실행 과정 정리
+
+지금까지 작성한 Chart를 처음부터 생성하고 설치하는 과정을 명령어 중심으로 정리해보자.
+
+#### 1. Chart 디렉터리 생성
+
+```bash
+mkdir -p myapp/templates
+cd myapp
+```
+
+#### 2. Chart.yaml 작성
+
+```yaml
+apiVersion: v2
+name: myapp
+version: 0.1.0
+```
+
+#### 3. values.yaml 작성
+
+```yaml
+{}
+```
+
+#### 4. Pod YAML 생성
+
+```bash
+kubectl run nginx \
+  --image=nginx:stable \
+  --port=80 \
+  --labels=app=nginx \
+  --dry-run=client \
+  -o yaml > templates/pod.yaml
+```
+
+생성된 YAML을 확인하고 필요한 필드를 정리한다.
+
+#### 5. Service YAML 생성
+
+```bash
+kubectl create service loadbalancer myservice \
+  --tcp=80:80 \
+  --dry-run=client \
+  -o yaml > templates/service.yaml
+```
+
+이후 Service의 Selector를 수정한다.
+
+```yaml
+selector:
+  app: nginx
+```
+
+#### 6. Chart 검사
+
+```bash
+helm lint .
+```
+
+#### 7. Manifest Rendering
+
+```bash
+helm template myfirst-app .
+```
+
+#### 8. Namespace 생성
+
+```bash
+kubectl create namespace helm-lab
+```
+
+#### 9. Helm Chart 설치
+
+```bash
+helm install myfirst-app . \
+  -n helm-lab
+```
+
+#### 10. Release 확인
+
+```bash
+helm list -n helm-lab
+```
+
+#### 11. Pod 확인
+
+```bash
+kubectl get pods -n helm-lab
+```
+
+#### 12. Service 확인
+
+```bash
+kubectl get services -n helm-lab
+```
+
+#### 13. Service Endpoint 확인
+
+```bash
+kubectl get endpoints myservice \
+  -n helm-lab
+```
+
+#### 14. Nginx 접속 확인
+
+```bash
+kubectl port-forward \
+  -n helm-lab \
+  svc/myservice \
+  8080:80
+```
+
+브라우저에서 다음 주소로 접근한다.
+
+```text
+http://localhost:8080
+```
+
+#### 15. Release 삭제
+
+더 이상 필요하지 않다면 다음 명령어로 Release를 제거한다.
+
+```bash
+helm uninstall myfirst-app \
+  -n helm-lab
+```
+
+Helm이 관리하던 Pod와 Service가 삭제되었는지 확인한다.
+
+```bash
+kubectl get pods,services -n helm-lab
+```
+
+이렇게 하면 Helm Chart 생성부터 검사, 설치, 실행 확인, 삭제까지 전체 생명주기를 확인할 수 있다.
+
+---
+
+### 정리
+
+Helm Chart는 Kubernetes 애플리케이션을 배포하기 위한 리소스 정의와 설정을 하나의 패키지로 관리하는 기능이다.
+
+이번에는 Nginx Pod와 LoadBalancer Service를 생성하는 가장 간단한 Helm Chart를 직접 작성했다.
+
+기본 구조는 다음과 같다.
+
+```text
+myapp/
+├── Chart.yaml
+├── values.yaml
+└── templates/
+    ├── pod.yaml
+    └── service.yaml
+```
+
+`Chart.yaml`은 Chart의 이름과 버전을 정의한다.
+
+```yaml
+apiVersion: v2
+name: myapp
+version: 0.1.0
+```
+
+`values.yaml`은 Template에 사용할 기본 설정값을 정의한다.
+
+이번에는 아직 Values를 사용하지 않으므로 비워 두었다.
+
+```yaml
+{}
+```
+
+`templates/`에는 Kubernetes 리소스를 생성하기 위한 YAML 파일을 저장했다.
+
+Pod는 Nginx 컨테이너를 실행하도록 구성했다.
+
+```yaml
+kind: Pod
+
+metadata:
+  name: nginx
+
+  labels:
+    app: nginx
+```
+
+Service는 LoadBalancer 타입으로 생성했다.
+
+```yaml
+kind: Service
+
+metadata:
+  name: myservice
+
+spec:
+  type: LoadBalancer
+
+  selector:
+    app: nginx
+```
+
+이때 중요한 점은 Pod의 Label과 Service의 Selector가 일치해야 한다는 것이다.
+
+Service는 Pod의 이름이 아니라 Label을 이용하여 연결할 Pod를 선택한다.
+
+따라서 Pod가 실행되고 Service가 존재하더라도 Label과 Selector가 일치하지 않으면 트래픽이 정상적으로 전달되지 않을 수 있다.
+
+이후 `helm lint`를 이용하여 Chart를 검사했다.
+
+```bash
+helm lint .
+```
+
+`helm template`을 사용하면 실제 Kubernetes 리소스를 생성하지 않고 최종 Manifest를 확인할 수 있다.
+
+```bash
+helm template myfirst-app .
+```
+
+이러한 검증이 완료되면 `helm install`로 Chart를 설치한다.
+
+```bash
+helm install myfirst-app . \
+  -n helm-lab
+```
+
+Helm은 Chart에 정의된 Kubernetes 리소스를 생성하고, `myfirst-app`이라는 Release를 관리한다.
+
+실제로 생성된 리소스는 `kubectl`을 통해 확인할 수 있다.
+
+```bash
+kubectl get pods -n helm-lab
+```
+
+```bash
+kubectl get services -n helm-lab
+```
+
+또한 Helm이 관리하는 리소스에는 Release 소유권을 식별하기 위한 메타데이터가 추가될 수 있다.
+
+대표적으로 다음과 같은 정보이다.
+
+```yaml
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: Helm
+
+  annotations:
+    meta.helm.sh/release-name: myfirst-app
+    meta.helm.sh/release-namespace: helm-lab
+```
+
+이를 통해 Helm은 어떤 Release가 해당 Kubernetes 리소스를 관리하고 있는지 식별할 수 있다.
+
+마지막으로 LoadBalancer Service에 접근하려면 실제 네트워크 환경을 고려해야 한다.
+
+Minikube에서는 `minikube tunnel`을 사용하거나 `kubectl port-forward`로 로컬에서 Nginx에 접근할 수 있다.
+
+이번에 사용한 주요 명령어는 다음과 같다.
+
+| 명령어 | 역할 |
+|---|---|
+| `mkdir` | Chart 디렉터리 생성 |
+| `kubectl run` | Pod 생성 또는 Manifest 작성 |
+| `kubectl create service loadbalancer` | LoadBalancer Service 생성 또는 Manifest 작성 |
+| `--dry-run=client` | 실제 생성 없이 객체 구성 |
+| `-o yaml` | YAML 형식으로 출력 |
+| `helm lint` | Chart 구조 및 Template 검사 |
+| `helm template` | Kubernetes Manifest 렌더링 |
+| `helm install` | Helm Chart 설치 |
+| `helm list` | Release 목록 확인 |
+| `helm status` | Release 상태 확인 |
+| `kubectl get pods` | Pod 확인 |
+| `kubectl get services` | Service 확인 |
+| `kubectl get endpoints` | Service Endpoint 확인 |
+| `minikube tunnel` | LoadBalancer 네트워크 접근 경로 구성 |
+| `kubectl port-forward` | 로컬 포트와 Kubernetes 리소스 연결 |
+| `helm uninstall` | Release 삭제 |
+
+이번 예제에서는 Template에서 `.Values`를 사용하지 않았기 때문에 Helm Chart에 작성한 Kubernetes YAML이 거의 그대로 Manifest로 생성되었다.
+
+하지만 실제 운영 환경에서는 동일한 Chart를 여러 Namespace와 Release에서 재사용해야 하는 경우가 많다.
+
+따라서 리소스 이름, 컨테이너 이미지, 포트, Replica 수량, Resource Requests 등의 설정을 Values로 분리하는 것이 좋다.
+
+**Helm Chart를 직접 작성하는 과정에서 가장 중요한 것은 Chart의 파일 구조를 이해하고, Template이 Kubernetes Manifest로 변환되는 과정과 Kubernetes 리소스 간 연결 관계를 정확하게 파악하는 것이다.**
+
+이러한 기본 구조를 이해하면 이후 Values를 이용한 동적 설정, 공통 Template 작성, 환경별 배포, Chart 재사용 등의 기능도 자연스럽게 확장할 수 있다.
+
+#### 한 줄 요약
+
+> Helm Chart는 `Chart.yaml`, `values.yaml`, `templates/` 등을 이용하여 Kubernetes 리소스를 패키지로 관리한다. `kubectl --dry-run=client -o yaml`로 Pod와 Service의 기본 YAML을 생성할 수 있으며, `helm lint`와 `helm template`으로 검증한 후 `helm install`을 통해 Kubernetes에 배포할 수 있다. 이때 Service의 Selector와 Pod의 Label이 일치해야 하며, Helm이 생성한 Release의 상태와 Kubernetes 리소스의 실제 실행 상태를 함께 확인하는 것이 중요하다.
