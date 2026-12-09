@@ -4618,3 +4618,3134 @@ Minikube에서는 `minikube tunnel`을 사용하거나 `kubectl port-forward`로
 #### 한 줄 요약
 
 > Helm Chart는 `Chart.yaml`, `values.yaml`, `templates/` 등을 이용하여 Kubernetes 리소스를 패키지로 관리한다. `kubectl --dry-run=client -o yaml`로 Pod와 Service의 기본 YAML을 생성할 수 있으며, `helm lint`와 `helm template`으로 검증한 후 `helm install`을 통해 Kubernetes에 배포할 수 있다. 이때 Service의 Selector와 Pod의 Label이 일치해야 하며, Helm이 생성한 Release의 상태와 Kubernetes 리소스의 실제 실행 상태를 함께 확인하는 것이 중요하다.
+
+## template과 values.yml
+
+### Helm Template과 Values 완벽 이해: 동적 설정, Values Override 및 컨테이너 이미지 변경
+
+Helm Chart는 Kubernetes 애플리케이션을 배포하기 위해 필요한 리소스 정의와 설정을 하나의 패키지로 관리하는 기능이다.
+
+앞서 가장 기본적인 Helm Chart를 작성하면서 `Chart.yaml`, `values.yaml`, `templates/` 디렉터리의 역할을 살펴보았다.
+
+당시 작성한 Chart는 Nginx Pod와 LoadBalancer Service를 생성하는 구조였다.
+
+```text
+myapp/
+├── Chart.yaml
+├── values.yaml
+└── templates/
+    ├── pod.yaml
+    └── service.yaml
+```
+
+하지만 이 Chart에는 한 가지 한계가 있었다.
+
+`values.yaml`에 아무런 설정값이 없었고, Kubernetes 리소스의 이름과 컨테이너 이미지, Service 타입 등이 Template에 직접 작성되어 있었다.
+
+예를 들어 Pod의 이름은 다음과 같이 고정되어 있었다.
+
+```yaml
+metadata:
+  name: nginx
+```
+
+컨테이너 이미지도 고정되어 있었다.
+
+```yaml
+containers:
+  - name: nginx
+    image: nginx
+```
+
+Service 역시 다음과 같이 작성되어 있었다.
+
+```yaml
+metadata:
+  name: myservice
+
+spec:
+  type: LoadBalancer
+```
+
+이러한 방식으로도 Helm Chart를 설치할 수 있다.
+
+하지만 Pod 이름을 변경하거나 다른 컨테이너 이미지를 사용하려면 Template YAML을 직접 수정해야 한다.
+
+여러 환경에서 동일한 Chart를 재사용하려는 경우에는 비효율적일 수 있다.
+
+예를 들어 개발 환경에서는 Nginx를 사용하고, 다른 환경에서는 별도의 웹 애플리케이션을 사용한다고 가정하자.
+
+또한 개발 환경에서는 Service 타입을 `ClusterIP`로 사용하고, 외부 접근이 필요한 환경에서는 `LoadBalancer`로 사용하고 싶을 수도 있다.
+
+이때 환경마다 Kubernetes Manifest 전체를 복사하여 수정하는 것은 유지보수에 불리하다.
+
+Helm에서는 이러한 문제를 해결하기 위해 **Values와 Template을 분리하는 구조**를 제공한다.
+
+`values.yaml`에는 변경할 수 있는 설정값을 정의한다.
+
+`templates/`에는 해당 설정값을 참조하여 Kubernetes Manifest를 생성하는 구조를 작성한다.
+
+```mermaid
+flowchart TD
+    A["values.yaml"] --> C["Helm Template Engine"]
+    B["templates/pod.yaml"] --> C
+    D["templates/service.yaml"] --> C
+
+    C --> E["Template Rendering"]
+
+    E --> F["Pod Manifest"]
+    E --> G["Service Manifest"]
+
+    F --> H["Kubernetes API Server"]
+    G --> H
+```
+
+Helm은 Chart를 설치하거나 업그레이드할 때 이러한 파일을 조합하여 최종 Kubernetes Manifest를 생성한다.
+
+이번에는 직접 작성한 Chart를 수정하면서 Values와 Template의 연결 방식을 살펴본다.
+
+---
+
+### Helm Values란?
+
+Helm Values는 Chart Template에서 사용하는 설정값을 의미한다.
+
+기본적으로 Chart의 `values.yaml` 파일에 정의할 수 있으며, 사용자가 별도의 설정 파일이나 CLI 옵션을 통해 값을 변경할 수도 있다.
+
+예를 들어 다음과 같은 설정이 있다고 가정하자.
+
+```yaml
+app:
+  name: myapp
+
+pod:
+  image: nginx:stable
+
+service:
+  name: myservice
+  type: LoadBalancer
+  port: 80
+```
+
+이 파일에는 다음 설정이 포함되어 있다.
+
+| Key | Value | 의미 |
+|---|---|---|
+| `app.name` | `myapp` | 애플리케이션 이름 |
+| `pod.image` | `nginx:stable` | Pod에서 사용할 컨테이너 이미지 |
+| `service.name` | `myservice` | Service 이름 |
+| `service.type` | `LoadBalancer` | Service 타입 |
+| `service.port` | `80` | Service 포트 |
+
+Helm은 이러한 설정값을 Template에서 참조할 수 있도록 `.Values` 객체를 제공한다.
+
+예를 들어 다음과 같은 표현식을 사용할 수 있다.
+
+```yaml
+metadata:
+  name: {{ .Values.app.name }}
+```
+
+이 표현식은 다음과 같은 의미이다.
+
+> Values에서 `app`이라는 Mapping에 접근하고, 그 안에 있는 `name` 값을 읽어 현재 위치에 적용한다.
+
+앞서 작성한 Values에서는 `app.name`이 `myapp`이므로 최종 Manifest는 다음과 같이 생성된다.
+
+```yaml
+metadata:
+  name: myapp
+```
+
+이러한 과정을 **Helm Template Rendering**이라고 한다.
+
+---
+
+### Helm Template은 왜 사용하는가?
+
+Helm Template의 가장 중요한 목적은 Kubernetes 리소스의 구조와 설정값을 분리하는 것이다.
+
+예를 들어 Kubernetes Pod를 다음과 같이 작성했다고 가정하자.
+
+```yaml
+apiVersion: v1
+kind: Pod
+
+metadata:
+  name: nginx
+
+spec:
+  containers:
+    - name: nginx
+      image: nginx:stable
+```
+
+이 YAML은 정상적인 Kubernetes Pod Manifest이다.
+
+하지만 애플리케이션 이름을 변경하려면 두 곳을 수정해야 한다.
+
+첫 번째는 Pod 이름이다.
+
+```yaml
+metadata:
+  name: nginx
+```
+
+두 번째는 컨테이너 이름이다.
+
+```yaml
+containers:
+  - name: nginx
+```
+
+컨테이너 이미지를 변경하려면 또 다른 필드를 수정해야 한다.
+
+```yaml
+image: nginx:stable
+```
+
+설정할 항목이 몇 개 없다면 문제가 되지 않는다.
+
+하지만 Deployment, Service, ConfigMap, Secret, HPA 등 여러 리소스를 사용하는 애플리케이션에서는 같은 설정값이 여러 YAML 파일에 중복될 수 있다.
+
+Helm Template을 사용하면 공통 설정값을 `values.yaml`에 정의하고 여러 Template에서 재사용할 수 있다.
+
+예를 들어 다음과 같이 작성한다.
+
+```yaml
+app:
+  name: myapp
+```
+
+Pod Template에서는 다음과 같이 참조한다.
+
+```yaml
+metadata:
+  name: {{ .Values.app.name }}
+```
+
+Service Template에서도 같은 값을 사용할 수 있다.
+
+```yaml
+spec:
+  selector:
+    run: {{ .Values.app.name }}
+```
+
+이제 애플리케이션 이름을 변경하려면 `values.yaml`의 `app.name`만 변경하면 된다.
+
+Helm은 해당 값을 참조하는 모든 Template에 변경된 설정을 반영한다.
+
+이처럼 Values와 Template을 분리하면 설정 변경 범위를 줄이고, 여러 환경에서 동일한 Chart를 재사용하기 쉬워진다.
+
+---
+
+### 실습 환경과 Chart 구조
+
+이번에는 기존에 작성했던 `myapp` Chart를 수정한다.
+
+현재 Chart는 다음과 같은 구조이다.
+
+```text
+myapp/
+├── Chart.yaml
+├── values.yaml
+└── templates/
+    ├── pod.yaml
+    └── service.yaml
+```
+
+기존 Chart는 Nginx Pod와 LoadBalancer Service를 생성한다.
+
+하지만 다음 항목들은 Template에 직접 입력되어 있다.
+
+| 리소스 | 설정 항목 | 기존 값 |
+|---|---|---|
+| Pod | Pod 이름 | nginx |
+| Pod | Label | nginx |
+| Pod | Container 이름 | nginx |
+| Pod | Container Image | nginx |
+| Service | Service 이름 | myservice |
+| Service | Service 타입 | LoadBalancer |
+| Service | Service 포트 | 80 |
+| Service | 프로토콜 | TCP |
+| Service | Selector | nginx |
+
+이번에는 이러한 값들을 `values.yaml`로 분리한다.
+
+그다음 Template에서 `.Values`를 이용하여 참조하도록 수정할 것이다.
+
+추가로 Nginx 이미지를 2048 게임 이미지로 변경하기 위해 `custom-values.yaml`도 작성한다.
+
+최종적인 파일 구조는 다음과 같다.
+
+```text
+myapp/
+├── Chart.yaml
+├── values.yaml
+├── custom-values.yaml
+└── templates/
+    ├── pod.yaml
+    └── service.yaml
+```
+
+여기서 `custom-values.yaml`은 Helm에서 반드시 요구하는 파일이 아니다.
+
+사용자가 원하는 설정을 별도로 작성하고 설치 또는 업그레이드 시 전달하는 파일이다.
+
+---
+
+### values.yaml에 애플리케이션 설정 추가하기
+
+먼저 `values.yaml`에 새로운 설정값을 추가한다.
+
+이번에는 애플리케이션 이름, 컨테이너 이미지, Service 설정을 분리할 것이다.
+
+**values.yaml**
+
+```yaml
+app:
+  name: myapp
+
+pod:
+  image: nginx:stable
+  containerPort: 80
+
+service:
+  name: myservice
+  type: LoadBalancer
+  port: 80
+  targetPort: 80
+  protocol: TCP
+```
+
+이제 각 설정을 살펴보자.
+
+#### app.name
+
+```yaml
+app:
+  name: myapp
+```
+
+애플리케이션 이름을 정의한다.
+
+이번 예제에서는 이 값을 다음 항목에서 공통으로 사용할 것이다.
+
+- Pod 이름
+- Pod Label
+- 컨테이너 이름
+- Service Selector
+
+이렇게 하면 애플리케이션 이름을 하나의 설정으로 관리할 수 있다.
+
+#### pod.image
+
+```yaml
+pod:
+  image: nginx:stable
+```
+
+Pod에서 사용할 컨테이너 이미지를 정의한다.
+
+기본적으로 Nginx 이미지를 사용하도록 설정했다.
+
+이후 사용자 정의 Values를 이용하여 해당 이미지를 2048 게임 이미지로 변경할 예정이다.
+
+#### pod.containerPort
+
+```yaml
+pod:
+  containerPort: 80
+```
+
+컨테이너에서 사용하는 포트를 정의한다.
+
+Nginx는 일반적으로 HTTP 요청을 80번 포트에서 처리하도록 구성할 수 있다.
+
+다만 Kubernetes의 `containerPort`는 포트를 직접 개방하는 기능이 아니라 컨테이너가 사용하는 포트를 명세하는 필드이다.
+
+실제 프로세스가 해당 포트에서 요청을 수신하도록 실행되어 있어야 한다.
+
+#### service.name
+
+```yaml
+service:
+  name: myservice
+```
+
+Kubernetes Service의 이름을 정의한다.
+
+이 값은 Service Template의 `metadata.name`에 적용할 예정이다.
+
+#### service.type
+
+```yaml
+service:
+  type: LoadBalancer
+```
+
+Service 타입을 정의한다.
+
+이번에는 외부에서 접근하는 구조를 확인하기 위해 `LoadBalancer`를 사용한다.
+
+#### service.port
+
+```yaml
+service:
+  port: 80
+```
+
+Service가 제공하는 포트를 의미한다.
+
+#### service.targetPort
+
+```yaml
+service:
+  targetPort: 80
+```
+
+Service가 요청을 전달할 대상 포트를 의미한다.
+
+이번 예제에서는 Service Port와 Target Port가 모두 80이다.
+
+#### service.protocol
+
+```yaml
+service:
+  protocol: TCP
+```
+
+Service에서 사용할 프로토콜을 정의한다.
+
+HTTP 기반 웹 서버이므로 TCP를 사용한다.
+
+이처럼 설정값을 역할별로 분리하면 Values의 구조를 이해하고 관리하기가 쉬워진다.
+
+---
+
+### YAML의 계층 구조와 .Values의 관계
+
+Helm Template에서 Values를 참조하려면 YAML의 계층 구조를 이해해야 한다.
+
+예를 들어 다음 YAML을 살펴보자.
+
+```yaml
+app:
+  name: myapp
+```
+
+이 YAML은 `app`이라는 Key 아래에 `name`이라는 Key가 존재하는 구조이다.
+
+따라서 Helm Template에서는 다음과 같이 접근한다.
+
+```text
+.Values.app.name
+```
+
+각 구성 요소를 나누면 다음과 같다.
+
+| 구성 요소 | 의미 |
+|---|---|
+| `.Values` | Helm이 제공하는 Values 객체 |
+| `.app` | `app` Mapping 접근 |
+| `.name` | `app` 아래의 `name` 값 접근 |
+
+결과적으로 다음 표현식은,
+
+```text
+{{ .Values.app.name }}
+```
+
+다음 문자열로 변환된다.
+
+```text
+myapp
+```
+
+중첩된 YAML에서도 같은 규칙이 적용된다.
+
+예를 들어 다음과 같은 설정이 있다고 가정하자.
+
+```yaml
+application:
+  server:
+    port: 8080
+```
+
+Helm에서는 다음과 같이 접근할 수 있다.
+
+```text
+{{ .Values.application.server.port }}
+```
+
+즉 YAML의 중첩된 Key를 점(`.`)으로 연결하는 방식이다.
+
+여기서 `.Values`의 첫 글자는 반드시 대문자 `V`를 사용해야 한다.
+
+Helm Template에서 제공하는 기본 객체의 이름은 대문자로 시작하기 때문이다.
+
+```text
+.Values
+```
+
+반면 다음은 동일한 객체가 아니다.
+
+```text
+.values
+```
+
+Helm의 기본 객체는 `.Values`, `.Release`, `.Chart`처럼 정의되어 있다.
+
+---
+
+### templates/pod.yaml에 Values 적용하기
+
+이제 Pod Template을 수정한다.
+
+기존에는 다음과 같이 이름과 이미지가 고정되어 있었다.
+
+```yaml
+apiVersion: v1
+kind: Pod
+
+metadata:
+  name: nginx
+
+  labels:
+    run: nginx
+
+spec:
+  containers:
+    - name: nginx
+      image: nginx
+
+      ports:
+        - containerPort: 80
+```
+
+이제 해당 값을 `values.yaml`에서 가져오도록 변경한다.
+
+**templates/pod.yaml**
+
+```yaml
+apiVersion: v1
+kind: Pod
+
+metadata:
+  name: {{ .Values.app.name }}
+
+  labels:
+    run: {{ .Values.app.name | quote }}
+
+spec:
+  containers:
+    - name: {{ .Values.app.name }}
+
+      image: {{ .Values.pod.image | quote }}
+
+      ports:
+        - name: http
+          containerPort: {{ .Values.pod.containerPort }}
+          protocol: TCP
+
+  restartPolicy: Always
+```
+
+이제 고정되어 있던 값이 Helm Template 표현식으로 변경되었다.
+
+각 부분을 자세히 살펴보자.
+
+#### Pod 이름 변경
+
+기존에는 다음과 같았다.
+
+```yaml
+metadata:
+  name: nginx
+```
+
+수정한 Template에서는 다음과 같이 작성한다.
+
+```yaml
+metadata:
+  name: {{ .Values.app.name }}
+```
+
+Helm은 `values.yaml`에서 다음 값을 읽는다.
+
+```yaml
+app:
+  name: myapp
+```
+
+따라서 최종 Kubernetes Manifest에서는 다음과 같이 변경된다.
+
+```yaml
+metadata:
+  name: myapp
+```
+
+#### Pod Label 변경
+
+기존 Label은 다음과 같았다.
+
+```yaml
+labels:
+  run: nginx
+```
+
+이제 다음과 같이 변경한다.
+
+```yaml
+labels:
+  run: {{ .Values.app.name | quote }}
+```
+
+최종 결과는 다음과 같다.
+
+```yaml
+labels:
+  run: "myapp"
+```
+
+여기서 `quote`는 값을 문자열로 표현하기 위한 Helm Template 함수이다.
+
+YAML에서는 문자열과 숫자, Boolean 등이 서로 다른 타입으로 해석될 수 있다.
+
+특히 Kubernetes Label의 Value는 문자열이어야 하므로 `quote`를 사용하면 타입 문제를 방지하는 데 도움이 된다.
+
+#### 컨테이너 이름 변경
+
+기존 컨테이너 이름은 다음과 같았다.
+
+```yaml
+containers:
+  - name: nginx
+```
+
+이제 다음과 같이 작성한다.
+
+```yaml
+containers:
+  - name: {{ .Values.app.name }}
+```
+
+최종 결과는 다음과 같다.
+
+```yaml
+containers:
+  - name: myapp
+```
+
+#### 컨테이너 이미지 변경
+
+기존에는 다음 이미지를 사용했다.
+
+```yaml
+image: nginx
+```
+
+이제 Values에서 컨테이너 이미지를 읽어오도록 수정한다.
+
+```yaml
+image: {{ .Values.pod.image | quote }}
+```
+
+Values에는 다음 값이 정의되어 있다.
+
+```yaml
+pod:
+  image: nginx:stable
+```
+
+따라서 최종 Kubernetes Manifest는 다음과 같다.
+
+```yaml
+image: "nginx:stable"
+```
+
+이후 `pod.image`를 변경하면 Pod Template을 수정하지 않고도 다른 컨테이너 이미지를 사용할 수 있다.
+
+#### Container Port 변경
+
+기존에는 포트를 직접 지정했다.
+
+```yaml
+containerPort: 80
+```
+
+이제 다음과 같이 변경한다.
+
+```yaml
+containerPort: {{ .Values.pod.containerPort }}
+```
+
+최종 결과는 다음과 같다.
+
+```yaml
+containerPort: 80
+```
+
+이처럼 Pod Template을 수정하면 `values.yaml`에 정의된 여러 설정값을 사용할 수 있다.
+
+---
+
+### Helm Template에서 quote 함수가 필요한 이유
+
+앞서 Pod Label과 이미지에 `quote` 함수를 사용했다.
+
+예를 들어 다음과 같다.
+
+```yaml
+image: {{ .Values.pod.image | quote }}
+```
+
+Helm Template에서는 파이프라인(`|`)을 이용하여 값을 함수에 전달할 수 있다.
+
+```text
+{{ .Values.pod.image | quote }}
+```
+
+이는 다음 순서로 동작한다.
+
+```mermaid
+flowchart LR
+    A[".Values.pod.image"] --> B["nginx:stable"]
+    B --> C["quote 함수"]
+    C --> D["\"nginx:stable\""]
+```
+
+즉 Values에서 읽어온 값을 문자열로 표현한다.
+
+Helm은 Go Template과 다양한 Template 함수를 제공하며, 이러한 파이프라인 문법을 사용할 수 있다.
+
+하지만 모든 값에 `quote`를 사용하는 것은 아니다.
+
+예를 들어 다음과 같은 정수 설정이 있다.
+
+```yaml
+service:
+  port: 80
+```
+
+Kubernetes Service의 Port는 정수여야 한다.
+
+따라서 다음과 같이 작성한다.
+
+```yaml
+port: {{ .Values.service.port }}
+```
+
+최종 결과는 다음과 같다.
+
+```yaml
+port: 80
+```
+
+반면 다음처럼 작성하면 YAML 문자열이 된다.
+
+```yaml
+port: "80"
+```
+
+이 값은 Kubernetes API에서 요구하는 정수 타입과 일치하지 않을 수 있다.
+
+따라서 Helm Template을 작성할 때는 **Kubernetes 필드가 요구하는 데이터 타입을 고려해야 한다.**
+
+| Kubernetes 필드 | 데이터 타입 | Template 예시 |
+|---|---|---|
+| `metadata.name` | 문자열 | `{{ .Values.app.name }}` |
+| `metadata.labels` | 문자열 | `{{ .Values.app.name \| quote }}` |
+| `containers.image` | 문자열 | `{{ .Values.pod.image \| quote }}` |
+| `containerPort` | 정수 | `{{ .Values.pod.containerPort }}` |
+| `service.port` | 정수 | `{{ .Values.service.port }}` |
+| `service.type` | 문자열 | `{{ .Values.service.type }}` |
+
+이러한 타입 구분은 Helm Chart를 작성할 때 자주 발생하는 오류를 예방하는 데 도움이 된다.
+
+---
+
+### templates/service.yaml에 Values 적용하기
+
+이제 Service Template을 수정한다.
+
+기존 Service는 다음과 같은 형태였다.
+
+```yaml
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: myservice
+
+spec:
+  type: LoadBalancer
+
+  selector:
+    run: nginx
+
+  ports:
+    - port: 80
+      targetPort: 80
+      protocol: TCP
+```
+
+이 YAML에서도 여러 설정을 Values로 분리할 수 있다.
+
+대표적으로 다음 항목이다.
+
+| Service 필드 | 사용할 Values |
+|---|---|
+| `metadata.name` | `.Values.service.name` |
+| `spec.type` | `.Values.service.type` |
+| `spec.selector.run` | `.Values.app.name` |
+| `ports.port` | `.Values.service.port` |
+| `ports.targetPort` | `.Values.service.targetPort` |
+| `ports.protocol` | `.Values.service.protocol` |
+
+이제 최종 Service Template을 작성한다.
+
+**templates/service.yaml**
+
+```yaml
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: {{ .Values.service.name }}
+
+spec:
+  type: {{ .Values.service.type }}
+
+  selector:
+    run: {{ .Values.app.name | quote }}
+
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: {{ .Values.service.targetPort }}
+      protocol: {{ .Values.service.protocol }}
+```
+
+이렇게 변경하면 `values.yaml`에 정의된 값을 읽어 Service를 생성할 수 있다.
+
+특히 중요한 부분은 Selector이다.
+
+```yaml
+selector:
+  run: {{ .Values.app.name | quote }}
+```
+
+앞서 Pod Template에서도 같은 값을 사용했다.
+
+```yaml
+labels:
+  run: {{ .Values.app.name | quote }}
+```
+
+따라서 Pod와 Service는 동일한 Values를 참조한다.
+
+이것이 중요한 이유를 살펴보자.
+
+---
+
+### Pod Label과 Service Selector를 동일한 Values로 관리하는 이유
+
+Kubernetes Service는 Selector를 이용하여 트래픽을 전달할 Pod를 선택한다.
+
+예를 들어 Pod에 다음 Label이 있다고 가정하자.
+
+```yaml
+metadata:
+  labels:
+    run: myapp
+```
+
+Service는 다음 Selector를 사용한다.
+
+```yaml
+spec:
+  selector:
+    run: myapp
+```
+
+두 값이 일치하면 Service가 해당 Pod를 선택할 수 있다.
+
+```mermaid
+flowchart TD
+    A["values.yaml"] --> B["app.name: myapp"]
+
+    B --> C["Pod Label"]
+    B --> D["Service Selector"]
+
+    C --> E["run: myapp"]
+    D --> F["run: myapp"]
+
+    E --> G{"Label과 Selector 일치?"}
+    F --> G
+
+    G -->|"일치"| H["Service가 Pod 선택"]
+```
+
+그런데 Pod와 Service의 설정을 각각 고정된 값으로 작성하면 다음과 같은 문제가 발생할 수 있다.
+
+Pod Label:
+
+```yaml
+labels:
+  run: myapp
+```
+
+Service Selector:
+
+```yaml
+selector:
+  run: nginx
+```
+
+이 경우 Service는 Pod를 선택하지 못한다.
+
+Pod가 정상적으로 실행되고 Service도 존재하지만 실제 요청은 연결되지 않을 수 있다.
+
+이러한 문제를 방지하기 위해 두 리소스에서 동일한 Values를 참조하도록 구성한 것이다.
+
+```yaml
+run: {{ .Values.app.name | quote }}
+```
+
+이제 `app.name`을 변경하더라도 Pod Label과 Service Selector에 동일한 값이 적용된다.
+
+이 방식은 여러 Kubernetes 리소스 사이에서 설정의 일관성을 유지하는 데 도움이 된다.
+
+---
+
+### Helm Chart 전체 구조 확인하기
+
+현재 작성한 Chart의 전체 구조는 다음과 같다.
+
+```text
+myapp/
+├── Chart.yaml
+├── values.yaml
+└── templates/
+    ├── pod.yaml
+    └── service.yaml
+```
+
+각 파일의 내용을 정리해보자.
+
+#### Chart.yaml
+
+```yaml
+apiVersion: v2
+name: myapp
+version: 0.1.0
+```
+
+#### values.yaml
+
+```yaml
+app:
+  name: myapp
+
+pod:
+  image: nginx:stable
+  containerPort: 80
+
+service:
+  name: myservice
+  type: LoadBalancer
+  port: 80
+  targetPort: 80
+  protocol: TCP
+```
+
+#### templates/pod.yaml
+
+```yaml
+apiVersion: v1
+kind: Pod
+
+metadata:
+  name: {{ .Values.app.name }}
+
+  labels:
+    run: {{ .Values.app.name | quote }}
+
+spec:
+  containers:
+    - name: {{ .Values.app.name }}
+
+      image: {{ .Values.pod.image | quote }}
+
+      ports:
+        - name: http
+          containerPort: {{ .Values.pod.containerPort }}
+          protocol: TCP
+
+  restartPolicy: Always
+```
+
+#### templates/service.yaml
+
+```yaml
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: {{ .Values.service.name }}
+
+spec:
+  type: {{ .Values.service.type }}
+
+  selector:
+    run: {{ .Values.app.name | quote }}
+
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: {{ .Values.service.targetPort }}
+      protocol: {{ .Values.service.protocol }}
+```
+
+이제 Values와 Template의 연결이 완료되었다.
+
+다음 단계에서는 Helm이 실제로 이러한 값들을 어떻게 변환하는지 확인한다.
+
+---
+
+### helm lint로 Chart 검증하기
+
+Helm은 Chart의 구조와 Template을 검사하기 위해 `helm lint` 명령어를 제공한다.
+
+현재 작업 위치가 `myapp` 디렉터리라면 다음 명령어를 실행한다.
+
+```bash
+helm lint .
+```
+
+이 명령어에서 `.`은 현재 디렉터리를 의미한다.
+
+따라서 Helm은 현재 디렉터리의 `Chart.yaml`, `values.yaml`, `templates/`를 읽고 검사한다.
+
+정상적으로 검사가 완료되면 다음과 유사한 결과를 확인할 수 있다.
+
+**출력 예시**
+
+```text
+==> Linting .
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+```
+
+여기서 `0 chart(s) failed`는 Chart의 기본적인 검사에서 실패한 항목이 없다는 의미이다.
+
+하지만 Lint가 성공했다고 해서 Kubernetes에서 모든 리소스가 정상적으로 실행된다는 사실까지 보장되지는 않는다.
+
+예를 들어 다음 문제는 별도의 확인이 필요하다.
+
+| 문제 | 확인할 항목 |
+|---|---|
+| 컨테이너 이미지 다운로드 실패 | Image Repository 및 Tag |
+| Pod 실행 오류 | Container Logs |
+| Service 연결 실패 | Pod Label과 Service Selector |
+| 외부 접속 실패 | LoadBalancer 및 네트워크 설정 |
+| 잘못된 포트 | Container Port와 Target Port |
+
+따라서 실제 설치 전에 렌더링된 Manifest를 확인하는 것이 좋다.
+
+---
+
+### helm template으로 최종 Manifest 확인하기
+
+Helm은 실제 Kubernetes에 설치하지 않고 Chart Template을 렌더링하는 기능을 제공한다.
+
+이때 사용하는 명령어가 `helm template`이다.
+
+```bash
+helm template myfirst-app .
+```
+
+이 명령어는 현재 Chart를 `myfirst-app`이라는 Release 이름으로 렌더링한다.
+
+실제 Kubernetes 리소스를 생성하지는 않는다.
+
+렌더링 결과에는 Pod와 Service Manifest가 포함된다.
+
+**Pod 렌더링 결과**
+
+```yaml
+---
+# Source: myapp/templates/pod.yaml
+apiVersion: v1
+kind: Pod
+
+metadata:
+  name: myapp
+
+  labels:
+    run: "myapp"
+
+spec:
+  containers:
+    - name: myapp
+
+      image: "nginx:stable"
+
+      ports:
+        - name: http
+          containerPort: 80
+          protocol: TCP
+
+  restartPolicy: Always
+```
+
+여기서 기존에 작성했던 Template 표현식이 실제 값으로 변경되었다.
+
+```yaml
+name: {{ .Values.app.name }}
+```
+
+최종 결과:
+
+```yaml
+name: myapp
+```
+
+컨테이너 이미지도 마찬가지이다.
+
+```yaml
+image: {{ .Values.pod.image | quote }}
+```
+
+최종 결과:
+
+```yaml
+image: "nginx:stable"
+```
+
+Service도 확인해보자.
+
+**Service 렌더링 결과**
+
+```yaml
+---
+# Source: myapp/templates/service.yaml
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: myservice
+
+spec:
+  type: LoadBalancer
+
+  selector:
+    run: "myapp"
+
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+```
+
+최종적으로 Values에 정의했던 설정이 모두 Kubernetes Manifest에 반영되었다.
+
+특히 다음 두 값이 동일한지 확인해야 한다.
+
+Pod Label:
+
+```yaml
+run: "myapp"
+```
+
+Service Selector:
+
+```yaml
+run: "myapp"
+```
+
+이렇게 동일한 값이 적용되었다면 Service는 해당 Label을 가진 Pod를 선택할 수 있다.
+
+---
+
+### helm install --dry-run으로 설치 결과 확인하기
+
+`helm template` 외에도 Helm Install의 Dry Run 기능을 사용할 수 있다.
+
+다음 명령어를 실행한다.
+
+```bash
+helm install myfirst-app . \
+  -n helm-lab \
+  --dry-run=client \
+  --debug
+```
+
+여기서 각 옵션의 의미는 다음과 같다.
+
+| 옵션 | 의미 |
+|---|---|
+| `myfirst-app` | Release 이름 |
+| `.` | 현재 디렉터리의 Chart |
+| `-n helm-lab` | 설치 대상 Namespace |
+| `--dry-run=client` | 실제 리소스 생성 없이 모의 실행 |
+| `--debug` | 상세 디버깅 정보 출력 |
+
+Dry Run에서는 다음과 같은 정보를 확인할 수 있다.
+
+```text
+NAME: myfirst-app
+NAMESPACE: helm-lab
+STATUS: pending-install
+REVISION: 1
+
+USER-SUPPLIED VALUES:
+{}
+
+COMPUTED VALUES:
+app:
+  name: myapp
+
+pod:
+  image: nginx:stable
+  containerPort: 80
+
+service:
+  name: myservice
+  type: LoadBalancer
+  port: 80
+  targetPort: 80
+  protocol: TCP
+```
+
+실제 출력 형식은 Helm 버전에 따라 달라질 수 있다.
+
+여기서 중요한 부분은 `USER-SUPPLIED VALUES`와 `COMPUTED VALUES`이다.
+
+#### USER-SUPPLIED VALUES
+
+사용자가 별도로 전달한 Values를 의미한다.
+
+현재는 별도의 설정 파일이나 `--set` 옵션을 전달하지 않았다.
+
+따라서 사용자 지정 값은 비어 있을 수 있다.
+
+#### COMPUTED VALUES
+
+Chart 기본값과 사용자 설정을 반영한 최종 Values를 의미한다.
+
+현재는 `values.yaml`에 정의된 기본값이 그대로 사용된다.
+
+이러한 정보를 통해 Helm이 실제로 어떤 값을 적용하는지 확인할 수 있다.
+
+단, Dry Run은 실제 Kubernetes 리소스가 정상적으로 실행되는지까지 보장하는 기능은 아니다.
+
+---
+
+### 기존 Helm Release 삭제하기
+
+앞서 Nginx를 배포하면서 `myfirst-app`이라는 Release를 생성했다고 가정하자.
+
+기존 Chart에는 다음과 같은 Pod가 존재했다.
+
+```yaml
+metadata:
+  name: nginx
+```
+
+하지만 새로운 Chart에서는 Pod 이름이 변경되었다.
+
+```yaml
+metadata:
+  name: myapp
+```
+
+이번에는 기존 리소스를 정리하고 새로운 Chart를 설치하는 방식으로 진행한다.
+
+먼저 현재 Release를 확인한다.
+
+```bash
+helm list -n helm-lab
+```
+
+기존 Release가 설치되어 있다면 삭제한다.
+
+```bash
+helm uninstall myfirst-app \
+  -n helm-lab
+```
+
+정상적으로 제거되면 다음과 유사한 메시지가 출력된다.
+
+```text
+release "myfirst-app" uninstalled
+```
+
+리소스가 삭제되었는지 확인한다.
+
+```bash
+kubectl get pods,services \
+  -n helm-lab
+```
+
+이제 새로운 Chart를 설치할 준비가 되었다.
+
+기존 Release의 변경 이력을 유지하면서 수정하려는 상황이라면 Uninstall 대신 Upgrade 전략을 사용할 수 있다.
+
+다만 이번에는 Pod의 이름이 변경되었으므로, 기본 구조를 확인하기 위해 기존 Release를 제거하고 다시 설치한다.
+
+---
+
+### 변경한 Helm Chart 설치하기
+
+다음 명령어를 실행한다.
+
+```bash
+helm install myfirst-app . \
+  -n helm-lab
+```
+
+이 명령어는 현재 Chart를 `myfirst-app`이라는 Release 이름으로 설치한다.
+
+정상적으로 설치되면 다음과 유사한 결과가 출력된다.
+
+```text
+NAME: myfirst-app
+NAMESPACE: helm-lab
+STATUS: deployed
+REVISION: 1
+```
+
+여기서 `myfirst-app`은 Release 이름이다.
+
+반면 Pod 이름은 Values에서 지정한 `myapp`이다.
+
+두 이름은 서로 다르다.
+
+| 구분 | 이름 | 의미 |
+|---|---|---|
+| Chart | `myapp` | Helm Chart 이름 |
+| Release | `myfirst-app` | 설치된 Chart의 Release 이름 |
+| Pod | `myapp` | Kubernetes Pod 이름 |
+| Service | `myservice` | Kubernetes Service 이름 |
+
+이처럼 Helm Chart와 Release, Kubernetes 리소스의 이름은 서로 독립적인 개념이다.
+
+---
+
+### Kubernetes에 생성된 리소스 확인하기
+
+먼저 Release 목록을 확인한다.
+
+```bash
+helm list -n helm-lab
+```
+
+**출력 예시**
+
+```text
+NAME          NAMESPACE   REVISION   STATUS     CHART
+myfirst-app   helm-lab    1          deployed   myapp-0.1.0
+```
+
+이제 Pod를 확인한다.
+
+```bash
+kubectl get pods -n helm-lab
+```
+
+정상적으로 실행되었다면 다음과 같은 결과가 나타날 수 있다.
+
+```text
+NAME    READY   STATUS    RESTARTS
+myapp   1/1     Running   0
+```
+
+여기서 중요한 것은 Pod 이름이다.
+
+기존에는 `nginx`라는 이름이었다.
+
+하지만 이제 Values에서 다음 값을 사용하고 있다.
+
+```yaml
+app:
+  name: myapp
+```
+
+따라서 Pod 이름이 `myapp`으로 생성되었다.
+
+Service도 확인한다.
+
+```bash
+kubectl get services -n helm-lab
+```
+
+**출력 예시**
+
+```text
+NAME        TYPE           CLUSTER-IP      EXTERNAL-IP
+myservice   LoadBalancer   10.96.100.10    <pending>
+```
+
+Service 이름도 Values에 정의한 설정을 사용한다.
+
+```yaml
+service:
+  name: myservice
+```
+
+이렇게 Pod와 Service가 Values에 정의한 이름으로 생성되는 것을 확인할 수 있다.
+
+---
+
+### Service와 Pod의 연결 상태 확인하기
+
+다음으로 Service가 실제 Pod를 선택하고 있는지 확인해보자.
+
+먼저 Pod의 Label을 조회한다.
+
+```bash
+kubectl get pod myapp \
+  -n helm-lab \
+  --show-labels
+```
+
+다음과 같은 Label을 확인할 수 있다.
+
+```text
+run=myapp
+```
+
+Service의 Selector도 확인한다.
+
+```bash
+kubectl get svc myservice \
+  -n helm-lab \
+  -o jsonpath='{.spec.selector}'
+```
+
+**출력 예시**
+
+```text
+{"run":"myapp"}
+```
+
+두 값이 일치한다.
+
+따라서 Service는 해당 Pod를 선택할 수 있다.
+
+실제로 연결된 EndpointSlice도 조회할 수 있다.
+
+```bash
+kubectl get endpointslices \
+  -n helm-lab \
+  -l kubernetes.io/service-name=myservice
+```
+
+정상적으로 연결되어 있다면 Service와 관련된 EndpointSlice를 확인할 수 있다.
+
+이제 실제 HTTP 요청을 보내보자.
+
+---
+
+### Nginx 접속 확인하기
+
+Minikube를 사용하는 경우 LoadBalancer Service에 접근하기 위해 `minikube tunnel`을 사용할 수 있다.
+
+별도의 터미널에서 다음 명령어를 실행한다.
+
+```bash
+minikube tunnel
+```
+
+그다음 Service를 다시 조회한다.
+
+```bash
+kubectl get svc myservice \
+  -n helm-lab
+```
+
+환경에 따라 External IP가 할당될 수 있다.
+
+다만 Minikube Driver와 운영체제의 네트워크 구성에 따라 직접 접근 방식이 달라질 수 있다.
+
+더 간단한 방법으로 Port Forwarding을 사용할 수도 있다.
+
+```bash
+kubectl port-forward \
+  -n helm-lab \
+  svc/myservice \
+  8080:80
+```
+
+이 명령어는 로컬의 8080 포트를 Service의 80 포트에 연결한다.
+
+다른 터미널에서 HTTP 요청을 보낼 수 있다.
+
+```bash
+curl -I http://localhost:8080
+```
+
+정상적으로 연결된다면 다음과 같은 응답을 확인할 수 있다.
+
+```text
+HTTP/1.1 200 OK
+Server: nginx
+```
+
+실제 응답 Header는 Nginx 버전과 설정에 따라 달라질 수 있다.
+
+브라우저에서 다음 주소로 접속하면 Nginx 기본 화면을 확인할 수 있다.
+
+```text
+http://localhost:8080
+```
+
+여기까지는 Chart의 기본 Values를 사용하여 Nginx를 배포했다.
+
+다음으로 사용자 정의 Values를 이용하여 컨테이너 이미지를 변경해보자.
+
+---
+
+### Values Override란?
+
+Helm에서는 Chart의 기본 설정을 사용하면서 일부 값만 별도로 변경할 수 있다.
+
+이를 **Values Override**라고 한다.
+
+예를 들어 기본 `values.yaml`에 다음 설정이 있다고 가정하자.
+
+```yaml
+pod:
+  image: nginx:stable
+```
+
+이 경우 별도의 설정을 전달하지 않으면 Nginx 이미지를 사용한다.
+
+그런데 다음 이미지로 변경하고 싶다고 가정하자.
+
+```text
+alexwhen/docker-2048:latest
+```
+
+이 이미지는 2048 게임을 웹에서 실행할 수 있도록 구성된 Docker 이미지이다.
+
+Docker Hub에 공개된 `alexwhen/docker-2048` 이미지는 Nginx를 기반으로 하며 80번 포트를 사용하도록 구성되어 있다.
+
+이 이미지를 사용하려면 Chart의 `values.yaml`을 직접 수정할 수도 있다.
+
+하지만 기본 설정은 유지하면서 특정 배포에서만 다른 이미지를 사용하고 싶다면 별도의 Values 파일을 작성하는 것이 좋다.
+
+이러한 상황에서 사용하는 방법이 `-f` 또는 `--values` 옵션이다.
+
+---
+
+### custom-values.yaml 작성하기
+
+이제 새로운 Values 파일을 작성한다.
+
+```bash
+touch custom-values.yaml
+```
+
+다음 내용을 작성한다.
+
+**custom-values.yaml**
+
+```yaml
+pod:
+  image: alexwhen/docker-2048:latest
+```
+
+이 파일에서는 `pod.image`만 변경한다.
+
+기존 `values.yaml`에는 다음과 같은 설정이 있다.
+
+```yaml
+app:
+  name: myapp
+
+pod:
+  image: nginx:stable
+  containerPort: 80
+
+service:
+  name: myservice
+  type: LoadBalancer
+  port: 80
+  targetPort: 80
+  protocol: TCP
+```
+
+`custom-values.yaml`은 다음 값만 제공한다.
+
+```yaml
+pod:
+  image: alexwhen/docker-2048:latest
+```
+
+Helm은 이 설정을 기본 Values에 병합한다.
+
+최종적으로 다음 설정이 사용된다.
+
+```yaml
+app:
+  name: myapp
+
+pod:
+  image: alexwhen/docker-2048:latest
+  containerPort: 80
+
+service:
+  name: myservice
+  type: LoadBalancer
+  port: 80
+  targetPort: 80
+  protocol: TCP
+```
+
+여기서 중요한 점은 `pod.image`만 변경되었다는 것이다.
+
+다른 설정값들은 그대로 유지된다.
+
+즉 `app.name`, `pod.containerPort`, `service.name`, `service.type` 등은 기본값을 사용한다.
+
+Helm은 이러한 Values 병합 기능을 제공하며, 사용자 지정 Values가 Chart의 기본값보다 높은 우선순위를 가진다.
+
+---
+
+### Values Override의 내부 동작
+
+Values Override가 어떻게 동작하는지 그림으로 살펴보자.
+
+```mermaid
+flowchart TD
+    A["values.yaml"] --> C["Values Merge"]
+    B["custom-values.yaml"] --> C
+
+    A --> D["pod.image: nginx:stable"]
+    B --> E["pod.image: alexwhen/docker-2048:latest"]
+
+    D --> C
+    E --> C
+
+    C --> F["최종 Values"]
+
+    F --> G["pod.image: alexwhen/docker-2048:latest"]
+
+    G --> H["Helm Template Rendering"]
+    H --> I["Kubernetes Pod Manifest"]
+```
+
+이 구조에서 사용자 정의 Values는 Chart의 기본값을 변경하는 역할을 한다.
+
+예를 들어 기본 설정이 다음과 같다고 가정하자.
+
+```yaml
+pod:
+  image: nginx:stable
+  containerPort: 80
+```
+
+사용자 정의 Values는 다음과 같다.
+
+```yaml
+pod:
+  image: alexwhen/docker-2048:latest
+```
+
+최종 결과는 다음과 같다.
+
+```yaml
+pod:
+  image: alexwhen/docker-2048:latest
+  containerPort: 80
+```
+
+즉 Mapping의 일부 값만 변경하는 것이 가능하다.
+
+이러한 특징은 환경별 설정 관리에 유용하다.
+
+---
+
+### Helm Values의 우선순위
+
+Helm은 여러 위치에서 Values를 전달할 수 있다.
+
+대표적인 설정 방식은 다음과 같다.
+
+| 설정 방식 | 예시 | 용도 |
+|---|---|---|
+| Chart 기본값 | `values.yaml` | 기본 설정 |
+| 사용자 정의 Values | `-f custom-values.yaml` | 환경별 설정 |
+| CLI 직접 설정 | `--set pod.image=nginx:stable` | 특정 값 변경 |
+| 문자열 직접 지정 | `--set-string key=value` | 문자열 타입 강제 |
+| 여러 Values 파일 | `-f common.yaml -f prod.yaml` | 설정 조합 |
+
+일반적으로 다음 순서로 우선순위가 높아진다.
+
+```text
+Chart values.yaml
+       ↓
+사용자 지정 Values 파일
+       ↓
+--set 옵션
+```
+
+여러 Values 파일을 지정했다면 나중에 지정한 파일의 값이 우선 적용된다.
+
+```bash
+helm template myfirst-app . \
+  -f values-common.yaml \
+  -f values-production.yaml
+```
+
+이 경우 두 파일에서 동일한 Key를 정의했다면 `values-production.yaml`의 값이 우선한다.
+
+`--set` 옵션도 함께 지정할 수 있다.
+
+```bash
+helm template myfirst-app . \
+  -f custom-values.yaml \
+  --set pod.image=nginx:stable
+```
+
+이 경우 `pod.image`의 최종 값은 `nginx:stable`이다.
+
+사용자 정의 Values 파일에서는 2048 이미지를 지정했지만, CLI의 `--set` 옵션이 더 높은 우선순위를 가지기 때문이다.
+
+다만 Helm Upgrade에서는 기존 Release의 Values를 재사용할지, 새 설정을 기준으로 계산할지에 따라 병합 결과가 달라질 수 있다.
+
+이 부분은 `--reuse-values`, `--reset-values`와도 관련이 있으므로 실제 운영에서는 함께 고려해야 한다.
+
+---
+
+### 사용자 정의 Values를 적용하여 Template 확인하기
+
+실제 업그레이드를 수행하기 전에 최종 Kubernetes Manifest를 확인해보자.
+
+다음 명령어를 실행한다.
+
+```bash
+helm template myfirst-app . \
+  -f custom-values.yaml
+```
+
+이 명령어는 `custom-values.yaml`을 적용하여 Chart를 렌더링한다.
+
+출력 결과에서 Pod의 컨테이너 이미지가 변경되었는지 확인한다.
+
+**렌더링 결과의 주요 부분**
+
+```yaml
+apiVersion: v1
+kind: Pod
+
+metadata:
+  name: myapp
+
+  labels:
+    run: "myapp"
+
+spec:
+  containers:
+    - name: myapp
+
+      image: "alexwhen/docker-2048:latest"
+
+      ports:
+        - name: http
+          containerPort: 80
+          protocol: TCP
+
+  restartPolicy: Always
+```
+
+기존에는 다음 이미지를 사용했다.
+
+```yaml
+image: "nginx:stable"
+```
+
+하지만 사용자 정의 Values를 적용한 결과 다음과 같이 변경되었다.
+
+```yaml
+image: "alexwhen/docker-2048:latest"
+```
+
+Pod 이름과 Label은 그대로 유지된다.
+
+```yaml
+metadata:
+  name: myapp
+
+  labels:
+    run: "myapp"
+```
+
+Service도 기존과 동일한 설정을 사용한다.
+
+```yaml
+apiVersion: v1
+kind: Service
+
+metadata:
+  name: myservice
+
+spec:
+  type: LoadBalancer
+
+  selector:
+    run: "myapp"
+
+  ports:
+    - name: http
+      port: 80
+      targetPort: 80
+      protocol: TCP
+```
+
+이처럼 사용자 정의 Values를 통해 필요한 설정만 변경할 수 있다.
+
+---
+
+### helm lint에 사용자 정의 Values 적용하기
+
+Chart를 실제로 변경하기 전에 사용자 정의 Values를 적용한 상태로 Lint를 수행할 수 있다.
+
+```bash
+helm lint . \
+  -f custom-values.yaml
+```
+
+이 명령어는 기본 Values뿐 아니라 `custom-values.yaml`에 정의된 설정을 반영하여 Chart를 검사한다.
+
+정상적으로 검사되면 다음과 유사한 결과가 나타난다.
+
+```text
+1 chart(s) linted, 0 chart(s) failed
+```
+
+이 과정은 환경별 Values 파일을 사용하는 경우에 특히 중요하다.
+
+기본 Values에서는 Template이 정상적으로 동작하지만, 특정 환경의 Values를 적용했을 때 오류가 발생할 수 있기 때문이다.
+
+예를 들어 Template에서 다음 값을 참조한다고 가정하자.
+
+```text
+.Values.service.port
+```
+
+그런데 사용자 설정에서 해당 값이 예상과 다른 타입으로 변경되면 문제가 발생할 수 있다.
+
+따라서 Chart 자체의 검증과 함께 실제 배포할 Values를 적용한 검증도 수행하는 것이 좋다.
+
+---
+
+### helm upgrade로 컨테이너 이미지 변경하기
+
+이제 사용자 정의 Values를 기존 Release에 적용해보자.
+
+현재 Release는 다음과 같은 상태이다.
+
+```text
+Release Name: myfirst-app
+Revision: 1
+Container Image: nginx:stable
+```
+
+변경하려는 설정은 다음과 같다.
+
+```text
+Container Image: alexwhen/docker-2048:latest
+```
+
+이때 사용하는 명령어가 `helm upgrade`이다.
+
+다음 명령어를 실행한다.
+
+```bash
+helm upgrade myfirst-app . \
+  -n helm-lab \
+  -f custom-values.yaml
+```
+
+명령어를 분석하면 다음과 같다.
+
+| 구성 요소 | 의미 |
+|---|---|
+| `helm upgrade` | 기존 Release 업그레이드 |
+| `myfirst-app` | 업그레이드 대상 Release |
+| `.` | 현재 디렉터리의 Chart |
+| `-n helm-lab` | Release Namespace |
+| `-f custom-values.yaml` | 적용할 사용자 정의 Values |
+
+Helm은 다음과 같은 과정을 수행한다.
+
+```mermaid
+flowchart TD
+    A["기존 Release Revision 1"] --> B["Helm Upgrade"]
+
+    C["Chart.yaml"] --> B
+    D["values.yaml"] --> B
+    E["custom-values.yaml"] --> B
+
+    B --> F["Values Merge"]
+
+    F --> G["Template Rendering"]
+
+    G --> H["새로운 Pod Manifest"]
+
+    H --> I["Kubernetes API Server"]
+
+    I --> J["Pod 컨테이너 이미지 변경"]
+
+    B --> K["Release Revision 2 생성"]
+```
+
+이 작업이 정상적으로 수행되면 새로운 Revision이 생성된다.
+
+---
+
+### Helm Upgrade 이후 Revision 확인하기
+
+먼저 Release 목록을 확인한다.
+
+```bash
+helm list -n helm-lab
+```
+
+**출력 예시**
+
+```text
+NAME          NAMESPACE   REVISION   STATUS     CHART
+myfirst-app   helm-lab    2          deployed   myapp-0.1.0
+```
+
+이전 Revision은 1이었다.
+
+이제 Revision이 2로 변경되었다.
+
+하지만 Chart Version은 동일하다.
+
+```text
+myapp-0.1.0
+```
+
+왜 그럴까?
+
+이번에는 Chart의 기본 구조나 Chart Version을 변경한 것이 아니라, 별도의 Values 파일을 전달하여 Release 설정을 변경했기 때문이다.
+
+따라서 Chart Version과 Release Revision은 서로 다른 개념이다.
+
+| 구분 | 변경 전 | 변경 후 |
+|---|---|---|
+| Chart Name | myapp | myapp |
+| Chart Version | 0.1.0 | 0.1.0 |
+| Release Name | myfirst-app | myfirst-app |
+| Release Revision | 1 | 2 |
+| Container Image | nginx:stable | alexwhen/docker-2048:latest |
+
+실제 Chart를 유지보수하는 경우에는 Chart의 내용이 변경될 때 Chart Version도 적절하게 증가시키는 것이 좋다.
+
+하지만 이번처럼 사용자 정의 Values만 변경해도 새로운 Release Revision이 생성될 수 있다.
+
+---
+
+### Pod의 컨테이너 이미지 확인하기
+
+이제 Kubernetes에 적용된 Pod 설정을 확인해보자.
+
+다음 명령어를 실행한다.
+
+```bash
+kubectl get pods -n helm-lab
+```
+
+Pod가 정상적으로 실행되고 있다면 다음과 같은 결과가 나타날 수 있다.
+
+```text
+NAME    READY   STATUS    RESTARTS
+myapp   1/1     Running   1
+```
+
+여기서 `RESTARTS` 값이 증가했을 수 있다.
+
+이는 기존 컨테이너가 새로운 이미지로 교체되면서 재시작되었기 때문일 수 있다.
+
+다만 실제 재시작 횟수와 상태는 Kubernetes 환경에 따라 달라진다.
+
+Pod의 상세 정보를 확인한다.
+
+```bash
+kubectl describe pod myapp \
+  -n helm-lab
+```
+
+출력의 Container 정보에서 다음 항목을 확인할 수 있다.
+
+```text
+Containers:
+  myapp:
+    Image: alexwhen/docker-2048:latest
+```
+
+이벤트에는 이미지 다운로드와 컨테이너 시작 등의 기록이 나타날 수 있다.
+
+```text
+Pulling image "alexwhen/docker-2048:latest"
+Successfully pulled image
+Created container myapp
+Started container myapp
+```
+
+위 이벤트는 정상적으로 이미지가 다운로드되고 실행된 경우의 예시이다.
+
+실제 출력 메시지와 순서는 Kubernetes 버전과 실행 환경에 따라 달라질 수 있다.
+
+---
+
+### Pod의 이미지를 변경하면 왜 컨테이너가 재시작될까?
+
+이번 예제에서 중요한 부분 중 하나이다.
+
+우리는 기존 Kubernetes Pod의 컨테이너 이미지를 변경했다.
+
+기존 Pod는 다음 이미지를 사용했다.
+
+```yaml
+image: nginx:stable
+```
+
+변경된 Pod는 다음 이미지를 사용한다.
+
+```yaml
+image: alexwhen/docker-2048:latest
+```
+
+Kubernetes는 실행 중인 Pod의 모든 필드를 자유롭게 변경할 수 있도록 허용하지 않는다.
+
+대부분의 Pod 필드는 생성 이후 변경할 수 없도록 제한된다.
+
+하지만 `spec.containers[*].image`는 기존 Pod에서 변경할 수 있는 대표적인 필드 중 하나이다.
+
+따라서 이번처럼 컨테이너 이미지만 변경하는 경우에는 기존 Pod 객체를 유지하면서 컨테이너를 새로운 이미지로 다시 실행할 수 있다.
+
+이 과정을 그림으로 표현하면 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["기존 Pod: myapp"] --> B["Container Image: nginx:stable"]
+
+    C["helm upgrade"] --> D["Pod spec.containers.image 변경"]
+
+    D --> E["Kubernetes API Server"]
+    E --> F["Kubelet"]
+
+    F --> G["기존 컨테이너 종료"]
+    G --> H["새 이미지 다운로드 또는 캐시 확인"]
+    H --> I["2048 컨테이너 시작"]
+
+    I --> J["Pod: myapp"]
+```
+
+여기서 주의할 점은 **Pod 자체가 반드시 삭제되고 새로 생성되는 것은 아니라는 사실**이다.
+
+이번 예제에서는 직접 생성한 Pod의 이미지 필드를 변경한 것이다.
+
+Kubernetes는 해당 변경을 허용하므로 Pod 객체를 유지하면서 컨테이너만 다시 시작할 수 있다.
+
+반면 Deployment를 사용하는 경우에는 동작 방식이 달라질 수 있다.
+
+---
+
+### 직접 생성한 Pod와 Deployment의 이미지 변경 차이
+
+Kubernetes에서는 일반적으로 Pod를 직접 생성하기보다 Deployment를 사용하여 애플리케이션을 운영한다.
+
+Deployment는 Pod를 직접 관리하는 것이 아니라 ReplicaSet을 통해 원하는 Pod 수량을 유지한다.
+
+따라서 Deployment의 Pod Template에서 컨테이너 이미지가 변경되면 새로운 ReplicaSet과 Pod가 생성되는 Rolling Update가 발생할 수 있다.
+
+두 방식을 비교하면 다음과 같다.
+
+| 구분 | 직접 생성한 Pod | Deployment |
+|---|---|---|
+| 이미지 변경 대상 | Pod의 `spec.containers.image` | Deployment의 Pod Template |
+| Pod 객체 | 유지될 수 있음 | 새로운 Pod 생성 |
+| 컨테이너 재시작 | 발생할 수 있음 | 새로운 Pod에서 새 컨테이너 실행 |
+| ReplicaSet | 없음 | 사용 |
+| Rolling Update | 지원하지 않음 | 지원 |
+| 운영 적합성 | 단순 테스트 | 일반적인 애플리케이션 운영 |
+
+예를 들어 직접 생성한 Pod에서는 다음 필드를 변경할 수 있다.
+
+```yaml
+spec:
+  containers:
+    - name: myapp
+      image: alexwhen/docker-2048:latest
+```
+
+하지만 Deployment에서는 일반적으로 다음 위치의 값을 변경한다.
+
+```yaml
+spec:
+  template:
+    spec:
+      containers:
+        - name: myapp
+          image: alexwhen/docker-2048:latest
+```
+
+이 차이는 Kubernetes의 Workload Controller를 이해하는 데 중요하다.
+
+**이번 예제는 직접 생성한 Pod의 이미지 변경을 확인하는 것이므로, 일반적인 Deployment Rolling Update와는 구분해야 한다.**
+
+---
+
+### Service는 왜 그대로 사용할 수 있을까?
+
+이번에는 컨테이너 이미지를 Nginx에서 2048 게임으로 변경했다.
+
+그런데 Service는 다시 생성하지 않아도 기존 Pod에 계속 연결될 수 있다.
+
+그 이유는 Service가 컨테이너 이미지의 이름을 기준으로 Pod를 선택하지 않기 때문이다.
+
+Service는 Pod의 Label을 기준으로 연결 대상을 선택한다.
+
+이번 Pod에는 다음 Label이 존재한다.
+
+```yaml
+metadata:
+  labels:
+    run: myapp
+```
+
+Service는 다음 Selector를 사용한다.
+
+```yaml
+spec:
+  selector:
+    run: myapp
+```
+
+컨테이너 이미지가 변경되더라도 Pod의 Label이 그대로 유지된다면 Service는 여전히 해당 Pod를 선택할 수 있다.
+
+```mermaid
+flowchart TD
+    A["LoadBalancer Service: myservice"] --> B["selector: run=myapp"]
+
+    B --> C["Pod: myapp"]
+
+    C --> D["기존 이미지: nginx:stable"]
+    C --> E["변경 이미지: alexwhen/docker-2048:latest"]
+
+    F["Helm Upgrade"] --> E
+```
+
+즉 Service의 선택 기준은 이미지가 아니라 Label이다.
+
+또한 2048 게임 이미지 역시 80번 포트를 통해 HTTP 요청을 처리하도록 구성되어 있다.
+
+따라서 기존 Service의 Port와 Target Port를 변경하지 않아도 정상적으로 연결될 수 있다.
+
+| 항목 | Nginx | 2048 게임 |
+|---|---|---|
+| Pod 이름 | myapp | myapp |
+| Pod Label | run=myapp | run=myapp |
+| Container Image | nginx:stable | alexwhen/docker-2048:latest |
+| Container Port | 80 | 80 |
+| Service 이름 | myservice | myservice |
+| Service Selector | run=myapp | run=myapp |
+| Service Port | 80 | 80 |
+
+이처럼 이미지가 변경되더라도 네트워크 연결에 필요한 조건이 유지되면 같은 Service를 사용할 수 있다.
+
+---
+
+### 2048 게임 접속 확인하기
+
+이제 실제로 2048 게임이 실행되는지 확인해보자.
+
+먼저 Pod 상태를 확인한다.
+
+```bash
+kubectl get pods -n helm-lab
+```
+
+Pod가 `Running` 상태인지 확인한다.
+
+다음으로 Service를 조회한다.
+
+```bash
+kubectl get svc myservice \
+  -n helm-lab
+```
+
+기존 Service가 유지되고 있다면 같은 이름의 Service를 확인할 수 있다.
+
+이번 예제에서는 Service Manifest를 변경하지 않았으므로 기존 Service를 그대로 사용하는 것이 일반적이다.
+
+다만 LoadBalancer의 외부 IP가 모든 환경에서 항상 동일하게 유지된다고 보장할 수는 없다.
+
+따라서 실제 할당된 주소를 다시 확인해야 한다.
+
+로컬 환경에서는 다음 명령어를 사용하여 접속할 수 있다.
+
+```bash
+kubectl port-forward \
+  -n helm-lab \
+  svc/myservice \
+  8080:80
+```
+
+다른 터미널에서 다음 요청을 실행한다.
+
+```bash
+curl -I http://localhost:8080
+```
+
+정상적으로 연결된다면 HTTP 응답을 확인할 수 있다.
+
+이제 브라우저에서 다음 주소로 접근한다.
+
+```text
+http://localhost:8080
+```
+
+기존에는 Nginx 기본 화면이 표시되었다.
+
+하지만 컨테이너 이미지가 변경된 이후에는 2048 게임 화면을 확인할 수 있다.
+
+즉 Helm Values Override를 이용하여 **Kubernetes 리소스의 구조를 변경하지 않고 실행할 애플리케이션 이미지를 교체한 것**이다.
+
+---
+
+### Helm Get Values로 실제 적용된 설정 확인하기
+
+Upgrade 이후에는 Helm Release에 저장된 Values를 조회할 수 있다.
+
+다음 명령어를 실행한다.
+
+```bash
+helm get values myfirst-app \
+  -n helm-lab \
+  -o yaml
+```
+
+이번 Upgrade에서 사용자 정의 Values를 전달했으므로 다음과 같은 결과가 나타날 수 있다.
+
+```yaml
+pod:
+  image: alexwhen/docker-2048:latest
+```
+
+이 명령어는 기본적으로 사용자가 전달한 Values를 조회한다.
+
+Chart 기본값까지 포함한 전체 계산 결과를 확인하려면 `--all` 옵션을 사용한다.
+
+```bash
+helm get values myfirst-app \
+  -n helm-lab \
+  --all \
+  -o yaml
+```
+
+**출력 예시**
+
+```yaml
+app:
+  name: myapp
+
+pod:
+  image: alexwhen/docker-2048:latest
+  containerPort: 80
+
+service:
+  name: myservice
+  type: LoadBalancer
+  port: 80
+  targetPort: 80
+  protocol: TCP
+```
+
+이 결과를 통해 사용자가 전달한 이미지 설정과 Chart의 기본 설정이 병합되었음을 확인할 수 있다.
+
+또한 실제 Kubernetes에 적용된 Manifest는 다음 명령어로 확인할 수 있다.
+
+```bash
+helm get manifest myfirst-app \
+  -n helm-lab
+```
+
+Values와 Manifest의 차이를 정리하면 다음과 같다.
+
+| 구분 | 의미 |
+|---|---|
+| Values | Helm Template에 전달하는 설정값 |
+| Manifest | Template Rendering 결과로 생성된 Kubernetes 리소스 정의 |
+| `helm get values` | 사용자 지정 설정 확인 |
+| `helm get values --all` | 계산된 전체 설정 확인 |
+| `helm get manifest` | 최종 Kubernetes Manifest 확인 |
+
+이 세 가지를 함께 사용하면 설정값이 실제 Kubernetes 리소스에 어떻게 반영되었는지 추적할 수 있다.
+
+---
+
+### Helm History로 변경 이력 확인하기
+
+Helm Upgrade를 수행하면 새로운 Release Revision이 생성된다.
+
+이번에는 최초 설치 후 컨테이너 이미지를 변경했으므로 다음과 같은 이력이 존재할 수 있다.
+
+```bash
+helm history myfirst-app \
+  -n helm-lab
+```
+
+**출력 예시**
+
+```text
+REVISION   STATUS       CHART
+1          superseded   myapp-0.1.0
+2          deployed     myapp-0.1.0
+```
+
+Revision 1에서는 Nginx 이미지를 사용했다.
+
+```yaml
+pod:
+  image: nginx:stable
+```
+
+Revision 2에서는 2048 게임 이미지를 사용했다.
+
+```yaml
+pod:
+  image: alexwhen/docker-2048:latest
+```
+
+이처럼 Helm은 Release의 변경 이력을 관리한다.
+
+필요하다면 다음 명령어로 이전 Revision의 설정을 확인할 수 있다.
+
+```bash
+helm get values myfirst-app \
+  -n helm-lab \
+  --revision 1 \
+  --all
+```
+
+현재 Revision의 설정도 확인한다.
+
+```bash
+helm get values myfirst-app \
+  -n helm-lab \
+  --revision 2 \
+  --all
+```
+
+두 Revision의 차이를 분석하면 어떤 설정이 변경되었는지 확인할 수 있다.
+
+---
+
+### Helm Upgrade 이후 Rollback하기
+
+이번 예제에서는 Nginx 이미지를 2048 게임 이미지로 변경했다.
+
+하지만 다시 Nginx로 되돌리고 싶다면 Helm Rollback을 사용할 수 있다.
+
+다음 명령어를 실행한다.
+
+```bash
+helm rollback myfirst-app 1 \
+  -n helm-lab
+```
+
+이 명령어는 Revision 1의 배포 구성으로 복구하는 작업이다.
+
+Rollback을 수행하면 새로운 Revision이 생성된다.
+
+```text
+Revision 1: nginx:stable
+Revision 2: alexwhen/docker-2048:latest
+Revision 3: nginx:stable
+```
+
+다시 History를 확인한다.
+
+```bash
+helm history myfirst-app \
+  -n helm-lab
+```
+
+정상적으로 Rollback되었다면 Revision 3이 생성되었음을 확인할 수 있다.
+
+이렇게 Helm은 Values를 변경하는 기능뿐 아니라 과거의 배포 구성으로 복구하는 기능도 제공한다.
+
+---
+
+### Helm 기본 객체: Values 외에는 무엇이 있을까?
+
+지금까지는 `.Values` 객체를 사용했다.
+
+하지만 Helm은 Template 작성에 활용할 수 있는 여러 기본 객체를 제공한다.
+
+대표적인 객체는 다음과 같다.
+
+| 객체 | 역할 | 사용 예시 |
+|---|---|---|
+| `.Values` | Chart와 사용자 설정 | `.Values.app.name` |
+| `.Release` | Release 관련 정보 | `.Release.Name` |
+| `.Chart` | Chart 메타데이터 | `.Chart.Name` |
+| `.Capabilities` | Kubernetes API 및 버전 정보 | `.Capabilities.KubeVersion.Version` |
+| `.Files` | Chart에 포함된 일반 파일 접근 | `.Files.Get` |
+| `.Template` | 현재 Template 정보 | `.Template.Name` |
+
+이러한 객체들은 Helm Template에서 제공하는 기본 객체이다.
+
+몇 가지 예제를 살펴보자.
+
+#### .Release.Name
+
+현재 설치하는 Release의 이름을 가져온다.
+
+```yaml
+metadata:
+  name: {{ .Release.Name }}
+```
+
+다음 명령어로 설치한다면,
+
+```bash
+helm install myfirst-app .
+```
+
+다음 이름으로 렌더링된다.
+
+```yaml
+metadata:
+  name: myfirst-app
+```
+
+이 기능은 동일한 Chart를 서로 다른 Release 이름으로 여러 번 설치할 때 유용하다.
+
+#### .Release.Namespace
+
+Release가 설치되는 Namespace를 가져온다.
+
+```yaml
+metadata:
+  namespace: {{ .Release.Namespace }}
+```
+
+다음 명령어로 설치한다면,
+
+```bash
+helm install myfirst-app . \
+  -n helm-lab
+```
+
+다음 값으로 렌더링된다.
+
+```yaml
+metadata:
+  namespace: helm-lab
+```
+
+일반적으로 Namespace를 명시하지 않은 Kubernetes Manifest도 Helm에서 지정한 Namespace에 설치할 수 있으므로 모든 Template에 이 필드를 작성해야 하는 것은 아니다.
+
+#### .Chart.Name
+
+Chart의 이름을 가져온다.
+
+```yaml
+metadata:
+  labels:
+    chart-name: {{ .Chart.Name | quote }}
+```
+
+현재 `Chart.yaml`에는 다음과 같이 정의되어 있다.
+
+```yaml
+name: myapp
+```
+
+따라서 다음과 같이 렌더링된다.
+
+```yaml
+metadata:
+  labels:
+    chart-name: "myapp"
+```
+
+#### .Chart.Version
+
+Chart Version을 가져온다.
+
+```yaml
+metadata:
+  labels:
+    chart-version: {{ .Chart.Version | quote }}
+```
+
+현재 Chart Version은 다음과 같다.
+
+```yaml
+version: 0.1.0
+```
+
+최종 결과는 다음과 같다.
+
+```yaml
+metadata:
+  labels:
+    chart-version: "0.1.0"
+```
+
+이러한 기본 객체들을 활용하면 Values에 모든 설정을 직접 정의하지 않아도 Release와 Chart의 메타데이터를 참조할 수 있다.
+
+---
+
+### .Values와 .Release.Name은 어떤 차이가 있을까?
+
+현재 Chart에서는 애플리케이션 이름을 다음과 같이 정의했다.
+
+```yaml
+app:
+  name: myapp
+```
+
+그리고 Template에서 사용했다.
+
+```yaml
+metadata:
+  name: {{ .Values.app.name }}
+```
+
+하지만 `.Release.Name`을 사용하면 별도의 이름 설정 없이 Release 이름을 사용할 수 있다.
+
+```yaml
+metadata:
+  name: {{ .Release.Name }}-pod
+```
+
+두 방식의 차이를 살펴보자.
+
+| 구분 | `.Values.app.name` | `.Release.Name` |
+|---|---|---|
+| 값의 출처 | `values.yaml` | Helm Release |
+| 값 변경 방법 | Values Override | 설치할 Release 이름 지정 |
+| 대표 목적 | 애플리케이션 설정 | Release 식별 |
+| 여러 Release 설치 | 동일한 이름 충돌 가능 | Release별 이름 구분 가능 |
+
+예를 들어 다음 두 Release를 설치한다고 가정하자.
+
+```bash
+helm install first-app .
+```
+
+```bash
+helm install second-app .
+```
+
+Template에서 `.Values.app.name`만 사용하고 기본값을 `myapp`으로 고정했다면 두 Release 모두 `myapp`이라는 Pod를 생성하려고 할 수 있다.
+
+반면 `.Release.Name`을 사용하면 서로 다른 Pod 이름을 만들 수 있다.
+
+```yaml
+metadata:
+  name: {{ .Release.Name }}-pod
+```
+
+첫 번째 Release:
+
+```yaml
+metadata:
+  name: first-app-pod
+```
+
+두 번째 Release:
+
+```yaml
+metadata:
+  name: second-app-pod
+```
+
+이러한 이유로 실제 운영용 Chart에서는 `.Release.Name`과 `.Chart.Name` 등을 조합하여 리소스 이름을 생성하는 방식을 자주 사용한다.
+
+---
+
+### 실무에서 Values와 Template을 설계할 때 고려할 12가지 사항
+
+Helm Chart를 직접 작성할 때는 단순히 Values를 Template에서 참조하도록 만드는 것만으로 충분하지 않다.
+
+서비스가 많아지고 배포 환경이 복잡해질수록 설정의 재사용성, 일관성, 변경 영향도를 함께 고려해야 한다.
+
+| 번호 | 고려사항 | 실무 활용 |
+|---|---|---|
+| 1 | 공통 설정값 추출 | 여러 Template에서 사용하는 이름, Label 등을 Values로 분리한다. |
+| 2 | 환경별 Values 분리 | 개발·스테이징·운영 환경에서 서로 다른 설정을 적용한다. |
+| 3 | Release 이름 활용 | `.Release.Name`을 사용하여 여러 Release의 리소스 이름 충돌을 줄인다. |
+| 4 | Label과 Selector 일관성 | Pod와 Service에서 동일한 설정을 참조하도록 구성한다. |
+| 5 | 이미지 버전 고정 | 이동 가능한 태그 대신 검증된 버전이나 Digest를 사용한다. |
+| 6 | Kubernetes 타입 검증 | 문자열, 정수, Boolean 등을 올바르게 렌더링한다. |
+| 7 | 기본값 관리 | `values.yaml`에 합리적인 기본 설정을 제공한다. |
+| 8 | Values Override 최소화 | 환경마다 달라지는 설정만 별도로 관리한다. |
+| 9 | 배포 전 Manifest 확인 | `helm lint`와 `helm template`으로 변경 결과를 검토한다. |
+| 10 | Revision 변경 이력 활용 | `helm history`와 `helm get values`로 변경 원인을 추적한다. |
+| 11 | Workload Controller 사용 | 운영 환경에서는 Pod 대신 Deployment 등을 사용한다. |
+| 12 | 민감한 설정 분리 | 비밀번호와 API Key는 별도의 Secret 관리 전략을 사용한다. |
+
+이러한 항목은 Spring Boot 기반의 여러 서비스를 운영하는 환경에서 특히 중요하다.
+
+예를 들어 주문 서비스와 결제 서비스가 동일한 Kubernetes 배포 구조를 사용한다고 가정하자.
+
+두 서비스 모두 Deployment, Service, ConfigMap이 필요하다.
+
+하지만 컨테이너 이미지, Replica 수량, CPU와 Memory 설정은 서로 다를 수 있다.
+
+이러한 경우 공통 Chart를 작성하고 서비스별 Values만 변경하는 방식을 사용할 수 있다.
+
+```text
+backend-platform/
+├── charts/
+│   └── spring-boot/
+│       ├── Chart.yaml
+│       ├── values.yaml
+│       └── templates/
+│           ├── deployment.yaml
+│           ├── service.yaml
+│           └── configmap.yaml
+│
+└── environments/
+    ├── payment-values.yaml
+    ├── order-values.yaml
+    └── notification-values.yaml
+```
+
+각 서비스에서는 동일한 Chart를 사용한다.
+
+하지만 Values 파일은 서로 다르게 작성한다.
+
+이 방식은 Deployment와 Service의 공통 구조를 유지하면서 애플리케이션별 설정을 분리하는 데 도움이 된다.
+
+---
+
+### 컨테이너 이미지 변경 시 주의할 사항
+
+이번에는 Nginx 이미지에서 2048 게임 이미지로 변경했다.
+
+하지만 실제 운영 환경에서는 컨테이너 이미지 변경에 대해 추가로 고려해야 한다.
+
+#### 1. 이미지 아키텍처 확인
+
+현재 사용한 `alexwhen/docker-2048` 이미지는 오래전에 만들어진 이미지이다.
+
+따라서 사용하는 Kubernetes Node의 CPU 아키텍처와 호환되는지 확인해야 한다.
+
+특히 Apple Silicon 기반 Mac에서 Minikube를 실행한다면 클러스터의 Node가 ARM64 환경일 수 있다.
+
+이미지가 해당 아키텍처를 지원하지 않으면 다운로드 또는 실행에 실패할 수 있다.
+
+Node의 아키텍처를 확인하려면 다음 명령어를 사용한다.
+
+```bash
+kubectl get nodes \
+  -o custom-columns=NAME:.metadata.name,ARCH:.status.nodeInfo.architecture
+```
+
+이후 이미지의 지원 아키텍처를 확인할 수 있다.
+
+```bash
+docker manifest inspect alexwhen/docker-2048:latest
+```
+
+지원하지 않는 아키텍처라면 호환 가능한 이미지를 사용하거나 직접 멀티 아키텍처 이미지를 빌드해야 할 수 있다.
+
+#### 2. 이미지 태그 고정
+
+이번에는 다음 이미지를 사용했다.
+
+```yaml
+image: alexwhen/docker-2048:latest
+```
+
+하지만 `latest`는 항상 같은 이미지 내용을 가리킨다고 보장할 수 없다.
+
+따라서 운영 환경에서는 검증된 이미지 태그나 Digest를 사용하는 것이 좋다.
+
+예를 들어 다음과 같은 형태를 사용할 수 있다.
+
+```yaml
+image: registry.example.com/backend-service@sha256:<digest>
+```
+
+실제 `<digest>`에는 이미지 Registry에서 확인한 Digest 값을 지정한다.
+
+이렇게 하면 동일한 이미지 내용을 명확하게 참조할 수 있다.
+
+#### 3. imagePullPolicy
+
+Kubernetes는 `imagePullPolicy`를 사용하여 컨테이너 이미지를 다운로드하는 방식을 결정한다.
+
+대표적인 설정은 다음과 같다.
+
+| 설정 | 의미 |
+|---|---|
+| `Always` | 컨테이너 시작 시 Registry에서 이미지 확인 |
+| `IfNotPresent` | 로컬 이미지가 없을 때 다운로드 |
+| `Never` | 로컬 이미지 사용, 다운로드하지 않음 |
+
+기존 Pod에서 이미지만 변경할 경우 `imagePullPolicy`가 자동으로 새로운 태그에 맞게 변경된다고 가정해서는 안 된다.
+
+따라서 이미지 재배포 정책을 명확하게 제어하려면 처음부터 적절한 값을 설정하는 것이 좋다.
+
+#### 4. Port 호환성
+
+이번 예제에서 Nginx와 2048 게임 이미지가 모두 80번 포트를 사용하기 때문에 Service를 그대로 유지할 수 있었다.
+
+하지만 새로운 이미지가 8080번 포트를 사용한다면 Service의 Target Port도 함께 변경해야 할 수 있다.
+
+이러한 변경은 직접 생성한 Pod에서는 필드 변경 제한에 영향을 받을 수 있으므로, 운영 환경에서는 Deployment를 사용하는 것이 적절하다.
+
+#### 5. 애플리케이션 정상 상태 확인
+
+Helm Upgrade가 성공했다고 해서 새로운 이미지의 애플리케이션이 정상적으로 실행된다는 사실까지 보장되는 것은 아니다.
+
+따라서 배포 이후 Pod 상태와 Service 연결뿐 아니라 실제 HTTP 요청까지 확인해야 한다.
+
+---
+
+### Values Override가 아닌 --set으로 이미지 변경하기
+
+사용자 정의 Values 파일을 만드는 대신 CLI에서 직접 이미지를 지정할 수도 있다.
+
+예를 들어 다음과 같이 작성한다.
+
+```bash
+helm upgrade myfirst-app . \
+  -n helm-lab \
+  --set pod.image=alexwhen/docker-2048:latest
+```
+
+이 명령어는 `pod.image` 값을 직접 변경한다.
+
+Values 파일을 작성하지 않아도 된다는 장점이 있다.
+
+하지만 변경할 설정이 많아지면 명령어가 길어지고 관리가 어려워질 수 있다.
+
+예를 들어 다음과 같은 설정을 모두 변경한다고 가정하자.
+
+```bash
+helm upgrade myfirst-app . \
+  -n helm-lab \
+  --set app.name=myapp \
+  --set pod.image=nginx:stable \
+  --set service.type=ClusterIP \
+  --set service.port=80
+```
+
+이러한 경우에는 별도의 Values 파일로 관리하는 것이 더 편리할 수 있다.
+
+```yaml
+app:
+  name: myapp
+
+pod:
+  image: nginx:stable
+
+service:
+  type: ClusterIP
+  port: 80
+```
+
+운영 환경에서는 설정을 Git으로 관리하고 변경 이력을 추적할 수 있도록 Values 파일을 사용하는 방식이 유용하다.
+
+단, 비밀번호나 API Key처럼 민감한 값은 평문 Values 파일에 직접 저장하지 않도록 주의해야 한다.
+
+---
+
+### Helm Template과 Values의 전체 동작 구조
+
+지금까지 살펴본 내용을 전체 흐름으로 정리해보자.
+
+```mermaid
+flowchart TD
+    A["Chart.yaml"] --> D["Helm CLI"]
+    B["values.yaml"] --> D
+    C["custom-values.yaml"] --> D
+
+    D --> E["Values Merge"]
+
+    E --> F["Computed Values"]
+
+    F --> G["Template Rendering"]
+
+    H["templates/pod.yaml"] --> G
+    I["templates/service.yaml"] --> G
+
+    G --> J["Kubernetes Manifest"]
+
+    J --> K["Kubernetes API Server"]
+
+    K --> L["Pod"]
+    K --> M["Service"]
+
+    L --> N["컨테이너 실행"]
+    M --> O["Pod 선택"]
+
+    O --> N
+```
+
+이 과정은 다음과 같이 이해할 수 있다.
+
+#### 1. Chart 메타데이터 확인
+
+Helm은 `Chart.yaml`을 읽고 Chart 이름과 버전 등의 정보를 확인한다.
+
+#### 2. 기본 Values 로딩
+
+`values.yaml`에 정의된 기본 설정값을 읽는다.
+
+#### 3. 사용자 정의 Values 병합
+
+`custom-values.yaml`에 정의된 설정을 기본 Values에 반영한다.
+
+이번에는 `pod.image`만 변경했다.
+
+#### 4. Template Rendering
+
+최종 Values를 `templates/pod.yaml`과 `templates/service.yaml`에 적용한다.
+
+#### 5. Kubernetes Manifest 생성
+
+Template 표현식이 실제 값으로 치환된 Manifest를 생성한다.
+
+#### 6. Kubernetes API Server에 적용
+
+생성된 Manifest를 Kubernetes에 전달한다.
+
+#### 7. 실제 리소스 변경
+
+Kubernetes가 Pod 이미지 변경 등의 작업을 수행한다.
+
+#### 8. Release Revision 생성
+
+Helm은 새로운 배포 구성을 Release Revision으로 기록한다.
+
+이러한 구조를 이해하면 Helm Upgrade가 단순히 YAML 파일을 복사하는 작업이 아니라는 사실을 알 수 있다.
+
+**Helm은 Chart의 Template과 Values를 조합하여 새로운 Kubernetes 리소스 정의를 만들고, 이를 기존 Release에 적용하는 역할을 한다.**
+
+---
+
+### 전체 실행 명령어 정리
+
+마지막으로 이번 과정에서 사용한 주요 명령어를 순서대로 정리해보자.
+
+#### 1. Chart 디렉터리 확인
+
+```bash
+cd myapp
+```
+
+```bash
+ls
+```
+
+예상 파일 구조는 다음과 같다.
+
+```text
+Chart.yaml
+values.yaml
+templates/
+```
+
+#### 2. Values 작성
+
+**values.yaml**
+
+```yaml
+app:
+  name: myapp
+
+pod:
+  image: nginx:stable
+  containerPort: 80
+
+service:
+  name: myservice
+  type: LoadBalancer
+  port: 80
+  targetPort: 80
+  protocol: TCP
+```
+
+#### 3. Chart 검사
+
+```bash
+helm lint .
+```
+
+#### 4. Manifest Rendering
+
+```bash
+helm template myfirst-app .
+```
+
+#### 5. 기존 Release 제거
+
+기존 Release가 존재하고 새로 설치하려는 경우에만 수행한다.
+
+```bash
+helm uninstall myfirst-app \
+  -n helm-lab
+```
+
+#### 6. 설치 전 Dry Run
+
+```bash
+helm install myfirst-app . \
+  -n helm-lab \
+  --dry-run=client \
+  --debug
+```
+
+#### 7. Chart 설치
+
+```bash
+helm install myfirst-app . \
+  -n helm-lab
+```
+
+#### 8. Pod와 Service 확인
+
+```bash
+kubectl get pods,services \
+  -n helm-lab
+```
+
+#### 9. 사용자 정의 Values 작성
+
+**custom-values.yaml**
+
+```yaml
+pod:
+  image: alexwhen/docker-2048:latest
+```
+
+#### 10. 사용자 정의 Values 검증
+
+```bash
+helm lint . \
+  -f custom-values.yaml
+```
+
+#### 11. 변경될 Manifest 확인
+
+```bash
+helm template myfirst-app . \
+  -f custom-values.yaml
+```
+
+#### 12. Helm Upgrade 실행
+
+```bash
+helm upgrade myfirst-app . \
+  -n helm-lab \
+  -f custom-values.yaml
+```
+
+#### 13. Release Revision 확인
+
+```bash
+helm history myfirst-app \
+  -n helm-lab
+```
+
+#### 14. 적용된 Values 확인
+
+```bash
+helm get values myfirst-app \
+  -n helm-lab \
+  --all
+```
+
+#### 15. 실제 컨테이너 이미지 확인
+
+```bash
+kubectl get pod myapp \
+  -n helm-lab \
+  -o jsonpath='{.spec.containers[0].image}{"\n"}'
+```
+
+정상적으로 적용되었다면 다음 결과가 나타날 수 있다.
+
+```text
+alexwhen/docker-2048:latest
+```
+
+#### 16. Pod 상세 정보 확인
+
+```bash
+kubectl describe pod myapp \
+  -n helm-lab
+```
+
+#### 17. Service 연결 확인
+
+```bash
+kubectl get endpointslices \
+  -n helm-lab \
+  -l kubernetes.io/service-name=myservice
+```
+
+#### 18. HTTP 접속 확인
+
+```bash
+kubectl port-forward \
+  -n helm-lab \
+  svc/myservice \
+  8080:80
+```
+
+브라우저에서 다음 주소에 접근한다.
+
+```text
+http://localhost:8080
+```
+
+#### 19. 이전 이미지로 Rollback
+
+필요한 경우 Revision 1로 돌아갈 수 있다.
+
+```bash
+helm rollback myfirst-app 1 \
+  -n helm-lab
+```
+
+#### 20. Release 삭제
+
+모든 확인이 끝나고 더 이상 필요하지 않다면 Release를 제거한다.
+
+```bash
+helm uninstall myfirst-app \
+  -n helm-lab
+```
+
+이렇게 하면 Helm Chart의 기본 설정부터 사용자 정의 Values 적용, Upgrade, Rollback까지 전체 과정을 확인할 수 있다.
+
+---
+
+### 정리
+
+Helm Chart에서는 `values.yaml`과 `templates/`를 이용하여 Kubernetes 리소스의 구조와 설정값을 분리할 수 있다.
+
+기존에는 Kubernetes Pod와 Service의 설정값을 YAML 파일에 직접 작성했다.
+
+하지만 이러한 방식은 환경마다 설정을 변경하거나 동일한 Chart를 여러 곳에서 재사용할 때 비효율적일 수 있다.
+
+Helm은 이러한 문제를 해결하기 위해 Values와 Template을 제공한다.
+
+예를 들어 `values.yaml`에 다음 설정을 작성한다.
+
+```yaml
+app:
+  name: myapp
+
+pod:
+  image: nginx:stable
+```
+
+그리고 Pod Template에서 다음과 같이 참조한다.
+
+```yaml
+metadata:
+  name: {{ .Values.app.name }}
+
+spec:
+  containers:
+    - name: {{ .Values.app.name }}
+      image: {{ .Values.pod.image | quote }}
+```
+
+Helm은 Template Rendering 과정에서 Values를 실제 값으로 변경한다.
+
+결과적으로 다음과 같은 Kubernetes Manifest가 생성된다.
+
+```yaml
+metadata:
+  name: myapp
+
+spec:
+  containers:
+    - name: myapp
+      image: "nginx:stable"
+```
+
+이러한 방식으로 Template과 Values를 연결하면 Kubernetes 리소스의 구조를 변경하지 않고도 다양한 설정을 적용할 수 있다.
+
+또한 `custom-values.yaml`과 같은 별도 파일을 작성하여 기본 설정을 변경할 수 있다.
+
+예를 들어 다음과 같은 사용자 정의 Values를 작성한다.
+
+```yaml
+pod:
+  image: alexwhen/docker-2048:latest
+```
+
+이 파일을 Helm Upgrade에서 사용한다.
+
+```bash
+helm upgrade myfirst-app . \
+  -n helm-lab \
+  -f custom-values.yaml
+```
+
+그러면 기존 Nginx Pod의 컨테이너 이미지가 2048 게임 이미지로 변경될 수 있다.
+
+이때 Pod 이름과 Label, Service Selector 등이 그대로 유지되므로 Service는 변경된 컨테이너에 계속 요청을 전달할 수 있다.
+
+특히 이번 예제에서는 직접 생성한 Pod의 `spec.containers.image`를 변경했기 때문에 기존 Pod 객체를 유지하면서 컨테이너가 재시작될 수 있다.
+
+반면 일반적인 운영 환경에서 사용하는 Deployment는 Pod Template의 변경을 감지하고 ReplicaSet을 통해 새로운 Pod를 생성하는 방식으로 Rolling Update를 수행할 수 있다.
+
+따라서 직접 생성한 Pod와 Deployment의 이미지 변경 동작은 구분해야 한다.
+
+이번에 사용한 주요 명령어는 다음과 같다.
+
+| 명령어 | 역할 |
+|---|---|
+| `helm lint` | Chart 및 Template 검사 |
+| `helm template` | 최종 Kubernetes Manifest 렌더링 |
+| `helm install --dry-run` | 실제 설치 없이 결과 확인 |
+| `helm install` | 새로운 Helm Release 설치 |
+| `helm upgrade` | 기존 Release 변경 |
+| `-f`, `--values` | 사용자 정의 Values 파일 지정 |
+| `--set` | CLI에서 Values 직접 변경 |
+| `helm get values` | Release 사용자 설정 조회 |
+| `helm get values --all` | 최종 계산된 Values 조회 |
+| `helm get manifest` | Release Manifest 조회 |
+| `helm history` | Revision 변경 이력 조회 |
+| `helm rollback` | 이전 Revision으로 복구 |
+| `kubectl describe pod` | Pod 상세 정보 및 이벤트 확인 |
+| `kubectl get endpointslices` | Service와 연결된 Endpoint 확인 |
+| `kubectl port-forward` | 로컬에서 Service에 접근 |
+
+Helm Values의 가장 큰 장점은 **Kubernetes 리소스의 구조를 재사용하면서 환경과 애플리케이션에 맞는 설정을 유연하게 적용할 수 있다는 것**이다.
+
+실제 운영에서는 컨테이너 이미지, Replica 수량, CPU와 Memory, Service 설정, 환경 변수 등을 Values로 분리하여 관리할 수 있다.
+
+이러한 구조를 활용하면 여러 Spring Boot 서비스에서 동일한 Chart를 공유하면서도 각 서비스의 환경에 맞는 설정을 적용할 수 있다.
+
+또한 Values Override를 이용하여 애플리케이션의 새로운 버전을 배포하고, 문제가 발생하면 이전 Revision으로 Rollback하는 등 일관된 배포 관리 체계를 구성할 수 있다.
+
+#### 한 줄 요약
+
+> Helm Template은 Kubernetes 리소스의 구조를 정의하고, `values.yaml`은 Template에 적용할 기본 설정값을 관리한다. `{{ .Values.key }}`를 이용하면 설정값을 동적으로 참조할 수 있으며, `-f custom-values.yaml`이나 `--set`을 사용하면 기본값을 Override할 수 있다. 이를 통해 동일한 Helm Chart를 유지하면서 컨테이너 이미지와 Kubernetes 리소스 설정을 변경하고, Helm Upgrade와 Rollback으로 배포 이력을 관리할 수 있다.
