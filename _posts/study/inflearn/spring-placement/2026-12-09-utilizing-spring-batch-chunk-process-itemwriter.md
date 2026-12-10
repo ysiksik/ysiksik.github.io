@@ -2607,3 +2607,7474 @@ HeaderCallback과 FooterCallback을 이용하면 파일의 시작과 끝에 필�
 #### 한 줄 요약
 
 **FlatFileItemWriter는 Chunk에 포함된 Java 객체를 LineAggregator를 통해 문자열로 변환하고 Resource가 지정한 파일에 기록하는 Spring Batch의 ItemWriter로, FieldExtractor를 이용한 필드 추출과 구분자·고정 길이 출력, 파일 생성 정책 및 재시작 기능을 함께 제공합니다.**
+
+## FlatFileItemWriter - delimeted
+
+
+### Spring Batch DelimitedLineAggregator의 내부 구조와 FlatFileItemWriter 구분자 방식 구현
+
+Spring Batch의 `FlatFileItemWriter`는 Java 객체를 텍스트 파일로 기록하는 ItemWriter 구현체입니다.
+
+Java 객체를 파일에 기록하려면 먼저 객체가 가지고 있는 필드 값을 추출해야 합니다. 이후 추출한 값을 지정된 형식의 문자열로 변환하고, 최종적으로 파일에 기록해야 합니다.
+
+Spring Batch는 이러한 문자열 변환 작업을 위해 `LineAggregator`를 제공합니다.
+
+대표적인 구현체는 다음과 같습니다.
+
+| 구현체 | 역할 | 대표적인 출력 형식 |
+|---|---|---|
+| `PassThroughLineAggregator` | 객체의 문자열 표현을 그대로 반환 | `hello spring batch` |
+| `DelimitedLineAggregator` | 필드 사이에 구분자를 삽입하여 문자열 생성 | `1,홍길동,45` |
+| `FormatterLineAggregator` | 지정한 포맷에 따라 문자열 생성 | `00001홍길동    045` |
+
+이 중 `DelimitedLineAggregator`는 CSV, TSV, 파이프 구분 텍스트 파일 등에서 사용되는 구분자 기반 문자열 변환 구현체입니다.
+
+예를 들어 다음과 같은 Customer 객체가 있다고 가정하겠습니다.
+
+```java
+Customer customer = new Customer(
+        1L,
+        "홍길동",
+        45
+);
+```
+
+Customer 객체는 다음 세 가지 값을 가지고 있습니다.
+
+| 필드 | 값 |
+|---|---|
+| id | 1 |
+| name | 홍길동 |
+| age | 45 |
+
+이 객체를 쉼표로 구분하면 다음 문자열이 만들어집니다.
+
+```text
+1,홍길동,45
+```
+
+파이프 문자로 구분하면 다음과 같습니다.
+
+```text
+1|홍길동|45
+```
+
+백슬래시를 구분자로 사용하면 다음과 같습니다.
+
+```text
+1\홍길동\45
+```
+
+이러한 변환을 수행하는 구현체가 바로 `DelimitedLineAggregator`입니다.
+
+이번에는 DelimitedLineAggregator의 기본 개념부터 내부 클래스 구조, FieldExtractor와의 관계, 실제 Spring Batch Job 실행 및 파일 생성 결과까지 살펴보겠습니다.
+
+---
+
+### 개념
+
+#### DelimitedLineAggregator란?
+
+`DelimitedLineAggregator<T>`는 Java 객체에서 추출한 여러 필드 값을 지정한 구분자로 연결하여 하나의 문자열로 반환하는 `LineAggregator` 구현체입니다.
+
+기본 구분자는 쉼표(`,`)입니다.
+
+예를 들어 다음과 같은 필드 배열이 있다고 가정하겠습니다.
+
+```java
+Object[] fields = {
+        1L,
+        "홍길동",
+        45
+};
+```
+
+DelimitedLineAggregator는 해당 배열의 각 값 사이에 구분자를 삽입합니다.
+
+구분자가 쉼표라면 다음 문자열이 만들어집니다.
+
+```text
+1,홍길동,45
+```
+
+구분자가 파이프라면 다음과 같습니다.
+
+```text
+1|홍길동|45
+```
+
+중요한 점은 **DelimitedLineAggregator가 Java 객체의 필드를 직접 하나씩 찾아서 처리하는 것이 아니라, FieldExtractor를 통해 필드 값을 추출한다는 사실**입니다.
+
+전체적인 처리 과정은 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Customer 객체"] --> B["FieldExtractor"]
+
+    B --> C["extract()"]
+
+    C --> D["Object 배열"]
+
+    D --> E["DelimitedLineAggregator"]
+
+    E --> F["doAggregate()"]
+
+    F --> G["구분자 적용"]
+
+    G --> H["String 반환"]
+
+    H --> I["FlatFileItemWriter"]
+
+    I --> J["텍스트 파일 기록"]
+```
+
+이 과정에서 각각의 구성 요소는 명확한 역할을 담당합니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| `Customer` | 파일에 기록할 Java 객체 |
+| `FieldExtractor` | 객체의 프로퍼티 값을 추출 |
+| `Object[]` | 추출된 필드 값 배열 |
+| `DelimitedLineAggregator` | 배열의 값 사이에 구분자 삽입 |
+| `FlatFileItemWriter` | 생성된 문자열을 파일에 기록 |
+
+따라서 구분자 방식의 파일 출력을 이해하려면 `FieldExtractor`와 `LineAggregator`의 관계를 먼저 이해해야 합니다.
+
+---
+
+### 왜 DelimitedLineAggregator를 사용하는가?
+
+#### 1. 객체를 파일 형식에 맞는 문자열로 변환하기 위해
+
+Java 객체는 일반적으로 여러 필드와 메서드로 구성됩니다.
+
+예를 들어 다음과 같은 Customer 클래스가 있다고 가정하겠습니다.
+
+```java
+public class Customer {
+
+    private Long id;
+
+    private String name;
+
+    private Integer age;
+}
+```
+
+이 객체를 파일에 기록하려면 다음과 같은 작업이 필요합니다.
+
+1. id 값을 추출합니다.
+2. name 값을 추출합니다.
+3. age 값을 추출합니다.
+4. 각 값 사이에 구분자를 삽입합니다.
+5. 하나의 문자열로 변환합니다.
+6. 파일에 기록합니다.
+
+이러한 작업을 직접 구현할 수도 있습니다.
+
+```java
+String line =
+        customer.getId() + "," +
+        customer.getName() + "," +
+        customer.getAge();
+```
+
+하지만 출력할 컬럼이 많아지면 문자열 결합 코드도 복잡해집니다.
+
+또한 구분자나 컬럼 순서가 변경될 때마다 해당 코드를 수정해야 합니다.
+
+DelimitedLineAggregator를 사용하면 객체에서 값을 추출하는 과정과 문자열을 결합하는 과정을 분리할 수 있습니다.
+
+#### 2. 출력 형식의 변경을 쉽게 관리하기 위해
+
+예를 들어 처음에는 쉼표를 구분자로 사용한다고 가정하겠습니다.
+
+```java
+aggregator.setDelimiter(",");
+```
+
+출력 결과는 다음과 같습니다.
+
+```text
+1,홍길동,45
+```
+
+이후 외부 시스템에서 파이프 구분자를 요구한다면 다음과 같이 변경하면 됩니다.
+
+```java
+aggregator.setDelimiter("|");
+```
+
+결과는 다음과 같습니다.
+
+```text
+1|홍길동|45
+```
+
+객체의 조회 로직이나 파일 기록 로직을 변경할 필요가 없습니다.
+
+#### 3. 파일 컬럼의 순서를 명확하게 관리하기 위해
+
+외부 시스템에 전달하는 파일은 컬럼 순서가 중요한 경우가 많습니다.
+
+예를 들어 다음과 같은 규격을 사용한다고 가정하겠습니다.
+
+```text
+고객번호|고객이름|나이
+```
+
+이때 필드 순서가 달라지면 데이터를 읽는 시스템에서 잘못된 값으로 해석할 수 있습니다.
+
+DelimitedLineAggregator는 FieldExtractor를 이용하여 추출할 필드와 순서를 명시적으로 설정할 수 있습니다.
+
+```java
+.names(
+        "id",
+        "name",
+        "age"
+)
+```
+
+따라서 파일 출력 규격을 코드에서 명확하게 표현할 수 있습니다.
+
+---
+
+### DelimitedLineAggregator의 클래스 구조
+
+DelimitedLineAggregator의 내부 구조를 이해하려면 상위 클래스인 `ExtractorLineAggregator`를 살펴봐야 합니다.
+
+전체적인 상속 관계는 다음과 같습니다.
+
+```mermaid
+classDiagram
+    class LineAggregator {
+        <<interface>>
+        +aggregate(T item) String
+    }
+
+    class ExtractorLineAggregator {
+        -FieldExtractor fieldExtractor
+        +aggregate(T item) String
+        +doAggregate(Object[] fields) String
+    }
+
+    class DelimitedLineAggregator {
+        -String delimiter
+        +setDelimiter(String)
+        +doAggregate(Object[] fields) String
+    }
+
+    class FormatterLineAggregator {
+        -String format
+        +setFormat(String)
+        +doAggregate(Object[] fields) String
+    }
+
+    class FieldExtractor {
+        <<interface>>
+        +extract(T item) Object[]
+    }
+
+    class BeanWrapperFieldExtractor {
+        -String[] names
+        +setNames(String[])
+        +extract(T item) Object[]
+    }
+
+    LineAggregator <|.. ExtractorLineAggregator
+
+    ExtractorLineAggregator <|-- DelimitedLineAggregator
+    ExtractorLineAggregator <|-- FormatterLineAggregator
+
+    FieldExtractor <|.. BeanWrapperFieldExtractor
+
+    ExtractorLineAggregator --> FieldExtractor
+```
+
+여기서 핵심적인 클래스는 세 가지입니다.
+
+**첫 번째는 `ExtractorLineAggregator`입니다.**
+
+객체를 전달받아 FieldExtractor를 실행하고, 추출된 필드 배열을 문자열 변환 메서드에 전달합니다.
+
+**두 번째는 `DelimitedLineAggregator`입니다.**
+
+전달받은 필드 배열에 구분자를 적용하여 문자열로 변환합니다.
+
+**세 번째는 `BeanWrapperFieldExtractor`입니다.**
+
+Java 객체에서 지정한 프로퍼티의 값을 추출하여 Object 배열로 반환합니다.
+
+각각의 내부 동작을 살펴보겠습니다.
+
+---
+
+### ExtractorLineAggregator
+
+#### 기본 개념
+
+`ExtractorLineAggregator<T>`는 `LineAggregator<T>`의 공통 구현을 제공하는 추상 클래스입니다.
+
+DelimitedLineAggregator와 FormatterLineAggregator는 이 클래스를 상속합니다.
+
+핵심적인 역할은 다음과 같습니다.
+
+1. Item 객체를 전달받습니다.
+2. FieldExtractor를 호출합니다.
+3. 객체의 프로퍼티 값을 Object 배열로 추출합니다.
+4. 추출된 배열을 `doAggregate()`에 전달합니다.
+5. 반환된 문자열을 최종 결과로 반환합니다.
+
+개념적으로 단순화하면 다음과 같은 구조입니다.
+
+```java
+public abstract class ExtractorLineAggregator<T>
+        implements LineAggregator<T> {
+
+    private FieldExtractor<T> fieldExtractor;
+
+    @Override
+    public String aggregate(T item) {
+
+        Object[] fields =
+                fieldExtractor.extract(item);
+
+        return doAggregate(fields);
+    }
+
+    protected abstract String doAggregate(
+            Object[] fields
+    );
+}
+```
+
+이 코드는 핵심 동작을 이해하기 위해 단순화한 형태입니다.
+
+여기서 중요한 메서드는 두 가지입니다.
+
+#### aggregate()
+
+```java
+public String aggregate(T item)
+```
+
+Java 객체를 입력받습니다.
+
+예를 들어 Customer 객체가 전달됩니다.
+
+```text
+Customer {
+    id = 1,
+    name = "홍길동",
+    age = 45
+}
+```
+
+이후 FieldExtractor를 통해 객체의 필드를 추출합니다.
+
+```java
+Object[] fields =
+        fieldExtractor.extract(item);
+```
+
+추출된 배열은 다음과 같습니다.
+
+```java
+Object[] fields = {
+        1L,
+        "홍길동",
+        45
+};
+```
+
+마지막으로 `doAggregate()`를 호출합니다.
+
+```java
+return doAggregate(fields);
+```
+
+#### doAggregate()
+
+`doAggregate()`는 필드 배열을 실제 문자열로 변환하는 메서드입니다.
+
+```java
+protected abstract String doAggregate(
+        Object[] fields
+);
+```
+
+이 메서드의 구현은 하위 클래스가 담당합니다.
+
+DelimitedLineAggregator에서는 구분자를 적용합니다.
+
+FormatterLineAggregator에서는 포맷 문자열을 적용합니다.
+
+즉, **ExtractorLineAggregator는 객체의 필드를 추출하는 공통 흐름을 담당하고, 하위 클래스는 실제 문자열 변환 방식을 결정합니다.**
+
+---
+
+### DelimitedLineAggregator의 내부 동작
+
+DelimitedLineAggregator는 ExtractorLineAggregator를 상속합니다.
+
+따라서 객체의 필드를 추출하는 공통 기능을 사용할 수 있습니다.
+
+하지만 최종 문자열을 생성할 때는 구분자를 적용합니다.
+
+예를 들어 다음과 같은 필드 배열이 있다고 가정하겠습니다.
+
+```java
+Object[] fields = {
+        1L,
+        "홍길동",
+        45
+};
+```
+
+구분자를 쉼표로 지정합니다.
+
+```java
+aggregator.setDelimiter(",");
+```
+
+이후 다음 메서드가 실행됩니다.
+
+```java
+doAggregate(fields);
+```
+
+DelimitedLineAggregator는 배열의 각 값을 문자열로 변환한 뒤 구분자로 연결합니다.
+
+개념적으로 다음과 같습니다.
+
+```java
+String result = Arrays.stream(fields)
+        .map(String::valueOf)
+        .collect(Collectors.joining(","));
+```
+
+위 코드는 구분자 결합 동작을 설명하기 위한 단순화된 예시입니다. 실제 구현에는 구분자 및 따옴표 관련 처리가 포함될 수 있습니다.
+
+최종 반환값은 다음과 같습니다.
+
+```text
+1,홍길동,45
+```
+
+구분자를 백슬래시로 변경한다면 다음과 같이 설정합니다.
+
+```java
+aggregator.setDelimiter("\\");
+```
+
+Java에서는 백슬래시가 이스케이프 문자이므로 실제 백슬래시 한 개를 표현하려면 문자열에 `\\`를 작성해야 합니다.
+
+최종 결과는 다음과 같습니다.
+
+```text
+1\홍길동\45
+```
+
+---
+
+### BeanWrapperFieldExtractor
+
+#### 기본 개념
+
+`BeanWrapperFieldExtractor<T>`는 Java 객체의 프로퍼티 값을 추출하여 Object 배열로 반환하는 구현체입니다.
+
+FieldExtractor 인터페이스는 다음과 같은 메서드를 제공합니다.
+
+```java
+public interface FieldExtractor<T> {
+
+    Object[] extract(T item);
+}
+```
+
+BeanWrapperFieldExtractor는 Spring의 BeanWrapper 기능을 이용하여 객체의 프로퍼티 값을 읽습니다.
+
+예를 들어 다음과 같은 Customer 객체가 있다고 가정하겠습니다.
+
+```java
+Customer customer = new Customer(
+        1L,
+        "홍길동",
+        45
+);
+```
+
+BeanWrapperFieldExtractor에 다음 프로퍼티 이름을 지정합니다.
+
+```java
+BeanWrapperFieldExtractor<Customer> extractor =
+        new BeanWrapperFieldExtractor<>();
+
+extractor.setNames(
+        new String[]{
+                "id",
+                "name",
+                "age"
+        }
+);
+
+extractor.afterPropertiesSet();
+```
+
+여기서 중요한 것은 `setNames()`입니다.
+
+```java
+extractor.setNames(
+        new String[]{
+                "id",
+                "name",
+                "age"
+        }
+);
+```
+
+이 설정은 객체에서 어떤 프로퍼티를 어떤 순서로 읽어올지 결정합니다.
+
+실제 추출 과정에서는 Spring의 BeanWrapper를 통해 프로퍼티 값을 읽습니다.
+
+개념적으로 다음과 같습니다.
+
+```java
+Object[] values = {
+        customer.getId(),
+        customer.getName(),
+        customer.getAge()
+};
+```
+
+반환된 값은 다음과 같습니다.
+
+```text
+Object[]
+
+[0] = 1
+[1] = 홍길동
+[2] = 45
+```
+
+#### names()의 순서가 중요한 이유
+
+다음과 같이 설정했다고 가정하겠습니다.
+
+```java
+.names(
+        "age",
+        "name",
+        "id"
+)
+```
+
+이 경우 필드 추출 순서는 다음과 같습니다.
+
+```text
+45
+홍길동
+1
+```
+
+따라서 구분자 방식으로 변환하면 다음 문자열이 생성됩니다.
+
+```text
+45,홍길동,1
+```
+
+반면 다음과 같이 설정하면
+
+```java
+.names(
+        "id",
+        "name",
+        "age"
+)
+```
+
+출력 결과는 다음과 같습니다.
+
+```text
+1,홍길동,45
+```
+
+즉, **names()에 지정한 프로퍼티 이름의 순서가 실제 파일의 컬럼 순서를 결정합니다.**
+
+또한 BeanWrapperFieldExtractor는 일반적인 JavaBean 프로퍼티 접근 방식을 사용하므로, 해당 프로퍼티를 읽을 수 있는 Getter가 필요합니다.
+
+---
+
+### FieldExtractor와 LineAggregator의 역할 구분
+
+두 구성 요소는 서로 다른 작업을 수행합니다.
+
+| 구분 | FieldExtractor | LineAggregator |
+|---|---|---|
+| 입력 | Java 객체 | Java 객체 또는 추출된 필드 배열 |
+| 주요 역할 | 프로퍼티 값 추출 | 문자열 생성 |
+| 핵심 메서드 | extract() | aggregate() |
+| 반환값 | Object[] | String |
+| 대표 구현체 | BeanWrapperFieldExtractor | DelimitedLineAggregator |
+| 처리 예시 | Customer → `[1, 홍길동, 45]` | 배열 → `1,홍길동,45` |
+
+실제 내부 흐름은 다음과 같습니다.
+
+```mermaid
+sequenceDiagram
+    participant Writer as FlatFileItemWriter
+    participant Aggregator as DelimitedLineAggregator
+    participant Extractor as BeanWrapperFieldExtractor
+
+    Writer->>Aggregator: aggregate(Customer)
+
+    Aggregator->>Extractor: extract(Customer)
+
+    Extractor->>Extractor: id 프로퍼티 조회
+
+    Extractor->>Extractor: name 프로퍼티 조회
+
+    Extractor->>Extractor: age 프로퍼티 조회
+
+    Extractor-->>Aggregator: Object[] 반환
+
+    Aggregator->>Aggregator: doAggregate(fields)
+
+    Aggregator->>Aggregator: 구분자 적용
+
+    Aggregator-->>Writer: "1,홍길동,45"
+```
+
+이 과정을 정확하게 이해하면 FlatFileItemWriter의 데이터 변환 구조를 쉽게 파악할 수 있습니다.
+
+---
+
+### FormatterLineAggregator와의 차이
+
+구분자 방식과 고정 길이 방식은 객체에서 필드를 추출한다는 점에서는 같습니다.
+
+하지만 문자열을 만드는 방식이 다릅니다.
+
+#### DelimitedLineAggregator
+
+```java
+aggregator.setDelimiter(",");
+```
+
+결과는 다음과 같습니다.
+
+```text
+1,홍길동,45
+```
+
+#### FormatterLineAggregator
+
+```java
+aggregator.setFormat(
+        "%05d%-10s%03d"
+);
+```
+
+필드 타입과 포맷이 일치하는 경우 다음과 같이 정해진 형식의 문자열을 생성할 수 있습니다.
+
+```text
+00001홍길동       045
+```
+
+두 구현체를 비교하면 다음과 같습니다.
+
+| 구분 | DelimitedLineAggregator | FormatterLineAggregator |
+|---|---|---|
+| 문자열 생성 | 구분자로 필드 결합 | 포맷을 이용하여 필드 결합 |
+| 주요 설정 | delimiter | format |
+| 필드 추출 | FieldExtractor | FieldExtractor |
+| 대표 파일 | CSV, TSV | 고정 길이 TXT |
+| 필드 길이 | 값에 따라 달라짐 | 포맷에 따라 제어 |
+| 주요 활용 | 일반적인 데이터 교환 | 고정 길이 인터페이스 |
+
+FormatterLineAggregator에서도 FieldExtractor를 사용하는 방식은 동일합니다.
+
+다만 `doAggregate()`에서 구분자를 적용하는 대신 지정된 포맷을 적용합니다.
+
+---
+
+### 예제: FlatFileItemWriter로 구분자 기반 파일 생성하기
+
+이제 실제 Spring Batch Job을 구성하겠습니다.
+
+이번에는 `ListItemReader`를 통해 Customer 객체를 읽고, `FlatFileItemWriter`로 텍스트 파일을 생성하겠습니다.
+
+#### 구현 요구사항
+
+- Customer 객체 3개를 생성합니다.
+- ListItemReader를 이용하여 Customer 객체를 읽습니다.
+- Chunk Size를 10으로 설정합니다.
+- FlatFileItemWriter를 이용하여 파일을 생성합니다.
+- DelimitedLineAggregator를 사용합니다.
+- 구분자는 백슬래시(`\`)를 사용합니다.
+- 출력 컬럼은 id, name, age 순서로 지정합니다.
+- 파일은 `build/output/customer.txt`에 생성합니다.
+
+예제는 Spring Boot 4.x와 Spring Batch 6.x의 패키지 구조를 기준으로 작성합니다.
+
+---
+
+### 1. 프로젝트 구조
+
+프로젝트는 다음과 같이 구성하겠습니다.
+
+```text
+src
+ └── main
+     ├── java
+     │   └── com/example/batch
+     │       ├── BatchApplication.java
+     │       ├── Customer.java
+     │       └── FlatFileWriterConfig.java
+     │
+     └── resources
+         └── application.properties
+
+build
+ └── output
+     └── customer.txt
+```
+
+출력 파일은 `src/main/resources`가 아니라 `build/output` 아래에 생성합니다.
+
+`src/main/resources`는 일반적으로 애플리케이션의 입력 리소스를 보관하는 디렉터리입니다.
+
+또한 애플리케이션을 JAR로 패키징하면 Classpath 내부 파일을 일반적인 파일처럼 수정하기 어렵습니다.
+
+따라서 운영 환경에서는 별도의 출력 디렉터리를 사용하는 것이 좋습니다.
+
+---
+
+### 2. Gradle 의존성 설정
+
+Spring Batch와 Spring Boot를 사용하기 위한 의존성을 추가합니다.
+
+```gradle
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-batch-jdbc'
+
+    runtimeOnly 'com.h2database:h2'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}
+```
+
+각 의존성의 역할은 다음과 같습니다.
+
+| 의존성 | 역할 |
+|---|---|
+| spring-boot-starter-batch-jdbc | Spring Batch 및 JDBC 기반 JobRepository |
+| h2 | 배치 실행 메타데이터 저장 |
+| spring-boot-starter-test | 테스트 환경 구성 |
+
+이번 예제에서는 Customer 데이터를 데이터베이스에서 조회하지 않습니다.
+
+하지만 Spring Batch의 JobRepository 메타데이터를 저장하기 위해 H2를 사용합니다.
+
+---
+
+### 3. Customer 클래스 생성
+
+Customer 클래스를 생성하겠습니다.
+
+```java
+package com.example.batch;
+
+public class Customer {
+
+    private Long id;
+
+    private String name;
+
+    private Integer age;
+
+    public Customer() {
+    }
+
+    public Customer(
+            Long id,
+            String name,
+            Integer age
+    ) {
+        this.id = id;
+        this.name = name;
+        this.age = age;
+    }
+
+    public Long getId() {
+        return id;
+    }
+
+    public void setId(Long id) {
+        this.id = id;
+    }
+
+    public String getName() {
+        return name;
+    }
+
+    public void setName(String name) {
+        this.name = name;
+    }
+
+    public Integer getAge() {
+        return age;
+    }
+
+    public void setAge(Integer age) {
+        this.age = age;
+    }
+
+    @Override
+    public String toString() {
+        return "Customer{" +
+                "id=" + id +
+                ", name='" + name + '\'' +
+                ", age=" + age +
+                '}';
+    }
+}
+```
+
+이번 예제에서 사용하는 필드는 다음과 같습니다.
+
+| 필드 | 타입 |
+|---|---|
+| id | Long |
+| name | String |
+| age | Integer |
+
+BeanWrapperFieldExtractor가 프로퍼티 값을 읽을 수 있도록 Getter를 제공합니다.
+
+---
+
+### 4. ListItemReader 생성
+
+이번에는 데이터베이스나 파일에서 데이터를 읽지 않고 메모리에 생성한 Customer 객체를 사용하겠습니다.
+
+Spring Batch의 `ListItemReader`는 List에 포함된 객체를 하나씩 반환합니다.
+
+다음과 같이 Reader를 생성합니다.
+
+```java
+@Bean
+@StepScope
+public ListItemReader<Customer> customerReader() {
+
+    List<Customer> customers = List.of(
+            new Customer(1L, "홍길동", 45),
+            new Customer(2L, "김철수", 32),
+            new Customer(3L, "이영희", 28)
+    );
+
+    return new ListItemReader<>(customers);
+}
+```
+
+여기서 생성한 Customer 객체는 세 개입니다.
+
+```text
+Customer 1
+
+id = 1
+name = 홍길동
+age = 45
+
+
+Customer 2
+
+id = 2
+name = 김철수
+age = 32
+
+
+Customer 3
+
+id = 3
+name = 이영희
+age = 28
+```
+
+ListItemReader의 read()를 호출하면 다음과 같이 동작합니다.
+
+```text
+read() → Customer 1
+
+read() → Customer 2
+
+read() → Customer 3
+
+read() → null
+```
+
+마지막에는 null을 반환하여 입력 데이터가 종료되었음을 알립니다.
+
+이번 예제에서는 Step 실행마다 새로운 Reader를 생성하도록 `@StepScope`를 적용했습니다.
+
+다만 ListItemReader 자체는 ExecutionContext 기반의 재시작 상태를 제공하지 않으므로, 실제 재시작 가능한 배치를 구성할 때는 이 점을 별도로 고려해야 합니다.
+
+---
+
+### 5. FlatFileItemWriter 생성
+
+이제 핵심인 FlatFileItemWriter를 생성하겠습니다.
+
+```java
+@Bean
+public FlatFileItemWriter<Customer> customerWriter()
+        throws IOException {
+
+    Files.createDirectories(
+            Path.of("build/output")
+    );
+
+    return new FlatFileItemWriterBuilder<Customer>()
+            .name("customerFlatFileWriter")
+            .resource(
+                    new FileSystemResource(
+                            "build/output/customer.txt"
+                    )
+            )
+            .encoding("UTF-8")
+            .shouldDeleteIfExists(true)
+            .delimited()
+            .delimiter("\\")
+            .names(
+                    "id",
+                    "name",
+                    "age"
+            )
+            .build();
+}
+```
+
+여기서 중요한 설정은 다음과 같습니다.
+
+#### name()
+
+```java
+.name("customerFlatFileWriter")
+```
+
+Writer의 이름을 지정합니다.
+
+이 이름은 ExecutionContext의 상태 관리에도 사용됩니다.
+
+#### resource()
+
+```java
+.resource(
+        new FileSystemResource(
+                "build/output/customer.txt"
+        )
+)
+```
+
+출력 파일의 위치를 지정합니다.
+
+이번 예제에서는 프로젝트의 `build/output` 디렉터리에 `customer.txt`를 생성합니다.
+
+#### delimited()
+
+```java
+.delimited()
+```
+
+구분자 기반의 문자열 변환 방식을 선택합니다.
+
+이 설정을 사용하면 Builder는 내부적으로 DelimitedLineAggregator를 구성합니다.
+
+#### delimiter()
+
+```java
+.delimiter("\\")
+```
+
+구분자를 백슬래시로 지정합니다.
+
+Java 문자열에서는 백슬래시를 이스케이프해야 하므로 `"\\"`로 작성합니다.
+
+실제로 파일에 기록되는 구분자는 백슬래시 한 개입니다.
+
+#### names()
+
+```java
+.names(
+        "id",
+        "name",
+        "age"
+)
+```
+
+Customer 객체에서 추출할 프로퍼티 이름을 지정합니다.
+
+이 값들은 내부적으로 BeanWrapperFieldExtractor에서 사용됩니다.
+
+따라서 Customer의 필드 값은 다음 순서로 추출됩니다.
+
+```text
+id
+name
+age
+```
+
+이후 DelimitedLineAggregator에서 구분자를 적용합니다.
+
+---
+
+### 6. Builder가 내부적으로 생성하는 객체
+
+앞에서 다음과 같이 설정했습니다.
+
+```java
+.delimited()
+.delimiter("\\")
+.names(
+        "id",
+        "name",
+        "age"
+)
+```
+
+개발자는 세 가지 API만 호출했지만 내부적으로는 다음 구성이 필요합니다.
+
+```text
+FlatFileItemWriter
+        │
+        ▼
+DelimitedLineAggregator
+        │
+        ▼
+BeanWrapperFieldExtractor
+```
+
+이를 직접 생성한다면 다음과 같은 코드가 됩니다.
+
+```java
+BeanWrapperFieldExtractor<Customer> extractor =
+        new BeanWrapperFieldExtractor<>();
+
+extractor.setNames(
+        new String[]{
+                "id",
+                "name",
+                "age"
+        }
+);
+
+extractor.afterPropertiesSet();
+
+DelimitedLineAggregator<Customer> aggregator =
+        new DelimitedLineAggregator<>();
+
+aggregator.setDelimiter("\\");
+
+aggregator.setFieldExtractor(extractor);
+```
+
+그리고 FlatFileItemWriter에 전달합니다.
+
+```java
+return new FlatFileItemWriterBuilder<Customer>()
+        .name("customerFlatFileWriter")
+        .resource(
+                new FileSystemResource(
+                        "build/output/customer.txt"
+                )
+        )
+        .lineAggregator(aggregator)
+        .build();
+```
+
+즉, Builder의 `delimited()` 방식은 내부 구성 객체를 더 간결하게 생성하기 위한 기능입니다.
+
+두 방식은 다음과 같이 비교할 수 있습니다.
+
+| 구분 | Builder의 delimited() | 직접 객체 생성 |
+|---|---|---|
+| BeanWrapperFieldExtractor | 내부 생성 | 직접 생성 |
+| DelimitedLineAggregator | 내부 생성 | 직접 생성 |
+| 프로퍼티 설정 | names() | setNames() |
+| 구분자 설정 | delimiter() | setDelimiter() |
+| 설정 코드 | 간결함 | 상대적으로 많음 |
+| 커스터마이징 | Builder API 범위 | 직접 세밀한 설정 가능 |
+
+간단한 구분자 기반 파일 생성이라면 Builder API를 사용하는 것이 편리합니다.
+
+반면 필드별 변환 규칙이 복잡하거나 커스텀 FieldExtractor를 사용해야 한다면 직접 LineAggregator를 생성하는 방법이 유용합니다.
+
+---
+
+### 7. Job과 Step 구성
+
+이제 ListItemReader와 FlatFileItemWriter를 연결하겠습니다.
+
+전체 설정 코드는 다음과 같습니다.
+
+```java
+package com.example.batch;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+import org.springframework.batch.core.configuration.annotation.StepScope;
+import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.builder.JobBuilder;
+import org.springframework.batch.core.repository.JobRepository;
+import org.springframework.batch.core.step.Step;
+import org.springframework.batch.core.step.builder.StepBuilder;
+
+import org.springframework.batch.infrastructure.item.file.FlatFileItemWriter;
+import org.springframework.batch.infrastructure.item.file.builder.FlatFileItemWriterBuilder;
+import org.springframework.batch.infrastructure.item.support.ListItemReader;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.transaction.PlatformTransactionManager;
+
+@Configuration
+public class FlatFileWriterConfig {
+
+    @Bean
+    public Job customerFileJob(
+            JobRepository jobRepository,
+            Step customerFileStep
+    ) {
+
+        return new JobBuilder(
+                "customerFileJob",
+                jobRepository
+        )
+                .start(customerFileStep)
+                .build();
+    }
+
+    @Bean
+    public Step customerFileStep(
+            JobRepository jobRepository,
+            PlatformTransactionManager transactionManager,
+            ListItemReader<Customer> customerReader,
+            FlatFileItemWriter<Customer> customerWriter
+    ) {
+
+        return new StepBuilder(
+                "customerFileStep",
+                jobRepository
+        )
+                .<Customer, Customer>chunk(10)
+                .transactionManager(transactionManager)
+                .reader(customerReader)
+                .writer(customerWriter)
+                .build();
+    }
+
+    @Bean
+    @StepScope
+    public ListItemReader<Customer> customerReader() {
+
+        List<Customer> customers = List.of(
+                new Customer(1L, "홍길동", 45),
+                new Customer(2L, "김철수", 32),
+                new Customer(3L, "이영희", 28)
+        );
+
+        return new ListItemReader<>(customers);
+    }
+
+    @Bean
+    public FlatFileItemWriter<Customer> customerWriter()
+            throws IOException {
+
+        Files.createDirectories(
+                Path.of("build/output")
+        );
+
+        return new FlatFileItemWriterBuilder<Customer>()
+                .name("customerFlatFileWriter")
+                .resource(
+                        new FileSystemResource(
+                                "build/output/customer.txt"
+                        )
+                )
+                .encoding("UTF-8")
+                .shouldDeleteIfExists(true)
+                .delimited()
+                .delimiter("\\")
+                .names(
+                        "id",
+                        "name",
+                        "age"
+                )
+                .build();
+    }
+}
+```
+
+이번 예제의 Chunk Size는 10입니다.
+
+```java
+.<Customer, Customer>chunk(10)
+```
+
+하지만 실제 Customer 객체는 3개뿐입니다.
+
+따라서 Spring Batch는 다음 세 개의 객체를 읽습니다.
+
+```text
+Customer 1
+Customer 2
+Customer 3
+```
+
+이후 Reader가 null을 반환합니다.
+
+읽은 객체가 Chunk Size보다 적더라도 마지막 Chunk는 정상적으로 Writer에 전달됩니다.
+
+따라서 다음과 같은 형태로 처리됩니다.
+
+```text
+Chunk<Customer>
+
+[Customer 1, Customer 2, Customer 3]
+
+        │
+        ▼
+
+FlatFileItemWriter.write()
+```
+
+---
+
+### 8. Spring Boot 설정
+
+`application.properties` 파일을 생성합니다.
+
+```properties
+spring.application.name=spring-batch-flat-file-writer
+
+spring.datasource.url=jdbc:h2:mem:batchdb
+spring.datasource.driver-class-name=org.h2.Driver
+spring.datasource.username=sa
+spring.datasource.password=
+
+spring.batch.jdbc.initialize-schema=always
+spring.batch.job.enabled=true
+```
+
+이번 예제에서는 H2를 Spring Batch의 실행 메타데이터 저장소로 사용합니다.
+
+실제 Customer 데이터는 ListItemReader가 제공하므로 별도의 Customer 테이블이 필요하지 않습니다.
+
+#### 실행 클래스
+
+```java
+package com.example.batch;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BatchApplication {
+
+    public static void main(String[] args) {
+
+        SpringApplication.run(
+                BatchApplication.class,
+                args
+        );
+    }
+}
+```
+
+#### 실행 명령어
+
+```bash
+./gradlew bootRun
+```
+
+이 명령은 Spring Boot 애플리케이션을 실행합니다.
+
+Spring Boot가 구성한 Batch Job이 시작되면 ListItemReader에서 Customer 객체를 읽고 FlatFileItemWriter에서 파일을 생성합니다.
+
+---
+
+### 9. 실행 결과
+
+정상적으로 Job이 완료되면 다음 파일이 생성됩니다.
+
+```text
+build/output/customer.txt
+```
+
+생성된 파일의 내용은 다음과 같습니다.
+
+```text
+1\홍길동\45
+2\김철수\32
+3\이영희\28
+```
+
+Customer 객체 세 개가 각각 하나의 문자열로 변환되어 파일에 기록되었습니다.
+
+여기서 중요한 점은 각 Item이 하나의 라인으로 변환되었다는 것입니다.
+
+| Customer | FieldExtractor 결과 | LineAggregator 결과 |
+|---|---|---|
+| Customer 1 | `[1, 홍길동, 45]` | `1\홍길동\45` |
+| Customer 2 | `[2, 김철수, 32]` | `2\김철수\32` |
+| Customer 3 | `[3, 이영희, 28]` | `3\이영희\28` |
+
+각각의 데이터가 다음 순서로 처리된 것입니다.
+
+```mermaid
+flowchart TD
+    A["ListItemReader"] --> B["Customer 1"]
+    A --> C["Customer 2"]
+    A --> D["Customer 3"]
+
+    B --> E["Chunk<Customer>"]
+    C --> E
+    D --> E
+
+    E --> F["FlatFileItemWriter"]
+
+    F --> G["BeanWrapperFieldExtractor"]
+
+    G --> H["Object 배열"]
+
+    H --> I["DelimitedLineAggregator"]
+
+    I --> J["구분자 적용"]
+
+    J --> K["customer.txt"]
+```
+
+#### 파일 내용 확인
+
+다음 명령으로 파일 내용을 확인할 수 있습니다.
+
+```bash
+cat build/output/customer.txt
+```
+
+예상 출력은 다음과 같습니다.
+
+```text
+1\홍길동\45
+2\김철수\32
+3\이영희\28
+```
+
+파일의 줄 수를 확인할 수도 있습니다.
+
+```bash
+wc -l build/output/customer.txt
+```
+
+일반적인 Unix 환경에서 파일이 각 데이터 행의 끝에 줄바꿈을 포함한다면 다음과 같은 결과가 나옵니다.
+
+```text
+3 build/output/customer.txt
+```
+
+총 세 개의 데이터가 정상적으로 기록되었음을 확인할 수 있습니다.
+
+---
+
+### FlatFileItemWriter의 내부 실행 과정
+
+이제 실제로 파일이 기록되는 내부 처리 과정을 자세히 살펴보겠습니다.
+
+Spring Batch는 Chunk에 포함된 데이터를 FlatFileItemWriter에 전달합니다.
+
+```java
+writer.write(chunk);
+```
+
+이번 예제에서 Chunk에는 다음 객체가 포함되어 있습니다.
+
+```text
+Chunk<Customer>
+
+Customer 1
+Customer 2
+Customer 3
+```
+
+FlatFileItemWriter는 각 Customer 객체를 순차적으로 처리합니다.
+
+#### 1. LineAggregator 호출
+
+첫 번째 Customer를 LineAggregator에 전달합니다.
+
+```java
+String line =
+        lineAggregator.aggregate(customer);
+```
+
+여기서 LineAggregator는 DelimitedLineAggregator입니다.
+
+#### 2. ExtractorLineAggregator 실행
+
+DelimitedLineAggregator는 ExtractorLineAggregator를 상속하므로 `aggregate()`에서 필드 추출 작업이 수행됩니다.
+
+```java
+Object[] fields =
+        fieldExtractor.extract(customer);
+```
+
+#### 3. BeanWrapperFieldExtractor 실행
+
+BeanWrapperFieldExtractor는 names 설정에 따라 객체의 프로퍼티를 읽습니다.
+
+```text
+names = ["id", "name", "age"]
+```
+
+첫 번째 Customer에 대해 다음 값을 추출합니다.
+
+```text
+id   = 1
+name = 홍길동
+age  = 45
+```
+
+결과는 Object 배열입니다.
+
+```java
+Object[] fields = {
+        1L,
+        "홍길동",
+        45
+};
+```
+
+#### 4. DelimitedLineAggregator 실행
+
+추출된 배열이 DelimitedLineAggregator의 `doAggregate()`에 전달됩니다.
+
+```java
+doAggregate(fields);
+```
+
+이후 설정한 구분자를 적용합니다.
+
+```java
+delimiter = "\\";
+```
+
+최종 문자열은 다음과 같습니다.
+
+```text
+1\홍길동\45
+```
+
+#### 5. FlatFileItemWriter에 반환
+
+DelimitedLineAggregator는 완성된 문자열을 반환합니다.
+
+```java
+return line;
+```
+
+FlatFileItemWriter는 이 문자열을 파일 출력 내용에 추가합니다.
+
+이러한 과정이 두 번째, 세 번째 Customer에도 반복됩니다.
+
+#### 6. 파일 기록
+
+최종적으로 다음 문자열들이 파일에 기록됩니다.
+
+```text
+1\홍길동\45
+2\김철수\32
+3\이영희\28
+```
+
+이 과정에서 중요한 점은 **LineAggregator가 파일에 직접 기록하는 것은 아니라는 사실**입니다.
+
+LineAggregator는 문자열을 생성하는 역할을 담당합니다.
+
+실제 파일 기록은 FlatFileItemWriter가 수행합니다.
+
+---
+
+### append()를 이용한 기존 파일에 데이터 추가
+
+FlatFileItemWriter는 기존 파일에 새로운 내용을 이어서 기록할 수 있습니다.
+
+이 기능을 설정하는 API가 `append()`입니다.
+
+기본값은 false입니다.
+
+#### append(false)
+
+```java
+.append(false)
+```
+
+새로운 실행에서 기존 파일의 내용을 이어 쓰지 않도록 설정합니다.
+
+일반적으로 `shouldDeleteIfExists(true)`와 함께 사용하면 기존 파일을 삭제하고 새로 생성합니다.
+
+예를 들어 기존 파일에 다음 데이터가 존재한다고 가정하겠습니다.
+
+```text
+1\홍길동\45
+2\김철수\32
+3\이영희\28
+```
+
+동일한 데이터를 다시 기록하더라도 기존 파일이 삭제된 뒤 다시 생성되므로 파일 내용은 동일하게 유지됩니다.
+
+#### append(true)
+
+```java
+.append(true)
+```
+
+기존 파일이 존재한다면 해당 파일의 마지막 위치에 새로운 내용을 추가합니다.
+
+예를 들어 기존 파일은 다음과 같습니다.
+
+```text
+1\홍길동\45
+2\김철수\32
+3\이영희\28
+```
+
+이 상태에서 새로운 Job 실행이 다음 세 개의 Item을 기록한다고 가정하겠습니다.
+
+```text
+1\홍길동\45
+2\김철수\32
+3\이영희\28
+```
+
+append가 true라면 최종 결과는 다음과 같이 될 수 있습니다.
+
+```text
+1\홍길동\45
+2\김철수\32
+3\이영희\28
+1\홍길동\45
+2\김철수\32
+3\이영희\28
+```
+
+기존 내용을 유지하면서 새로운 데이터가 추가되었기 때문입니다.
+
+#### append(true) 설정 예제
+
+```java
+return new FlatFileItemWriterBuilder<Customer>()
+        .name("customerFlatFileWriter")
+        .resource(
+                new FileSystemResource(
+                        "build/output/customer.txt"
+                )
+        )
+        .encoding("UTF-8")
+        .append(true)
+        .delimited()
+        .delimiter("\\")
+        .names(
+                "id",
+                "name",
+                "age"
+        )
+        .build();
+```
+
+여기서 주의할 점이 있습니다.
+
+**append(true)는 기존 파일에 데이터를 추가하는 기능이지, Spring Batch의 재시작 기능을 의미하지 않습니다.**
+
+이 차이는 실무에서 중요합니다.
+
+또한 JDBC JobRepository를 사용하는 환경에서 같은 Job Parameters로 이미 성공한 Job을 다시 실행하려 하면 JobInstance 완료 상태 때문에 재실행이 거부될 수 있습니다.
+
+따라서 append 동작을 비교하려면 별도의 JobInstance를 생성하거나 독립적인 Writer 실행을 통해 확인해야 합니다.
+
+---
+
+### shouldDeleteIfEmpty()를 이용한 빈 파일 삭제
+
+FlatFileItemWriter는 기록할 데이터가 없는 경우 생성된 파일을 삭제하도록 설정할 수 있습니다.
+
+이 기능을 제공하는 API가 `shouldDeleteIfEmpty()`입니다.
+
+기본값은 false입니다.
+
+#### shouldDeleteIfEmpty(false)
+
+```java
+.shouldDeleteIfEmpty(false)
+```
+
+이 설정에서는 데이터가 없더라도 생성된 빈 출력 파일을 유지할 수 있습니다.
+
+#### shouldDeleteIfEmpty(true)
+
+```java
+.shouldDeleteIfEmpty(true)
+```
+
+실제 데이터 행이 기록되지 않았다면 Writer가 종료될 때 출력 파일을 삭제하도록 설정합니다.
+
+예를 들어 다음과 같은 Reader가 있다고 가정하겠습니다.
+
+```java
+@Bean
+@StepScope
+public ListItemReader<Customer> customerReader() {
+
+    return new ListItemReader<>(
+            List.of()
+    );
+}
+```
+
+List에 Customer 객체가 존재하지 않습니다.
+
+따라서 read() 호출 결과는 다음과 같습니다.
+
+```text
+read() → null
+```
+
+Spring Batch는 더 이상 읽을 데이터가 없다고 판단합니다.
+
+이 경우 FlatFileItemWriter의 write()가 호출되지 않을 수 있습니다.
+
+하지만 Writer는 일반적인 Step 생명주기에 따라 초기화되고 종료됩니다.
+
+`shouldDeleteIfEmpty(true)`를 설정하면 종료 시점에 실제 데이터 행이 기록되지 않았는지 확인하여 빈 파일을 삭제할 수 있습니다.
+
+#### 설정 예제
+
+```java
+return new FlatFileItemWriterBuilder<Customer>()
+        .name("customerFlatFileWriter")
+        .resource(
+                new FileSystemResource(
+                        "build/output/customer.txt"
+                )
+        )
+        .shouldDeleteIfExists(true)
+        .shouldDeleteIfEmpty(true)
+        .delimited()
+        .delimiter("\\")
+        .names(
+                "id",
+                "name",
+                "age"
+        )
+        .build();
+```
+
+이 설정에서 새로운 실행이 시작되면 기존 파일은 삭제되고 새 출력 파일이 준비될 수 있습니다.
+
+그런데 Reader에서 아무 데이터도 반환하지 않으면 실제 데이터 행이 기록되지 않습니다.
+
+따라서 Writer가 종료될 때 파일이 삭제됩니다.
+
+#### 처리 흐름
+
+```mermaid
+flowchart TD
+    A["Step 시작"] --> B["FlatFileItemWriter.open()"]
+
+    B --> C["출력 파일 준비"]
+
+    C --> D["ItemReader.read()"]
+
+    D --> E{"읽을 데이터 존재?"}
+
+    E -->|"예"| F["FlatFileItemWriter.write()"]
+
+    F --> G["파일에 데이터 기록"]
+
+    E -->|"아니요"| H["Step 종료"]
+
+    G --> H
+
+    H --> I["FlatFileItemWriter.close()"]
+
+    I --> J{"실제 데이터 행이 없는가?"}
+
+    J -->|"예"| K["파일 삭제"]
+
+    J -->|"아니요"| L["파일 유지"]
+```
+
+이 기능은 실제 데이터가 있을 때만 외부 전달 파일을 생성해야 하는 시스템에서 유용합니다.
+
+예를 들어 정산 대상이 없는 날에는 빈 정산 파일을 생성하지 않도록 처리할 수 있습니다.
+
+---
+
+### shouldDeleteIfExists()와 shouldDeleteIfEmpty()의 차이
+
+두 API는 이름이 비슷하지만 역할이 다릅니다.
+
+| API | 실행 시점 | 역할 |
+|---|---|---|
+| shouldDeleteIfExists() | 주로 Writer 초기화 시점 | 기존 출력 파일 삭제 여부 |
+| shouldDeleteIfEmpty() | Writer 종료 시점 | 실제 데이터 행이 없는 파일 삭제 여부 |
+
+예를 들어 다음과 같이 설정할 수 있습니다.
+
+```java
+.shouldDeleteIfExists(true)
+.shouldDeleteIfEmpty(true)
+```
+
+이 설정은 다음 의미를 가집니다.
+
+1. 새로운 실행에서 기존 파일이 있다면 삭제합니다.
+2. 새로운 출력 파일을 준비합니다.
+3. 데이터를 파일에 기록합니다.
+4. 실제 데이터 행이 없었다면 종료 시 파일을 삭제합니다.
+5. 데이터가 정상적으로 기록되었다면 파일을 유지합니다.
+
+다만 **Job 재시작 시에는 기존 출력 상태를 복원하는 동작이 적용되므로 일반적인 신규 실행과 동일하게 파일을 삭제한다고 이해해서는 안 됩니다.**
+
+---
+
+### FlatFileItemWriter와 ExecutionContext
+
+FlatFileItemWriter는 ItemStream 기능을 제공합니다.
+
+따라서 다음과 같은 생명주기를 가집니다.
+
+```text
+open()
+   │
+   ▼
+write()
+   │
+   ▼
+update()
+   │
+   ▼
+close()
+```
+
+각 메서드의 역할은 다음과 같습니다.
+
+| 메서드 | 역할 |
+|---|---|
+| open() | 출력 파일 초기화 및 재시작 상태 복원 |
+| write() | Chunk에 포함된 데이터를 파일에 기록 |
+| update() | 현재 파일 출력 상태 저장 |
+| close() | 출력 리소스 정리 |
+
+여기서 중요한 점은 FlatFileItemWriter가 ExecutionContext를 통해 마지막으로 정상 처리한 출력 상태를 관리할 수 있다는 것입니다.
+
+예를 들어 다음과 같은 상황을 생각해 보겠습니다.
+
+```text
+Chunk 1
+
+Customer 1 ~ 10
+
+COMMIT
+```
+
+첫 번째 Chunk가 정상적으로 완료되었습니다.
+
+다음 Chunk를 처리하다가 오류가 발생합니다.
+
+```text
+Chunk 2
+
+Customer 11 ~ 20
+
+ERROR
+```
+
+이 경우 Spring Batch는 마지막으로 정상 커밋된 상태를 기준으로 재시작할 수 있습니다.
+
+FlatFileItemWriter 역시 저장된 출력 상태를 이용하여 파일 위치를 복원합니다.
+
+단순하게 파일 마지막에 다시 쓰는 것이 아니라 체크포인트에 저장된 출력 위치를 고려합니다.
+
+다만 이번 예제에서 사용한 ListItemReader는 자체적인 재시작 상태를 저장하지 않습니다.
+
+따라서 실제 운영에서 안정적인 재시작을 구현하려면 Reader와 Writer 양쪽의 상태 복원 전략을 함께 고려해야 합니다.
+
+---
+
+### DelimitedLineAggregator의 데이터 변환 테스트
+
+이번에는 전체 Batch Job을 실행하지 않고 DelimitedLineAggregator만 테스트하겠습니다.
+
+이를 통해 객체에서 필드가 추출되고 최종 문자열이 생성되는 과정을 검증할 수 있습니다.
+
+#### 테스트 코드
+
+```java
+package com.example.batch;
+
+import org.junit.jupiter.api.Test;
+
+import org.springframework.batch.infrastructure.item.file.transform.BeanWrapperFieldExtractor;
+import org.springframework.batch.infrastructure.item.file.transform.DelimitedLineAggregator;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class DelimitedLineAggregatorTest {
+
+    @Test
+    void Customer_객체를_구분자_문자열로_변환한다()
+            throws Exception {
+
+        Customer customer = new Customer(
+                1L,
+                "홍길동",
+                45
+        );
+
+        BeanWrapperFieldExtractor<Customer> extractor =
+                new BeanWrapperFieldExtractor<>();
+
+        extractor.setNames(
+                new String[]{
+                        "id",
+                        "name",
+                        "age"
+                }
+        );
+
+        extractor.afterPropertiesSet();
+
+        DelimitedLineAggregator<Customer> aggregator =
+                new DelimitedLineAggregator<>();
+
+        aggregator.setDelimiter("\\");
+
+        aggregator.setFieldExtractor(extractor);
+
+        String result =
+                aggregator.aggregate(customer);
+
+        assertEquals(
+                "1\\홍길동\\45",
+                result
+        );
+    }
+}
+```
+
+테스트에서는 다음 작업을 수행합니다.
+
+첫 번째로 Customer 객체를 생성합니다.
+
+```java
+Customer customer = new Customer(
+        1L,
+        "홍길동",
+        45
+);
+```
+
+두 번째로 BeanWrapperFieldExtractor를 생성하여 프로퍼티 이름을 지정합니다.
+
+```java
+extractor.setNames(
+        new String[]{
+                "id",
+                "name",
+                "age"
+        }
+);
+```
+
+세 번째로 DelimitedLineAggregator를 생성합니다.
+
+```java
+DelimitedLineAggregator<Customer> aggregator =
+        new DelimitedLineAggregator<>();
+```
+
+네 번째로 구분자를 설정합니다.
+
+```java
+aggregator.setDelimiter("\\");
+```
+
+다섯 번째로 FieldExtractor를 연결합니다.
+
+```java
+aggregator.setFieldExtractor(extractor);
+```
+
+마지막으로 Customer 객체를 문자열로 변환합니다.
+
+```java
+String result =
+        aggregator.aggregate(customer);
+```
+
+최종 결과는 다음과 같습니다.
+
+```text
+1\홍길동\45
+```
+
+이 테스트를 통해 BeanWrapperFieldExtractor와 DelimitedLineAggregator의 역할을 각각 확인할 수 있습니다.
+
+---
+
+### 실무에서의 활용
+
+#### 1. 객체의 프로퍼티 이름과 names() 설정을 일치시켜야 한다
+
+BeanWrapperFieldExtractor는 names()에 지정된 프로퍼티 이름을 기준으로 값을 추출합니다.
+
+따라서 Customer 클래스에 존재하지 않는 프로퍼티를 지정하면 오류가 발생할 수 있습니다.
+
+예를 들어 다음 설정은 잘못된 예입니다.
+
+```java
+.names(
+        "id",
+        "username",
+        "age"
+)
+```
+
+Customer 클래스에는 `username`이 아니라 `name` 프로퍼티가 존재하기 때문입니다.
+
+따라서 다음과 같이 정확한 이름을 지정해야 합니다.
+
+```java
+.names(
+        "id",
+        "name",
+        "age"
+)
+```
+
+또한 Getter를 통해 값을 읽을 수 있어야 합니다.
+
+#### 2. 컬럼 순서를 명시적으로 관리해야 한다
+
+파일을 외부 시스템과 주고받는 경우 컬럼 순서는 중요한 인터페이스 규격입니다.
+
+예를 들어 다음 형식으로 파일을 전달해야 한다고 가정하겠습니다.
+
+```text
+고객번호|고객이름|나이
+```
+
+그런데 names()의 순서를 다음과 같이 변경했다면
+
+```java
+.names(
+        "name",
+        "id",
+        "age"
+)
+```
+
+출력 결과는 다음과 같이 달라집니다.
+
+```text
+홍길동|1|45
+```
+
+외부 시스템이 첫 번째 값을 고객번호로 해석한다면 잘못된 데이터 처리가 발생할 수 있습니다.
+
+따라서 컬럼 순서는 테스트를 통해 검증하는 것이 좋습니다.
+
+#### 3. 구분자와 실제 데이터의 충돌을 고려해야 한다
+
+DelimitedLineAggregator는 필드 사이에 지정한 구분자를 삽입합니다.
+
+하지만 실제 데이터에 동일한 구분자가 포함될 수 있습니다.
+
+예를 들어 다음 이름을 생각해 보겠습니다.
+
+```text
+홍길동|김철수
+```
+
+구분자가 파이프인 경우 단순 결합 결과는 다음과 같을 수 있습니다.
+
+```text
+1|홍길동|김철수|45
+```
+
+원래는 세 개의 컬럼이지만 구분자가 데이터 안에 포함되어 있으므로 네 개의 컬럼처럼 해석될 수 있습니다.
+
+따라서 외부 시스템에서 요구하는 Quote 또는 Escape 규칙을 확인해야 합니다.
+
+복잡한 CSV 규격이 필요하다면 해당 규격을 정확하게 처리할 수 있는 문자열 변환 전략을 사용해야 합니다.
+
+#### 4. Null 값의 표현 규칙을 정의해야 한다
+
+Customer 객체의 age 값이 null이라고 가정하겠습니다.
+
+```java
+new Customer(
+        1L,
+        "홍길동",
+        null
+);
+```
+
+이 경우 어떤 문자열로 기록해야 할지 정책이 필요합니다.
+
+가능한 형식은 다음과 같습니다.
+
+```text
+1,홍길동,
+```
+
+또는 다음과 같습니다.
+
+```text
+1,홍길동,NULL
+```
+
+어떤 형식을 사용해야 하는지는 파일을 읽는 시스템의 요구사항에 따라 달라집니다.
+
+따라서 Null을 빈 문자열로 처리할지, 특정 문자열로 표현할지 명확한 정책을 정의하는 것이 좋습니다.
+
+#### 5. 데이터 타입별 문자열 변환을 검증해야 한다
+
+이번 예제에서는 Long, String, Integer 타입을 사용했습니다.
+
+하지만 실제 서비스에서는 다음과 같은 데이터 타입을 사용할 수 있습니다.
+
+- LocalDate
+- LocalDateTime
+- BigDecimal
+- Boolean
+- Enum
+
+이러한 값들은 문자열로 변환할 때 출력 형식에 주의해야 합니다.
+
+예를 들어 LocalDate는 기본적으로 다음과 같이 표현될 수 있습니다.
+
+```text
+2026-12-10
+```
+
+하지만 외부 시스템이 다음 형식을 요구할 수도 있습니다.
+
+```text
+20261210
+```
+
+이러한 경우에는 ItemProcessor에서 출력 전용 DTO로 변환하거나 커스텀 FieldExtractor를 사용하는 방법이 적합합니다.
+
+#### 6. append(true)는 중복 데이터 발생 가능성을 고려해야 한다
+
+append(true)는 기존 파일에 데이터를 추가하는 기능입니다.
+
+따라서 동일한 데이터를 여러 번 기록하면 파일에 중복된 행이 생성될 수 있습니다.
+
+특히 Job이 실패한 뒤 다시 실행되는 상황에서는 기존 파일의 상태를 반드시 고려해야 합니다.
+
+**append는 파일 추가 기능이고, 재시작은 체크포인트를 이용한 복원 기능입니다.**
+
+두 개념을 구분하여 설계해야 합니다.
+
+#### 7. shouldDeleteIfEmpty(true)는 빈 결과 파일을 방지하는 데 유용하다
+
+정산이나 통계 파일은 실제 데이터가 존재할 때만 생성해야 하는 경우가 있습니다.
+
+예를 들어 특정 날짜에 정산 대상이 없다면 외부 시스템으로 빈 정산 파일을 전달할 필요가 없을 수 있습니다.
+
+이러한 경우 다음 설정을 사용할 수 있습니다.
+
+```java
+.shouldDeleteIfEmpty(true)
+```
+
+다만 Header나 Footer만 존재하는 파일도 실제 데이터 행이 없다면 삭제될 수 있으므로 파일 생성 정책을 함께 고려해야 합니다.
+
+#### 8. 출력 파일은 애플리케이션 실행 환경과 분리하는 것이 좋다
+
+개발 환경에서는 다음 경로에 파일을 생성할 수 있습니다.
+
+```text
+build/output/customer.txt
+```
+
+하지만 운영 환경에서는 별도의 출력 디렉터리를 사용하는 것이 좋습니다.
+
+예를 들어 다음과 같습니다.
+
+```text
+/var/batch/output/customer.txt
+```
+
+이러한 방식은 애플리케이션 배포와 출력 파일을 분리할 수 있다는 장점이 있습니다.
+
+또한 파일 권한이나 디스크 사용량 등을 관리하기 쉽습니다.
+
+#### 9. Job 실행마다 출력 파일명을 구분하는 방법을 고려해야 한다
+
+여러 Job이 동시에 실행되면서 같은 파일에 기록하면 충돌이 발생할 수 있습니다.
+
+예를 들어 두 Job이 모두 다음 파일을 사용한다고 가정하겠습니다.
+
+```text
+customer.txt
+```
+
+한쪽 Job이 파일을 삭제하거나 다시 생성하면 다른 Job의 데이터가 손상될 수 있습니다.
+
+따라서 실행일이나 Job Parameters를 이용하여 파일명을 구분하는 것이 좋습니다.
+
+```text
+customer_20261210_001.txt
+customer_20261210_002.txt
+```
+
+이러한 구조는 파일 덮어쓰기와 동시 실행 문제를 줄이는 데 도움이 됩니다.
+
+#### 10. 파일 생성과 외부 전송을 분리해야 한다
+
+FlatFileItemWriter가 파일을 기록하는 중에 외부 시스템에서 해당 파일을 읽으면 일부 데이터만 전달될 수 있습니다.
+
+따라서 실무에서는 다음과 같은 구조를 고려할 수 있습니다.
+
+```text
+임시 파일 생성
+       │
+       ▼
+데이터 기록
+       │
+       ▼
+파일 내용 검증
+       │
+       ▼
+Job 성공 확인
+       │
+       ▼
+최종 파일명으로 변경
+       │
+       ▼
+외부 시스템 전달
+```
+
+이렇게 하면 파일이 완전히 생성된 이후에 외부 시스템에서 읽을 수 있도록 제어할 수 있습니다.
+
+---
+
+### 전체 구조
+
+지금까지 살펴본 DelimitedLineAggregator의 전체 처리 과정을 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Job"] --> B["Step"]
+
+    B --> C["ListItemReader"]
+
+    C --> D["Customer 객체"]
+
+    D --> E["Chunk<Customer>"]
+
+    E --> F["FlatFileItemWriter"]
+
+    F --> G["DelimitedLineAggregator"]
+
+    G --> H["ExtractorLineAggregator.aggregate()"]
+
+    H --> I["BeanWrapperFieldExtractor"]
+
+    I --> J["extract(Customer)"]
+
+    J --> K["Object[]"]
+
+    K --> L["DelimitedLineAggregator.doAggregate()"]
+
+    L --> M["구분자 적용"]
+
+    M --> N["String 반환"]
+
+    N --> O["FlatFileItemWriter 파일 기록"]
+
+    O --> P["customer.txt"]
+```
+
+구성 요소별 역할은 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| ListItemReader | List에서 Customer 객체를 하나씩 반환 |
+| FlatFileItemWriter | Chunk의 객체를 파일에 기록 |
+| ExtractorLineAggregator | 객체 필드 추출과 문자열 변환 흐름 관리 |
+| BeanWrapperFieldExtractor | 지정된 프로퍼티 값 추출 |
+| Object[] | 추출된 필드 값 저장 |
+| DelimitedLineAggregator | 구분자 기반 문자열 생성 |
+| Resource | 출력 파일 위치 지정 |
+| append | 기존 파일에 이어 쓰기 |
+| shouldDeleteIfExists | 기존 파일 삭제 여부 |
+| shouldDeleteIfEmpty | 데이터가 없는 출력 파일 삭제 여부 |
+| ExecutionContext | 파일 출력 상태 및 재시작 관리 |
+
+핵심은 객체에서 값을 추출하는 과정과 문자열을 생성하는 과정이 분리되어 있다는 점입니다.
+
+BeanWrapperFieldExtractor는 Customer의 필드를 Object 배열로 변환합니다.
+
+DelimitedLineAggregator는 추출된 배열에 구분자를 적용하여 하나의 문자열을 생성합니다.
+
+FlatFileItemWriter는 최종 문자열을 지정된 파일에 기록합니다.
+
+---
+
+### 정리
+
+Spring Batch의 `DelimitedLineAggregator`는 Java 객체의 필드 값을 구분자로 연결하여 하나의 문자열로 변환하는 LineAggregator 구현체입니다.
+
+DelimitedLineAggregator는 ExtractorLineAggregator를 상속하며, 객체의 필드를 추출하는 공통 흐름을 활용합니다.
+
+ExtractorLineAggregator는 FieldExtractor를 호출하여 객체의 프로퍼티 값을 Object 배열로 추출합니다.
+
+이후 DelimitedLineAggregator의 doAggregate()가 호출되어 해당 배열을 구분자 기반 문자열로 변환합니다.
+
+예를 들어 다음과 같은 Customer 객체가 있다면
+
+```text
+Customer {
+    id = 1,
+    name = "홍길동",
+    age = 45
+}
+```
+
+BeanWrapperFieldExtractor는 다음 배열을 반환합니다.
+
+```text
+[1, 홍길동, 45]
+```
+
+DelimitedLineAggregator는 해당 배열에 구분자를 적용합니다.
+
+```text
+1\홍길동\45
+```
+
+최종적으로 FlatFileItemWriter가 이 문자열을 파일에 기록합니다.
+
+Spring Batch에서는 FlatFileItemWriterBuilder의 delimited(), delimiter(), names() API를 제공하므로 개발자가 FieldExtractor와 LineAggregator를 직접 생성하지 않아도 됩니다.
+
+또한 append()를 이용하여 기존 파일에 내용을 추가할 수 있으며, shouldDeleteIfEmpty()를 통해 기록할 데이터가 없는 경우 파일을 삭제하도록 설정할 수 있습니다.
+
+하지만 실제 운영 환경에서는 컬럼 순서, 구분자 충돌, 데이터 타입 변환, Null 표현 방식, 파일 덮어쓰기와 재시작 정책까지 함께 고려해야 합니다.
+
+특히 append(true)를 사용하는 경우 동일한 데이터가 중복 기록되지 않도록 주의해야 합니다.
+
+따라서 안정적인 구분자 기반 파일 처리를 구현하려면 **FieldExtractor와 LineAggregator의 역할을 이해하고, 출력 파일의 형식과 생명주기를 명확하게 관리하는 것이 중요합니다.**
+
+#### 한 줄 요약
+
+**DelimitedLineAggregator는 BeanWrapperFieldExtractor를 통해 Java 객체의 필드 값을 Object 배열로 추출하고, 지정된 구분자로 연결하여 하나의 문자열로 반환하는 Spring Batch의 LineAggregator 구현체이며, FlatFileItemWriter와 결합하여 CSV·TSV 등의 구분자 기반 파일을 생성하는 데 사용됩니다.**
+
+## FlatFileItemWriter - format
+
+
+### Spring Batch FormatterLineAggregator의 개념과 고정 길이 파일 생성 방법
+
+Spring Batch의 `FlatFileItemWriter`는 Java 객체를 텍스트 파일로 변환하여 저장하는 ItemWriter 구현체입니다.
+
+FlatFileItemWriter는 객체를 문자열로 변환하기 위해 `LineAggregator` 인터페이스를 사용합니다.
+
+대표적으로 다음과 같은 구현체를 제공합니다.
+
+| 구현체 | 역할 | 출력 예시 |
+|---|---|---|
+| PassThroughLineAggregator | 객체의 문자열 표현을 그대로 반환 | `hello` |
+| DelimitedLineAggregator | 필드 사이에 구분자를 삽입 | `1,홍길동,45` |
+| FormatterLineAggregator | 지정한 포맷에 따라 필드의 너비와 정렬 방식 적용 | `00001홍길동    045` |
+
+앞서 살펴본 `DelimitedLineAggregator`는 객체의 필드 값을 쉼표나 파이프 같은 구분자로 연결했습니다.
+
+예를 들어 다음과 같은 Customer 객체가 있다고 가정하겠습니다.
+
+```java
+Customer customer = new Customer(
+        1L,
+        "홍길동",
+        45
+);
+```
+
+구분자로 쉼표를 사용하면 다음과 같은 문자열이 생성됩니다.
+
+```text
+1,홍길동,45
+```
+
+반면 `FormatterLineAggregator`는 구분자를 사용하지 않고 각 필드의 너비를 지정하여 문자열을 생성합니다.
+
+예를 들어 다음 포맷을 사용한다고 가정하겠습니다.
+
+```java
+"%2d%-15s%-2d"
+```
+
+각 필드의 너비는 다음과 같습니다.
+
+| 필드 | 포맷 | 너비 |
+|---|---|---:|
+| id | `%2d` | 최소 2자 |
+| name | `%-15s` | 최소 15자 |
+| age | `%-2d` | 최소 2자 |
+
+이 포맷에 Customer 객체를 적용하면 다음과 같이 문자열을 만들 수 있습니다.
+
+```text
+ 1홍길동            45
+```
+
+여기서 첫 번째 숫자 앞에는 공백이 하나 존재하며, 이름 뒤에는 12개의 공백이 존재합니다.
+
+각 필드는 별도의 구분자를 사용하지 않고 지정한 너비와 정렬 방식에 따라 배치됩니다.
+
+이러한 방식은 외부 시스템에서 각 필드의 위치와 길이를 기준으로 데이터를 읽는 경우 유용합니다.
+
+이번에는 FormatterLineAggregator의 내부 구조와 포맷 문법을 살펴보고, 실제 Spring Batch Job을 통해 고정 길이 형식의 텍스트 파일을 생성해 보겠습니다.
+
+---
+
+### 개념
+
+#### FormatterLineAggregator란?
+
+`FormatterLineAggregator<T>`는 Java 객체에서 추출한 필드 값을 지정된 포맷 문자열에 따라 하나의 문자열로 변환하는 `LineAggregator` 구현체입니다.
+
+Java의 `Formatter` 기능을 활용하며, 다음과 같은 요소를 설정할 수 있습니다.
+
+- 필드의 출력 타입
+- 최소 출력 너비
+- 왼쪽 또는 오른쪽 정렬
+- 공백 또는 0으로 채우기
+- 숫자의 소수점 자리
+- 문자열의 최대 출력 길이
+- 전체 문자열의 최소 및 최대 길이
+
+예를 들어 다음과 같은 객체가 있다고 가정하겠습니다.
+
+```java
+Customer customer = new Customer(
+        1L,
+        "홍길동",
+        45
+);
+```
+
+객체의 필드는 다음과 같습니다.
+
+```text
+Customer
+
+id   = 1
+name = 홍길동
+age  = 45
+```
+
+FormatterLineAggregator는 먼저 객체의 필드 값을 배열로 추출합니다.
+
+```java
+Object[] fields = {
+        1L,
+        "홍길동",
+        45
+};
+```
+
+이후 포맷을 적용하여 하나의 문자열로 변환합니다.
+
+```java
+String format = "%2d%-15s%-2d";
+```
+
+전체적인 처리 과정은 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Customer 객체"] --> B["FieldExtractor"]
+
+    B --> C["Object 배열"]
+
+    C --> D["FormatterLineAggregator"]
+
+    D --> E["Java Formatter"]
+
+    E --> F["포맷에 따라 필드 정렬"]
+
+    F --> G["String 반환"]
+
+    G --> H["FlatFileItemWriter"]
+
+    H --> I["텍스트 파일 생성"]
+```
+
+여기서 중요한 점은 FormatterLineAggregator가 객체의 필드를 직접 읽는 것이 아니라 FieldExtractor를 이용한다는 사실입니다.
+
+FieldExtractor는 객체에서 값을 추출하고, FormatterLineAggregator는 추출된 값에 포맷을 적용합니다.
+
+---
+
+### 왜 FormatterLineAggregator를 사용하는가?
+
+#### 1. 구분자 없이 데이터의 위치를 구별하기 위해
+
+구분자 기반 파일에서는 각 필드 사이에 구분자를 삽입합니다.
+
+```text
+1,홍길동,45
+```
+
+이러한 파일은 쉼표를 기준으로 문자열을 분리하면 각 필드의 값을 얻을 수 있습니다.
+
+반면 고정 길이 형식에서는 구분자가 필요하지 않습니다.
+
+각 필드가 차지하는 위치가 정해져 있기 때문입니다.
+
+예를 들어 다음과 같은 파일 규격을 정의했다고 가정하겠습니다.
+
+| 필드 | 시작 위치 | 끝 위치 | 길이 |
+|---|---:|---:|---:|
+| id | 1 | 2 | 2 |
+| name | 3 | 17 | 15 |
+| age | 18 | 19 | 2 |
+
+이 규격에 따라 문자열을 생성하면 각 위치를 기준으로 데이터를 분리할 수 있습니다.
+
+```text
+ 1홍길동            45
+```
+
+다만 이 위치는 Java 문자열의 문자 단위를 기준으로 설명한 것입니다.
+
+외부 시스템에서 바이트 단위로 필드 위치를 해석한다면 문자 인코딩을 추가로 고려해야 합니다.
+
+#### 2. 기존 시스템의 파일 인터페이스 규격을 맞추기 위해
+
+일부 외부 시스템은 CSV보다 고정 길이 형식의 텍스트 파일을 요구합니다.
+
+예를 들어 다음과 같은 규격이 존재할 수 있습니다.
+
+| 필드 | 타입 | 길이 | 정렬 | 채움 문자 |
+|---|---|---:|---|---|
+| 고객 ID | 숫자 | 5 | 오른쪽 | 0 |
+| 고객 이름 | 문자열 | 20 | 왼쪽 | 공백 |
+| 고객 나이 | 숫자 | 3 | 오른쪽 | 0 |
+
+이러한 규격은 포맷 문자열로 표현할 수 있습니다.
+
+```java
+"%05d%-20s%03d"
+```
+
+각 필드는 다음과 같이 출력됩니다.
+
+```text
+00001홍길동                 045
+```
+
+이처럼 FormatterLineAggregator를 이용하면 특정 파일 인터페이스 규격에 맞춰 객체를 문자열로 변환할 수 있습니다.
+
+#### 3. 파일 출력 규칙과 데이터 조회 로직을 분리하기 위해
+
+FlatFileItemWriter는 ItemWriter로서 파일 기록을 담당합니다.
+
+하지만 출력 문자열의 형식은 LineAggregator에 위임합니다.
+
+```text
+ItemReader
+    │
+    ▼
+Customer 객체
+    │
+    ▼
+FlatFileItemWriter
+    │
+    ▼
+FormatterLineAggregator
+    │
+    ▼
+포맷 적용
+    │
+    ▼
+출력 파일
+```
+
+따라서 파일의 포맷을 변경하더라도 ItemReader나 ItemProcessor의 코드를 변경할 필요가 없습니다.
+
+이러한 구조는 출력 형식이 자주 변경되는 파일 연동 시스템에서 유용합니다.
+
+---
+
+### 주요 특징
+
+#### FormatterLineAggregator의 클래스 구조
+
+FormatterLineAggregator는 `ExtractorLineAggregator`를 상속합니다.
+
+ExtractorLineAggregator는 객체의 필드를 추출하고 문자열 변환 기능을 호출하는 공통 구조를 제공합니다.
+
+전체적인 클래스 관계는 다음과 같습니다.
+
+```mermaid
+classDiagram
+    class LineAggregator {
+        <<interface>>
+        +aggregate(T item) String
+    }
+
+    class ExtractorLineAggregator {
+        -FieldExtractor fieldExtractor
+        +aggregate(T item) String
+        +doAggregate(Object[] fields) String
+    }
+
+    class DelimitedLineAggregator {
+        -String delimiter
+        +doAggregate(Object[] fields) String
+    }
+
+    class FormatterLineAggregator {
+        -String format
+        -int minimumLength
+        -int maximumLength
+        -Locale locale
+        +doAggregate(Object[] fields) String
+    }
+
+    class FieldExtractor {
+        <<interface>>
+        +extract(T item) Object[]
+    }
+
+    class BeanWrapperFieldExtractor {
+        -String[] names
+        +extract(T item) Object[]
+    }
+
+    LineAggregator <|.. ExtractorLineAggregator
+
+    ExtractorLineAggregator <|-- DelimitedLineAggregator
+    ExtractorLineAggregator <|-- FormatterLineAggregator
+
+    FieldExtractor <|.. BeanWrapperFieldExtractor
+
+    ExtractorLineAggregator --> FieldExtractor
+```
+
+DelimitedLineAggregator와 FormatterLineAggregator는 같은 상위 클래스를 사용합니다.
+
+따라서 객체의 필드를 추출하는 과정은 동일합니다.
+
+차이가 발생하는 부분은 `doAggregate()`입니다.
+
+DelimitedLineAggregator는 구분자를 적용합니다.
+
+FormatterLineAggregator는 포맷 문자열을 적용합니다.
+
+---
+
+### ExtractorLineAggregator의 역할
+
+`ExtractorLineAggregator`는 FieldExtractor와 실제 문자열 변환 구현체를 연결합니다.
+
+핵심 동작을 단순화하면 다음과 같습니다.
+
+```java
+public abstract class ExtractorLineAggregator<T>
+        implements LineAggregator<T> {
+
+    private FieldExtractor<T> fieldExtractor;
+
+    @Override
+    public String aggregate(T item) {
+
+        Object[] fields =
+                fieldExtractor.extract(item);
+
+        return doAggregate(fields);
+    }
+
+    protected abstract String doAggregate(
+            Object[] fields
+    );
+}
+```
+
+실제 내부 구조를 이해하기 위한 코드입니다.
+
+여기서 가장 중요한 부분은 다음 두 가지입니다.
+
+```java
+Object[] fields =
+        fieldExtractor.extract(item);
+```
+
+객체에서 필드 값을 추출합니다.
+
+그리고 다음 메서드를 호출합니다.
+
+```java
+return doAggregate(fields);
+```
+
+이 메서드는 하위 클래스에서 구현합니다.
+
+FormatterLineAggregator에서는 Java Formatter를 이용하여 문자열을 생성합니다.
+
+개념적으로 다음과 같습니다.
+
+```java
+@Override
+protected String doAggregate(Object[] fields) {
+
+    return String.format(
+            format,
+            fields
+    );
+}
+```
+
+실제 구현에서는 Locale 설정 및 최소·최대 길이 검증도 수행합니다.
+
+---
+
+### BeanWrapperFieldExtractor의 역할
+
+BeanWrapperFieldExtractor는 객체의 프로퍼티를 읽어 Object 배열로 반환합니다.
+
+예를 들어 Customer 클래스가 다음과 같다고 가정하겠습니다.
+
+```java
+public class Customer {
+
+    private Long id;
+
+    private String name;
+
+    private Integer age;
+
+    public Long getId() {
+        return id;
+    }
+
+    public String getName() {
+        return name;
+    }
+
+    public Integer getAge() {
+        return age;
+    }
+}
+```
+
+FieldExtractor에 다음 프로퍼티를 지정합니다.
+
+```java
+BeanWrapperFieldExtractor<Customer> extractor =
+        new BeanWrapperFieldExtractor<>();
+
+extractor.setNames(
+        new String[]{
+                "id",
+                "name",
+                "age"
+        }
+);
+
+extractor.afterPropertiesSet();
+```
+
+이제 Customer 객체가 전달되면 해당 프로퍼티의 값을 추출합니다.
+
+```java
+Object[] fields =
+        extractor.extract(customer);
+```
+
+반환 결과는 다음과 같습니다.
+
+```text
+Object[]
+
+[0] = 1
+[1] = 홍길동
+[2] = 45
+```
+
+이 배열이 FormatterLineAggregator에 전달됩니다.
+
+따라서 `names()`로 지정한 필드의 순서와 `format()`에 지정한 포맷의 순서가 정확하게 일치해야 합니다.
+
+---
+
+### Java Formatter의 포맷 문법
+
+FormatterLineAggregator를 사용하려면 Java Formatter의 기본 문법을 이해해야 합니다.
+
+포맷 문자열은 일반적으로 다음 구조를 가집니다.
+
+```text
+%[flags][width][.precision]conversion
+```
+
+각 요소의 역할은 다음과 같습니다.
+
+| 구성 요소 | 설명 | 예시 |
+|---|---|---|
+| `%` | 포맷 지정 시작 | `%d` |
+| flags | 정렬이나 채움 방식 | `-`, `0` |
+| width | 최소 출력 너비 | `15` |
+| precision | 문자열 최대 길이 또는 숫자 정밀도 | `.10` |
+| conversion | 출력 타입 | `s`, `d`, `f` |
+
+대표적인 포맷 문법을 살펴보겠습니다.
+
+| 포맷 | 의미 | 예시 |
+|---|---|---|
+| `%s` | 문자열 출력 | `홍길동` |
+| `%d` | 정수 출력 | `45` |
+| `%f` | 실수 출력 | `45.000000` |
+| `%2d` | 최소 2칸, 오른쪽 정렬 | ` 1` |
+| `%-2d` | 최소 2칸, 왼쪽 정렬 | `1 ` |
+| `%05d` | 최소 5칸, 0으로 채움 | `00001` |
+| `%15s` | 최소 15칸, 오른쪽 정렬 | 이름 앞에 공백 |
+| `%-15s` | 최소 15칸, 왼쪽 정렬 | 이름 뒤에 공백 |
+| `%-15.14s` | 문자열을 최대 14자로 제한하고 최소 15칸 확보 | 최대 14자 + 공백 |
+| `%.2f` | 소수점 아래 2자리 | `45.12` |
+
+여기서 중요한 것은 **width가 고정된 최대 길이가 아니라 최소 너비라는 점**입니다.
+
+예를 들어 `%2d`를 사용했더라도 실제 숫자가 123이라면 숫자가 잘리는 것이 아닙니다.
+
+```java
+String.format("%2d", 123);
+```
+
+결과는 다음과 같습니다.
+
+```text
+123
+```
+
+숫자가 2자보다 길기 때문에 그대로 출력됩니다.
+
+따라서 엄격한 고정 길이 파일을 생성해야 한다면 포맷 설정뿐 아니라 데이터 길이 검증도 필요합니다.
+
+---
+
+### %2d의 동작
+
+다음 포맷을 살펴보겠습니다.
+
+```java
+"%2d"
+```
+
+`%d`는 정수를 문자열로 변환합니다.
+
+`2`는 최소 출력 너비를 의미합니다.
+
+기본적으로 오른쪽 정렬을 적용합니다.
+
+```java
+String result = String.format(
+        "%2d",
+        1
+);
+```
+
+결과는 다음과 같습니다.
+
+```text
+ 1
+```
+
+문자열의 앞에 공백 하나가 추가되었습니다.
+
+다른 값을 적용하면 다음과 같습니다.
+
+| 값 | 결과 | 길이 |
+|---:|---|---:|
+| 1 | `" 1"` | 2 |
+| 12 | `"12"` | 2 |
+| 123 | `"123"` | 3 |
+
+따라서 `%2d`는 항상 2자를 만드는 포맷이 아닙니다.
+
+2자보다 짧은 경우에만 공백을 추가합니다.
+
+---
+
+### %-15s의 동작
+
+다음 포맷을 살펴보겠습니다.
+
+```java
+"%-15s"
+```
+
+각 요소의 의미는 다음과 같습니다.
+
+| 요소 | 의미 |
+|---|---|
+| `%` | 포맷 시작 |
+| `-` | 왼쪽 정렬 |
+| `15` | 최소 15자 |
+| `s` | 문자열 |
+
+예를 들어 다음 문자열을 전달하겠습니다.
+
+```java
+String result = String.format(
+        "%-15s",
+        "홍길동"
+);
+```
+
+홍길동은 Java 문자열 기준으로 3자입니다.
+
+따라서 나머지 12자에 공백이 추가됩니다.
+
+결과는 다음과 같습니다.
+
+```text
+홍길동            
+```
+
+공백이 보이지 않을 수 있으므로 다음과 같이 출력하면 구분하기 쉽습니다.
+
+```java
+System.out.println(
+        "[" + result + "]"
+);
+```
+
+출력 결과는 다음과 같습니다.
+
+```text
+[홍길동            ]
+```
+
+왼쪽 정렬이기 때문에 이름 뒤에 공백이 추가되었습니다.
+
+반대로 `%15s`를 사용하면 오른쪽 정렬이 적용되어 이름 앞에 공백이 추가됩니다.
+
+---
+
+### %-2d의 동작
+
+다음 포맷을 살펴보겠습니다.
+
+```java
+"%-2d"
+```
+
+이 포맷은 정수를 최소 2칸으로 출력하고 왼쪽 정렬합니다.
+
+```java
+String result = String.format(
+        "%-2d",
+        7
+);
+```
+
+결과는 다음과 같습니다.
+
+```text
+7 
+```
+
+숫자 뒤에 공백이 하나 추가되었습니다.
+
+45처럼 이미 2자리인 숫자는 다음과 같이 출력됩니다.
+
+```text
+45
+```
+
+이러한 차이는 고정 길이 파일의 마지막 필드에서 중요합니다.
+
+마지막 필드 뒤에 공백이 존재하면 단순히 파일 내용을 화면에서 확인할 때는 차이를 발견하기 어려울 수 있습니다.
+
+따라서 실제 문자열 길이를 검증하는 것이 좋습니다.
+
+---
+
+### 포맷 문자열 전체 분석
+
+이번 예제에서는 다음 포맷을 사용하겠습니다.
+
+```java
+"%2d%-15s%-2d"
+```
+
+각 필드의 규칙은 다음과 같습니다.
+
+| 순서 | 필드 | 포맷 | 설명 |
+|---:|---|---|---|
+| 1 | id | `%2d` | 최소 2칸, 오른쪽 정렬 |
+| 2 | name | `%-15s` | 최소 15칸, 왼쪽 정렬 |
+| 3 | age | `%-2d` | 최소 2칸, 왼쪽 정렬 |
+
+Customer 객체가 다음과 같다고 가정하겠습니다.
+
+```java
+Customer customer = new Customer(
+        1L,
+        "홍길동",
+        45
+);
+```
+
+각 필드의 변환 결과는 다음과 같습니다.
+
+```text
+id
+" 1"
+
+name
+"홍길동            "
+
+age
+"45"
+```
+
+최종적으로 세 문자열을 연결합니다.
+
+```text
+ 1홍길동            45
+```
+
+최소 너비의 합은 다음과 같습니다.
+
+```text
+id   = 2
+name = 15
+age  = 2
+
+합계 = 19
+```
+
+따라서 각 필드의 실제 값이 지정된 너비를 초과하지 않는다면 전체 문자열의 길이는 19자가 됩니다.
+
+---
+
+### 이름 필드의 너비를 14자에서 15자로 변경하는 이유
+
+처음에는 다음과 같이 설정할 수도 있습니다.
+
+```java
+"%2d%-14s%-2d"
+```
+
+이 경우 이름 필드에 최소 14칸이 할당됩니다.
+
+그런데 이름이 정확히 14자라면 이름 바로 뒤에 나이가 붙게 됩니다.
+
+예를 들어 이름 필드와 나이 필드 사이에 항상 최소 한 칸의 공백이 있어야 한다면 14칸만 확보하는 것으로는 충분하지 않습니다.
+
+이때 다음과 같이 변경할 수 있습니다.
+
+```java
+"%2d%-15s%-2d"
+```
+
+이름이 최대 14자라는 전제가 있다면 이름 뒤에 최소 한 칸의 공백이 남게 됩니다.
+
+하지만 이름이 15자 이상이라면 공백이 반드시 생성되는 것은 아닙니다.
+
+따라서 **이름 필드와 나이 필드 사이에 공백이 반드시 존재해야 한다면 이름의 최대 길이를 검증하거나 포맷 문자열에 명시적인 공백을 포함해야 합니다.**
+
+예를 들어 다음처럼 작성할 수도 있습니다.
+
+```java
+"%2d%-14s %-2d"
+```
+
+이 포맷은 이름 필드와 나이 필드 사이에 공백 문자 하나를 명시적으로 삽입합니다.
+
+다만 외부 시스템이 구분자 없이 정해진 위치만을 기준으로 데이터를 읽는 경우에는 이러한 공백도 파일 규격의 일부가 됩니다.
+
+따라서 단순히 보기 좋게 만드는 것이 아니라 파일 인터페이스 규격을 기준으로 결정해야 합니다.
+
+---
+
+### 예제
+
+이번에는 Spring Batch Job을 구성하여 Customer 객체를 고정 길이 형식의 파일로 저장하겠습니다.
+
+#### 구현 요구사항
+
+다음과 같은 작업을 구현합니다.
+
+1. Customer 객체 세 개를 생성합니다.
+2. ListItemReader를 이용하여 객체를 읽습니다.
+3. Chunk Size를 10으로 설정합니다.
+4. FlatFileItemWriter를 생성합니다.
+5. formatted()를 이용하여 FormatterLineAggregator를 구성합니다.
+6. 이름 필드의 최소 너비를 15자로 설정합니다.
+7. Customer 객체를 `customer-fixed.txt`에 기록합니다.
+8. 생성된 파일의 내용과 문자열 길이를 확인합니다.
+
+예제는 Spring Boot 4.x와 Spring Batch 6.x를 기준으로 작성합니다.
+
+---
+
+#### 1. 프로젝트 구조
+
+프로젝트는 다음과 같이 구성하겠습니다.
+
+```text
+src
+ └── main
+     ├── java
+     │   └── com/example/batch
+     │       ├── BatchApplication.java
+     │       ├── Customer.java
+     │       └── FixedWidthWriterConfig.java
+     │
+     └── resources
+         └── application.properties
+
+build
+ └── output
+     └── customer-fixed.txt
+```
+
+출력 파일은 `src/main/resources`가 아니라 `build/output`에 생성합니다.
+
+`src/main/resources`는 일반적으로 애플리케이션에 포함할 정적 리소스를 보관하는 디렉터리입니다.
+
+운영 환경에서는 JAR 내부의 Classpath 리소스에 파일을 직접 기록하기 어렵기 때문에 별도의 출력 디렉터리를 사용하는 것이 적절합니다.
+
+---
+
+#### 2. Gradle 설정
+
+Spring Boot 4.x 프로젝트에서는 다음과 같이 의존성을 구성할 수 있습니다.
+
+```gradle
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '4.0.7'
+    id 'io.spring.dependency-management' version '1.1.7'
+}
+
+group = 'com.example'
+version = '0.0.1-SNAPSHOT'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-batch-jdbc'
+
+    runtimeOnly 'com.h2database:h2'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+```
+
+이번 예제에서는 실제 Customer 데이터를 DB에서 조회하지 않습니다.
+
+Customer 객체는 ListItemReader에서 생성합니다.
+
+H2는 Spring Batch의 JobRepository 메타데이터를 관리하기 위해 사용합니다.
+
+---
+
+#### 3. Customer 클래스 생성
+
+다음과 같이 Customer 클래스를 생성하겠습니다.
+
+```java
+package com.example.batch;
+
+public class Customer {
+
+    private Long id;
+
+    private String name;
+
+    private Integer age;
+
+    public Customer() {
+    }
+
+    public Customer(
+            Long id,
+            String name,
+            Integer age
+    ) {
+        this.id = id;
+        this.name = name;
+        this.age = age;
+    }
+
+    public Long getId() {
+        return id;
+    }
+
+    public void setId(Long id) {
+        this.id = id;
+    }
+
+    public String getName() {
+        return name;
+    }
+
+    public void setName(String name) {
+        this.name = name;
+    }
+
+    public Integer getAge() {
+        return age;
+    }
+
+    public void setAge(Integer age) {
+        this.age = age;
+    }
+
+    @Override
+    public String toString() {
+        return "Customer{" +
+                "id=" + id +
+                ", name='" + name + '\'' +
+                ", age=" + age +
+                '}';
+    }
+}
+```
+
+이 클래스는 세 가지 필드를 가지고 있습니다.
+
+| 필드 | 타입 | 역할 |
+|---|---|---|
+| id | Long | 고객 식별자 |
+| name | String | 고객 이름 |
+| age | Integer | 고객 나이 |
+
+BeanWrapperFieldExtractor는 JavaBean 프로퍼티를 읽기 때문에 Getter가 필요합니다.
+
+---
+
+#### 4. ListItemReader 생성
+
+이번에는 ListItemReader를 사용하여 세 개의 Customer 객체를 반환하겠습니다.
+
+```java
+@Bean
+@StepScope
+public ListItemReader<Customer> customerReader() {
+
+    List<Customer> customers = List.of(
+            new Customer(1L, "홍길동", 45),
+            new Customer(2L, "김철수", 32),
+            new Customer(3L, "이영희", 28)
+    );
+
+    return new ListItemReader<>(customers);
+}
+```
+
+ListItemReader는 다음과 같이 동작합니다.
+
+```text
+read() → Customer 1
+
+read() → Customer 2
+
+read() → Customer 3
+
+read() → null
+```
+
+마지막에는 null을 반환하여 입력이 종료되었음을 알립니다.
+
+Reader가 반환하는 Customer 객체들은 Chunk에 저장됩니다.
+
+---
+
+#### 5. FlatFileItemWriter 생성
+
+이제 핵심인 FlatFileItemWriter를 생성하겠습니다.
+
+```java
+@Bean
+public FlatFileItemWriter<Customer> customerWriter()
+        throws IOException {
+
+    Files.createDirectories(
+            Path.of("build/output")
+    );
+
+    return new FlatFileItemWriterBuilder<Customer>()
+            .name("customerFixedWidthWriter")
+            .resource(
+                    new FileSystemResource(
+                            "build/output/customer-fixed.txt"
+                    )
+            )
+            .encoding("UTF-8")
+            .shouldDeleteIfExists(true)
+            .formatted()
+            .format("%2d%-15s%-2d")
+            .names(
+                    "id",
+                    "name",
+                    "age"
+            )
+            .build();
+}
+```
+
+앞서 살펴본 DelimitedLineAggregator 방식과 비교하면 다음 부분만 달라집니다.
+
+**구분자 방식**
+
+```java
+.delimited()
+.delimiter("\\")
+.names(
+        "id",
+        "name",
+        "age"
+)
+```
+
+**포맷 방식**
+
+```java
+.formatted()
+.format("%2d%-15s%-2d")
+.names(
+        "id",
+        "name",
+        "age"
+)
+```
+
+구분자 방식에서는 `delimited()`를 사용합니다.
+
+포맷 방식에서는 `formatted()`를 사용합니다.
+
+그리고 구분자를 지정하는 대신 출력 포맷을 지정합니다.
+
+나머지 Resource, Name, Encoding, 파일 생성 정책 등의 설정은 동일하게 사용할 수 있습니다.
+
+---
+
+#### 6. Writer API 상세 분석
+
+이번 예제에서 중요한 설정을 하나씩 살펴보겠습니다.
+
+**name()**
+
+```java
+.name("customerFixedWidthWriter")
+```
+
+Writer의 이름을 설정합니다.
+
+Spring Batch는 이 이름을 ExecutionContext의 상태 정보 식별에 활용할 수 있습니다.
+
+**resource()**
+
+```java
+.resource(
+        new FileSystemResource(
+                "build/output/customer-fixed.txt"
+        )
+)
+```
+
+출력 대상 파일을 지정합니다.
+
+**formatted()**
+
+```java
+.formatted()
+```
+
+FormatterLineAggregator를 사용하는 포맷 기반 출력 방식을 선택합니다.
+
+**format()**
+
+```java
+.format("%2d%-15s%-2d")
+```
+
+객체에서 추출한 필드 값을 어떤 형식의 문자열로 변환할지 지정합니다.
+
+**names()**
+
+```java
+.names(
+        "id",
+        "name",
+        "age"
+)
+```
+
+Customer 객체에서 추출할 프로퍼티 이름을 설정합니다.
+
+여기서 names()의 순서와 format()의 변환 순서가 일치해야 합니다.
+
+| names() 순서 | 프로퍼티 | format() |
+|---:|---|---|
+| 1 | id | `%2d` |
+| 2 | name | `%-15s` |
+| 3 | age | `%-2d` |
+
+만약 names()의 순서를 다음과 같이 변경한다면
+
+```java
+.names(
+        "name",
+        "id",
+        "age"
+)
+```
+
+첫 번째로 추출되는 값은 String이 됩니다.
+
+하지만 포맷은 첫 번째 값에 `%d`를 적용하도록 설정되어 있습니다.
+
+따라서 문자열을 정수 포맷으로 출력하려고 시도하면서 `IllegalFormatConversionException`이 발생할 수 있습니다.
+
+**names()에 지정한 필드의 순서와 format()의 타입을 반드시 일치시켜야 합니다.**
+
+---
+
+#### 7. Job과 Step 전체 구성
+
+이제 Reader와 Writer를 연결하는 Spring Batch Job을 작성하겠습니다.
+
+```java
+package com.example.batch;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+
+import org.springframework.batch.core.configuration.annotation.StepScope;
+
+import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.builder.JobBuilder;
+
+import org.springframework.batch.core.repository.JobRepository;
+
+import org.springframework.batch.core.step.Step;
+import org.springframework.batch.core.step.builder.StepBuilder;
+
+import org.springframework.batch.infrastructure.item.support.ListItemReader;
+
+import org.springframework.batch.infrastructure.item.file.FlatFileItemWriter;
+import org.springframework.batch.infrastructure.item.file.builder.FlatFileItemWriterBuilder;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import org.springframework.core.io.FileSystemResource;
+
+import org.springframework.transaction.PlatformTransactionManager;
+
+@Configuration
+public class FixedWidthWriterConfig {
+
+    @Bean
+    public Job customerExportJob(
+            JobRepository jobRepository,
+            Step customerExportStep
+    ) {
+
+        return new JobBuilder(
+                "customerExportJob",
+                jobRepository
+        )
+                .start(customerExportStep)
+                .build();
+    }
+
+    @Bean
+    public Step customerExportStep(
+            JobRepository jobRepository,
+            PlatformTransactionManager transactionManager,
+            ListItemReader<Customer> customerReader,
+            FlatFileItemWriter<Customer> customerWriter
+    ) {
+
+        return new StepBuilder(
+                "customerExportStep",
+                jobRepository
+        )
+                .<Customer, Customer>chunk(10)
+                .transactionManager(transactionManager)
+                .reader(customerReader)
+                .writer(customerWriter)
+                .build();
+    }
+
+    @Bean
+    @StepScope
+    public ListItemReader<Customer> customerReader() {
+
+        List<Customer> customers = List.of(
+                new Customer(1L, "홍길동", 45),
+                new Customer(2L, "김철수", 32),
+                new Customer(3L, "이영희", 28)
+        );
+
+        return new ListItemReader<>(customers);
+    }
+
+    @Bean
+    public FlatFileItemWriter<Customer> customerWriter()
+            throws IOException {
+
+        Files.createDirectories(
+                Path.of("build/output")
+        );
+
+        return new FlatFileItemWriterBuilder<Customer>()
+                .name("customerFixedWidthWriter")
+                .resource(
+                        new FileSystemResource(
+                                "build/output/customer-fixed.txt"
+                        )
+                )
+                .encoding("UTF-8")
+                .shouldDeleteIfExists(true)
+                .formatted()
+                .format("%2d%-15s%-2d")
+                .names(
+                        "id",
+                        "name",
+                        "age"
+                )
+                .build();
+    }
+}
+```
+
+이번 예제의 Chunk Size는 10입니다.
+
+```java
+.<Customer, Customer>chunk(10)
+```
+
+하지만 Reader가 반환하는 객체는 세 개입니다.
+
+따라서 Spring Batch는 세 개의 Customer 객체를 하나의 Chunk로 구성하여 Writer에 전달합니다.
+
+```text
+Chunk<Customer>
+
+[Customer 1, Customer 2, Customer 3]
+
+        │
+        ▼
+
+FlatFileItemWriter.write()
+```
+
+이후 FlatFileItemWriter가 각 Customer 객체를 문자열로 변환합니다.
+
+---
+
+#### 8. Spring Boot 설정
+
+`application.properties` 파일을 작성하겠습니다.
+
+```properties
+spring.application.name=spring-batch-fixed-width-writer
+
+spring.datasource.url=jdbc:h2:mem:batchdb
+spring.datasource.driver-class-name=org.h2.Driver
+spring.datasource.username=sa
+spring.datasource.password=
+
+spring.batch.jdbc.initialize-schema=always
+
+spring.batch.job.enabled=true
+```
+
+이번 예제에서는 H2를 Spring Batch의 메타데이터 저장소로 사용합니다.
+
+Customer 객체는 ListItemReader에서 제공하므로 별도의 Customer 테이블은 필요하지 않습니다.
+
+---
+
+#### 9. Spring Boot 실행 클래스
+
+```java
+package com.example.batch;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BatchApplication {
+
+    public static void main(String[] args) {
+
+        SpringApplication.run(
+                BatchApplication.class,
+                args
+        );
+    }
+}
+```
+
+이제 애플리케이션을 실행합니다.
+
+```bash
+./gradlew bootRun
+```
+
+Spring Boot가 시작되면 등록된 Job이 실행됩니다.
+
+---
+
+#### 10. 실행 결과
+
+Job이 정상적으로 완료되면 다음 위치에 파일이 생성됩니다.
+
+```text
+build/output/customer-fixed.txt
+```
+
+파일 내용은 다음과 같습니다.
+
+```text
+ 1홍길동            45
+ 2김철수            32
+ 3이영희            28
+```
+
+각 문자열은 다음 포맷에 따라 생성되었습니다.
+
+```java
+"%2d%-15s%-2d"
+```
+
+각 Customer의 필드 값과 포맷 결과를 비교하면 다음과 같습니다.
+
+| Customer | id | name | age | 결과 |
+|---|---:|---|---:|---|
+| 1 | 1 | 홍길동 | 45 | 19자 문자열 |
+| 2 | 2 | 김철수 | 32 | 19자 문자열 |
+| 3 | 3 | 이영희 | 28 | 19자 문자열 |
+
+현재 데이터에서는 모든 필드가 지정한 최소 너비를 초과하지 않습니다.
+
+따라서 각 줄은 Java 문자열 길이를 기준으로 19자가 됩니다.
+
+#### 파일 내용 확인
+
+다음 명령으로 파일 내용을 확인할 수 있습니다.
+
+```bash
+cat build/output/customer-fixed.txt
+```
+
+하지만 고정 길이 파일에서는 공백도 중요한 데이터입니다.
+
+따라서 단순히 cat 명령으로 확인하는 것보다 필드의 경계를 함께 표시하면 이해하기 쉽습니다.
+
+다음 명령을 사용할 수 있습니다.
+
+```bash
+awk '{ print "[" $0 "]" }' build/output/customer-fixed.txt
+```
+
+출력은 다음과 같습니다.
+
+```text
+[ 1홍길동            45]
+[ 2김철수            32]
+[ 3이영희            28]
+```
+
+대괄호는 파일에 실제로 존재하는 문자가 아닙니다.
+
+문자열의 시작과 끝을 쉽게 확인하기 위해 출력한 표시입니다.
+
+---
+
+### 구조
+
+#### FormatterLineAggregator의 내부 처리 과정
+
+이제 실제 FlatFileItemWriter가 데이터를 기록하는 과정을 살펴보겠습니다.
+
+Step은 세 개의 Customer 객체를 FlatFileItemWriter에 전달합니다.
+
+```text
+Customer 1
+Customer 2
+Customer 3
+```
+
+FlatFileItemWriter는 각 Item을 LineAggregator에 전달합니다.
+
+첫 번째 Customer를 기준으로 살펴보겠습니다.
+
+**1. FlatFileItemWriter에서 aggregate() 호출**
+
+```java
+String line =
+        lineAggregator.aggregate(customer);
+```
+
+여기서 LineAggregator는 FormatterLineAggregator입니다.
+
+**2. ExtractorLineAggregator에서 필드 추출**
+
+```java
+Object[] fields =
+        fieldExtractor.extract(customer);
+```
+
+FieldExtractor는 BeanWrapperFieldExtractor입니다.
+
+**3. BeanWrapperFieldExtractor에서 프로퍼티 조회**
+
+다음 설정에 따라 필드를 추출합니다.
+
+```java
+.names(
+        "id",
+        "name",
+        "age"
+)
+```
+
+추출된 배열은 다음과 같습니다.
+
+```java
+Object[] fields = {
+        1L,
+        "홍길동",
+        45
+};
+```
+
+**4. FormatterLineAggregator에서 doAggregate() 실행**
+
+이후 필드 배열을 포맷 문자열에 적용합니다.
+
+```java
+String result = String.format(
+        "%2d%-15s%-2d",
+        fields
+);
+```
+
+이 코드는 핵심 동작을 표현한 예시입니다.
+
+**5. String 반환**
+
+최종 문자열은 다음과 같습니다.
+
+```text
+ 1홍길동            45
+```
+
+**6. FlatFileItemWriter에서 파일 기록**
+
+완성된 문자열을 출력 파일에 기록합니다.
+
+이러한 과정이 나머지 Customer 객체에도 반복됩니다.
+
+전체 호출 구조는 다음과 같습니다.
+
+```mermaid
+sequenceDiagram
+    participant Step as Spring Batch Step
+    participant Writer as FlatFileItemWriter
+    participant Aggregator as FormatterLineAggregator
+    participant Extractor as BeanWrapperFieldExtractor
+    participant Formatter as Java Formatter
+    participant File as Output File
+
+    Step->>Writer: write(Chunk<Customer>)
+
+    loop Customer 객체마다 반복
+        Writer->>Aggregator: aggregate(Customer)
+
+        Aggregator->>Extractor: extract(Customer)
+
+        Extractor-->>Aggregator: Object[]
+
+        Aggregator->>Formatter: format(format, fields)
+
+        Formatter-->>Aggregator: String
+
+        Aggregator-->>Writer: 변환된 문자열
+    end
+
+    Writer->>File: 문자열 기록
+```
+
+여기서 중요한 것은 BeanWrapperFieldExtractor와 FormatterLineAggregator의 역할입니다.
+
+BeanWrapperFieldExtractor는 객체에서 프로퍼티 값을 추출합니다.
+
+FormatterLineAggregator는 추출한 값을 포맷 문자열에 적용합니다.
+
+FlatFileItemWriter는 변환된 문자열을 실제 파일에 기록합니다.
+
+---
+
+### FormatterLineAggregator를 직접 생성하는 방법
+
+앞에서는 FlatFileItemWriterBuilder의 formatted()를 이용했습니다.
+
+```java
+.formatted()
+.format("%2d%-15s%-2d")
+.names(
+        "id",
+        "name",
+        "age"
+)
+```
+
+이 방식은 내부적으로 FieldExtractor와 FormatterLineAggregator를 구성합니다.
+
+하지만 직접 객체를 생성할 수도 있습니다.
+
+#### BeanWrapperFieldExtractor 생성
+
+```java
+BeanWrapperFieldExtractor<Customer> extractor =
+        new BeanWrapperFieldExtractor<>();
+
+extractor.setNames(
+        new String[]{
+                "id",
+                "name",
+                "age"
+        }
+);
+
+extractor.afterPropertiesSet();
+```
+
+#### FormatterLineAggregator 생성
+
+Spring Batch 6.x에서는 포맷 문자열을 생성자에 전달하는 방식을 사용할 수 있습니다.
+
+```java
+FormatterLineAggregator<Customer> aggregator =
+        new FormatterLineAggregator<>(
+                "%2d%-15s%-2d"
+        );
+
+aggregator.setFieldExtractor(extractor);
+```
+
+이후 FlatFileItemWriter에 전달합니다.
+
+```java
+return new FlatFileItemWriterBuilder<Customer>()
+        .name("customerFixedWidthWriter")
+        .resource(
+                new FileSystemResource(
+                        "build/output/customer-fixed.txt"
+                )
+        )
+        .lineAggregator(aggregator)
+        .build();
+```
+
+두 방식의 차이는 다음과 같습니다.
+
+| 구분 | formatted() 사용 | 직접 생성 |
+|---|---|---|
+| FieldExtractor | Builder가 구성 | 직접 구성 |
+| FormatterLineAggregator | Builder가 구성 | 직접 구성 |
+| 포맷 설정 | format() | 생성자 또는 setFormat() |
+| 필드 설정 | names() | setNames() |
+| 코드 길이 | 짧음 | 상대적으로 김 |
+| 커스터마이징 | Builder API 범위 | 세부 설정 가능 |
+
+간단한 고정 길이 파일은 Builder API를 사용하는 것이 편리합니다.
+
+반면 필드별 변환 로직이 복잡하거나 별도의 FieldExtractor가 필요하다면 직접 구성하는 방법을 사용할 수 있습니다.
+
+---
+
+### minimumLength()와 maximumLength()
+
+FormatterLineAggregator는 생성한 문자열 전체의 길이를 검증할 수 있는 기능을 제공합니다.
+
+대표적인 설정은 다음과 같습니다.
+
+| API | 역할 |
+|---|---|
+| minimumLength() | 전체 문자열의 최소 길이 검증 |
+| maximumLength() | 전체 문자열의 최대 길이 검증 |
+
+이번 예제의 포맷은 다음과 같습니다.
+
+```java
+"%2d%-15s%-2d"
+```
+
+각 필드가 지정한 너비를 초과하지 않는다면 전체 길이는 19자입니다.
+
+따라서 다음과 같이 검증 조건을 추가할 수 있습니다.
+
+```java
+return new FlatFileItemWriterBuilder<Customer>()
+        .name("customerFixedWidthWriter")
+        .resource(
+                new FileSystemResource(
+                        "build/output/customer-fixed.txt"
+                )
+        )
+        .formatted()
+        .format("%2d%-15s%-2d")
+        .minimumLength(19)
+        .maximumLength(19)
+        .names(
+                "id",
+                "name",
+                "age"
+        )
+        .build();
+```
+
+이 설정은 최종 문자열의 길이가 정확히 19자인지 확인하는 데 사용할 수 있습니다.
+
+#### maximumLength()의 동작
+
+예를 들어 이름이 너무 길어서 최종 문자열이 19자를 초과했다고 가정하겠습니다.
+
+```text
+결과 문자열 길이 = 23
+```
+
+그런데 maximumLength가 다음과 같이 설정되어 있습니다.
+
+```java
+.maximumLength(19)
+```
+
+이 경우 길이 검증에 실패하여 예외가 발생합니다.
+
+중요한 점은 **maximumLength()가 문자열을 자동으로 잘라 주는 기능이 아니라는 사실**입니다.
+
+너무 긴 문자열을 잘라내는 대신 허용된 길이를 초과했음을 감지합니다.
+
+따라서 잘못된 길이의 파일이 생성되는 것을 방지하는 데 도움이 됩니다.
+
+#### minimumLength()의 동작
+
+반대로 문자열 길이가 최소 길이보다 짧다면 검증에 실패할 수 있습니다.
+
+```java
+.minimumLength(19)
+```
+
+이 설정 역시 문자열에 공백을 자동으로 추가하여 19자로 만드는 기능이 아닙니다.
+
+최종 문자열이 지정한 최소 길이를 만족하는지 확인하는 기능입니다.
+
+공백을 추가하는 작업은 포맷 문자열의 width 설정에서 수행합니다.
+
+---
+
+### FormatterLineAggregator 단위 테스트
+
+이제 FormatterLineAggregator를 직접 테스트하여 문자열 변환 결과를 검증하겠습니다.
+
+이번에는 다음 세 가지를 확인합니다.
+
+1. 객체의 필드가 지정한 순서로 추출되는가?
+2. FormatterLineAggregator가 포맷을 올바르게 적용하는가?
+3. 최종 문자열의 길이가 19자인가?
+
+#### 테스트 코드
+
+```java
+package com.example.batch;
+
+import java.nio.charset.StandardCharsets;
+
+import org.junit.jupiter.api.Test;
+
+import org.springframework.batch.infrastructure.item.file.transform.BeanWrapperFieldExtractor;
+import org.springframework.batch.infrastructure.item.file.transform.FormatterLineAggregator;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class FormatterLineAggregatorTest {
+
+    @Test
+    void Customer_객체를_고정_길이_문자열로_변환한다()
+            throws Exception {
+
+        Customer customer = new Customer(
+                1L,
+                "홍길동",
+                45
+        );
+
+        BeanWrapperFieldExtractor<Customer> extractor =
+                new BeanWrapperFieldExtractor<>();
+
+        extractor.setNames(
+                new String[]{
+                        "id",
+                        "name",
+                        "age"
+                }
+        );
+
+        extractor.afterPropertiesSet();
+
+        FormatterLineAggregator<Customer> aggregator =
+                new FormatterLineAggregator<>(
+                        "%2d%-15s%-2d"
+                );
+
+        aggregator.setFieldExtractor(extractor);
+
+        aggregator.setMinimumLength(19);
+        aggregator.setMaximumLength(19);
+
+        String result =
+                aggregator.aggregate(customer);
+
+        String expected =
+                " 1홍길동" + " ".repeat(12) + "45";
+
+        assertEquals(expected, result);
+
+        assertEquals(19, result.length());
+
+        assertEquals(
+                25,
+                result.getBytes(
+                        StandardCharsets.UTF_8
+                ).length
+        );
+    }
+}
+```
+
+여기서 마지막 두 검증이 중요합니다.
+
+```java
+assertEquals(19, result.length());
+```
+
+Java 문자열의 길이는 19입니다.
+
+하지만 UTF-8로 인코딩한 바이트 길이는 다음과 같습니다.
+
+```java
+assertEquals(
+        25,
+        result.getBytes(
+                StandardCharsets.UTF_8
+        ).length
+);
+```
+
+결과는 25바이트입니다.
+
+이 차이가 발생하는 이유를 살펴보겠습니다.
+
+---
+
+### 실무에서의 활용
+
+#### 1. 고정 길이와 최소 너비는 서로 다른 개념이다
+
+FormatterLineAggregator에서 사용하는 `%15s`는 최소 15칸을 의미합니다.
+
+문자열이 15자보다 짧으면 공백을 추가합니다.
+
+하지만 문자열이 15자보다 길면 문자열을 자동으로 잘라내지 않습니다.
+
+예를 들어 다음과 같은 값을 전달했다고 가정하겠습니다.
+
+```java
+String name = "abcdefghijklmnop";
+```
+
+이 문자열의 길이는 16입니다.
+
+그런데 포맷은 다음과 같습니다.
+
+```java
+"%-15s"
+```
+
+이 경우 결과는 16자입니다.
+
+```text
+abcdefghijklmnop
+```
+
+따라서 엄격하게 15자의 필드만 허용해야 한다면 입력값의 길이를 검증해야 합니다.
+
+또는 문자열 precision을 사용해 최대 출력 길이를 제한할 수 있지만, 데이터가 잘리는 방식이므로 원본 손실을 허용하는 규격인지 먼저 확인해야 합니다.
+
+---
+
+#### 2. 한글은 문자 수와 바이트 수가 다르다
+
+고정 길이 파일에서 가장 주의해야 하는 부분입니다.
+
+이번 예제의 이름은 다음과 같습니다.
+
+```text
+홍길동
+```
+
+Java 문자열에서 길이를 확인하면 다음과 같습니다.
+
+```java
+String name = "홍길동";
+
+System.out.println(name.length());
+```
+
+결과는 다음과 같습니다.
+
+```text
+3
+```
+
+하지만 UTF-8 바이트 길이를 확인하면 다음과 같습니다.
+
+```java
+byte[] bytes =
+        name.getBytes(
+                StandardCharsets.UTF_8
+        );
+
+System.out.println(bytes.length);
+```
+
+결과는 다음과 같습니다.
+
+```text
+9
+```
+
+이번 문자열의 경우 한글 한 글자가 UTF-8에서 3바이트로 인코딩되기 때문입니다.
+
+따라서 다음과 같이 구분해야 합니다.
+
+| 구분 | 길이 |
+|---|---:|
+| Java 문자열 길이 | 3 |
+| UTF-8 바이트 길이 | 9 |
+
+이러한 차이는 전체 레코드에도 적용됩니다.
+
+이번 예제의 출력은 다음과 같습니다.
+
+```text
+ 1홍길동            45
+```
+
+이 문자열은 Java 문자열 기준으로 19자입니다.
+
+하지만 UTF-8로 인코딩하면 25바이트입니다.
+
+| 구분 | 길이 |
+|---|---:|
+| Java 문자열 | 19 |
+| UTF-8 바이트 | 25 |
+
+따라서 외부 시스템이 19바이트의 고정 길이 레코드를 요구한다면 현재 포맷은 해당 규격을 만족하지 않습니다.
+
+**FormatterLineAggregator의 width는 바이트 길이를 직접 제어하는 기능이 아닙니다.**
+
+바이트 단위 고정 길이가 필요하다면 인코딩과 필드별 바이트 길이를 고려하는 별도의 변환 로직이 필요합니다.
+
+---
+
+#### 3. 고정 길이 파일에서는 인코딩이 중요하다
+
+이번 예제에서는 UTF-8을 사용했습니다.
+
+```java
+.encoding("UTF-8")
+```
+
+하지만 일부 외부 시스템은 다른 문자 인코딩을 사용합니다.
+
+예를 들어 다음과 같습니다.
+
+| 인코딩 | 특징 |
+|---|---|
+| UTF-8 | 다국어 지원 |
+| EUC-KR | 기존 한글 시스템에서 사용 |
+| MS949 | 일부 국내 레거시 시스템에서 사용 |
+| ISO-8859-1 | 서유럽 언어 기반 인코딩 |
+
+같은 문자열이라도 인코딩에 따라 바이트 길이가 달라질 수 있습니다.
+
+따라서 고정 길이 파일을 생성할 때는 다음 두 가지를 반드시 확인해야 합니다.
+
+첫 번째는 파일의 각 필드를 문자 단위로 정의하는지, 바이트 단위로 정의하는지입니다.
+
+두 번째는 실제 파일의 문자 인코딩입니다.
+
+이 두 가지가 명확해야 외부 시스템과 동일한 규격의 파일을 생성할 수 있습니다.
+
+---
+
+#### 4. 포맷에 지정한 타입과 실제 객체의 타입이 일치해야 한다
+
+이번 예제에서는 다음 포맷을 사용합니다.
+
+```java
+"%2d%-15s%-2d"
+```
+
+각 필드의 실제 타입은 다음과 같습니다.
+
+| 필드 | Java 타입 | 포맷 |
+|---|---|---|
+| id | Long | `%d` |
+| name | String | `%s` |
+| age | Integer | `%d` |
+
+Long과 Integer는 정수 포맷인 `%d`를 사용할 수 있습니다.
+
+String은 문자열 포맷인 `%s`를 사용할 수 있습니다.
+
+하지만 타입이 맞지 않는 포맷을 지정하면 예외가 발생할 수 있습니다.
+
+예를 들어 다음과 같은 코드는 문제가 됩니다.
+
+```java
+String.format(
+        "%d",
+        "홍길동"
+);
+```
+
+문자열을 정수 포맷으로 출력하려고 했기 때문입니다.
+
+따라서 FieldExtractor에서 추출하는 필드 순서와 FormatterLineAggregator의 포맷 타입을 정확하게 일치시켜야 합니다.
+
+---
+
+#### 5. 숫자 필드는 0으로 채우는 방식을 고려할 수 있다
+
+고정 길이 파일에서는 숫자 앞의 빈자리를 공백 대신 0으로 채워야 하는 경우가 있습니다.
+
+예를 들어 고객 ID를 5자리로 출력해야 한다고 가정하겠습니다.
+
+다음과 같은 포맷을 사용할 수 있습니다.
+
+```java
+"%05d"
+```
+
+결과는 다음과 같습니다.
+
+| 값 | 결과 |
+|---:|---|
+| 1 | `00001` |
+| 12 | `00012` |
+| 123 | `00123` |
+| 1234 | `01234` |
+| 12345 | `12345` |
+
+이처럼 `%05d`를 사용하면 최소 5칸을 확보하고 숫자 앞의 빈자리를 0으로 채울 수 있습니다.
+
+하지만 숫자가 5자리보다 길면 자동으로 잘리지 않습니다.
+
+따라서 숫자의 최대 자릿수도 검증해야 합니다.
+
+---
+
+#### 6. 이름 필드가 너무 길면 전체 레코드 길이가 증가할 수 있다
+
+다음 포맷을 사용한다고 가정하겠습니다.
+
+```java
+"%-15s"
+```
+
+이름이 3자라면 공백을 추가하여 15자로 출력합니다.
+
+하지만 이름이 20자라면 결과도 20자입니다.
+
+따라서 고정 길이 파일을 생성하려면 다음과 같은 정책을 고려할 수 있습니다.
+
+| 정책 | 설명 |
+|---|---|
+| 오류 처리 | 최대 길이를 초과하면 배치 실패 |
+| 사전 검증 | ItemProcessor에서 길이 검증 |
+| 잘라내기 | 허용된 길이까지만 출력 |
+| 별도 파일 | 규격을 초과한 데이터 분리 |
+| 변환 규칙 | 이름 축약 등 명시된 비즈니스 규칙 적용 |
+
+고객 이름이나 주소처럼 중요한 데이터는 무조건 잘라내기보다 검증 후 오류로 처리하는 것이 더 안전할 수 있습니다.
+
+---
+
+#### 7. minimumLength()와 maximumLength()로 레코드 길이를 검증하자
+
+엄격한 문자 길이 규격을 가진 파일을 생성한다면 전체 문자열 길이를 검증하는 것이 좋습니다.
+
+예를 들어 이번 예제에서는 다음과 같이 설정할 수 있습니다.
+
+```java
+.formatted()
+.format("%2d%-15s%-2d")
+.minimumLength(19)
+.maximumLength(19)
+.names(
+        "id",
+        "name",
+        "age"
+)
+```
+
+이 설정은 최종 문자열 길이가 19자인지 검증합니다.
+
+다만 검증 대상은 Java 문자열의 길이입니다.
+
+따라서 바이트 단위 길이 검증까지 필요한 경우에는 별도의 로직을 추가해야 합니다.
+
+---
+
+#### 8. append(true)를 사용할 때 중복 기록에 주의해야 한다
+
+FlatFileItemWriter는 기존 파일 뒤에 내용을 추가하는 기능을 제공합니다.
+
+```java
+.append(true)
+```
+
+예를 들어 기존 파일이 다음과 같다고 가정하겠습니다.
+
+```text
+ 1홍길동            45
+ 2김철수            32
+ 3이영희            28
+```
+
+동일한 데이터를 다시 기록하면 다음과 같이 중복될 수 있습니다.
+
+```text
+ 1홍길동            45
+ 2김철수            32
+ 3이영희            28
+ 1홍길동            45
+ 2김철수            32
+ 3이영희            28
+```
+
+따라서 append(true)를 사용할 때는 중복 데이터 발생 가능성을 고려해야 합니다.
+
+특히 **append(true)는 배치 재시작 기능이 아니라 기존 파일에 내용을 추가하는 기능**이라는 점을 구분해야 합니다.
+
+Spring Batch의 재시작은 ExecutionContext에 저장된 마지막 정상 처리 상태를 이용합니다.
+
+---
+
+#### 9. 고정 길이 파일의 컬럼 순서는 반드시 유지되어야 한다
+
+이번 예제에서는 다음과 같이 필드를 추출합니다.
+
+```java
+.names(
+        "id",
+        "name",
+        "age"
+)
+```
+
+이 순서는 포맷 문자열과 연결됩니다.
+
+```java
+.format("%2d%-15s%-2d")
+```
+
+따라서 첫 번째 값은 숫자, 두 번째 값은 문자열, 세 번째 값은 숫자여야 합니다.
+
+외부 시스템에서 정해진 위치로 데이터를 읽는다면 컬럼 순서가 달라지는 것은 파일 규격 변경을 의미합니다.
+
+따라서 출력 컬럼을 변경할 때는 단순히 names()만 수정하지 말고 해당 파일을 사용하는 시스템의 인터페이스 규격도 함께 검토해야 합니다.
+
+---
+
+#### 10. 파일 출력 결과를 자동화 테스트로 검증하자
+
+고정 길이 파일은 육안으로 확인하기 어렵습니다.
+
+특히 공백이 중요한 데이터이기 때문에 다음과 같은 검증이 필요합니다.
+
+```java
+assertEquals(19, result.length());
+```
+
+문자열의 전체 길이를 확인합니다.
+
+```java
+assertEquals(
+        " 1홍길동" + " ".repeat(12) + "45",
+        result
+);
+```
+
+필드의 위치와 공백 개수를 확인합니다.
+
+```java
+assertEquals(
+        25,
+        result.getBytes(
+                StandardCharsets.UTF_8
+        ).length
+);
+```
+
+실제 UTF-8 바이트 길이를 확인합니다.
+
+이러한 테스트를 작성하면 포맷이 변경되거나 데이터 타입이 변경될 때 발생할 수 있는 문제를 사전에 발견할 수 있습니다.
+
+---
+
+#### 11. 파일 생성과 외부 전달을 분리하자
+
+고정 길이 파일은 외부 시스템 연동에 사용되는 경우가 많습니다.
+
+예를 들어 다음과 같은 구조가 있다고 가정하겠습니다.
+
+```text
+Spring Batch
+    │
+    ▼
+고정 길이 파일 생성
+    │
+    ▼
+외부 시스템 파일 수신
+```
+
+그런데 Spring Batch가 파일을 생성하는 도중 외부 시스템이 해당 파일을 읽는다면 일부 데이터만 전달될 수 있습니다.
+
+따라서 다음과 같이 처리 단계를 분리하는 것이 좋습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch 실행"] --> B["임시 파일 생성"]
+
+    B --> C["데이터 기록"]
+
+    C --> D["파일 길이 및 건수 검증"]
+
+    D --> E{"정상 생성 여부"}
+
+    E -->|"성공"| F["최종 파일명으로 변경"]
+
+    E -->|"실패"| G["오류 처리"]
+
+    F --> H["외부 시스템 전달"]
+```
+
+이러한 구조를 사용하면 파일이 완성되기 전에 다른 시스템에서 읽는 문제를 줄일 수 있습니다.
+
+---
+
+#### 12. 대용량 파일에서는 메모리와 디스크 I/O를 함께 고려하자
+
+FlatFileItemWriter는 Chunk에 포함된 데이터를 문자열로 변환하여 파일에 기록합니다.
+
+따라서 전체 처리 성능은 다음 요소에 영향을 받습니다.
+
+| 요소 | 영향 |
+|---|---|
+| Chunk Size | Writer 호출 및 트랜잭션 처리 단위 |
+| FieldExtractor | 객체 프로퍼티 추출 비용 |
+| FormatterLineAggregator | 문자열 포맷 변환 비용 |
+| 문자열 크기 | 메모리 및 파일 크기 |
+| 인코딩 | 문자열을 바이트로 변환하는 비용 |
+| 디스크 성능 | 파일 기록 속도 |
+| 파일 동기화 | 내구성 및 I/O 성능 |
+
+예를 들어 수백만 건의 데이터를 고정 길이 파일로 생성한다면 문자열 변환 비용도 무시할 수 없습니다.
+
+특히 복잡한 객체의 프로퍼티를 추출하거나 여러 문자열 변환 작업이 수행되는 경우에는 CPU 사용량이 증가할 수 있습니다.
+
+따라서 대량 데이터 처리에서는 단순히 Chunk Size를 변경하기보다 실제 병목을 측정하는 것이 좋습니다.
+
+---
+
+### DelimitedLineAggregator와 FormatterLineAggregator 비교
+
+지금까지 살펴본 두 구현체를 정리하겠습니다.
+
+| 구분 | DelimitedLineAggregator | FormatterLineAggregator |
+|---|---|---|
+| 출력 방식 | 구분자 기반 | 포맷 기반 |
+| 주요 설정 | delimiter | format |
+| 필드 추출 | FieldExtractor | FieldExtractor |
+| 객체 변환 | 객체 → 배열 → 문자열 | 객체 → 배열 → 포맷 문자열 |
+| 필드 구분 | 쉼표, 파이프, 탭 등 | 지정한 너비와 위치 |
+| 출력 예시 | `1,홍길동,45` | ` 1홍길동            45` |
+| 대표 활용 | CSV, TSV | 고정 길이 TXT |
+| 주요 주의사항 | 데이터에 구분자가 포함되는 문제 | 길이 초과 및 인코딩 문제 |
+
+두 구현체 모두 ExtractorLineAggregator를 상속합니다.
+
+따라서 FieldExtractor를 통한 객체 필드 추출 과정은 동일합니다.
+
+최종 문자열을 생성하는 방식만 다릅니다.
+
+**DelimitedLineAggregator는 구분자를 통해 필드를 구별하고, FormatterLineAggregator는 필드의 위치와 너비를 통해 데이터를 구별합니다.**
+
+---
+
+### 전체 구조
+
+지금까지 살펴본 FormatterLineAggregator의 동작 구조를 하나로 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Job"] --> B["Step"]
+
+    B --> C["ListItemReader"]
+
+    C --> D["Customer 객체"]
+
+    D --> E["Chunk<Customer>"]
+
+    E --> F["FlatFileItemWriter"]
+
+    F --> G["FormatterLineAggregator"]
+
+    G --> H["ExtractorLineAggregator.aggregate()"]
+
+    H --> I["BeanWrapperFieldExtractor"]
+
+    I --> J["extract(Customer)"]
+
+    J --> K["Object 배열"]
+
+    K --> L["FormatterLineAggregator.doAggregate()"]
+
+    L --> M["Java Formatter"]
+
+    M --> N["포맷 문자열 적용"]
+
+    N --> O["전체 문자열 길이 검증"]
+
+    O --> P["String 반환"]
+
+    P --> Q["FlatFileItemWriter 파일 기록"]
+
+    Q --> R["customer-fixed.txt"]
+```
+
+각 구성 요소의 역할은 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| ListItemReader | Customer 객체를 하나씩 반환 |
+| Chunk | 읽은 객체를 처리 단위로 구성 |
+| FlatFileItemWriter | 객체를 문자열로 변환하여 파일에 기록 |
+| ExtractorLineAggregator | 필드 추출 및 변환 흐름 관리 |
+| BeanWrapperFieldExtractor | Customer 프로퍼티 값 추출 |
+| Object[] | 추출된 필드 값 보관 |
+| FormatterLineAggregator | 지정한 포맷으로 문자열 생성 |
+| Java Formatter | 정렬, 너비, 타입 변환 수행 |
+| minimumLength | 최종 문자열 최소 길이 검증 |
+| maximumLength | 최종 문자열 최대 길이 검증 |
+| Resource | 출력 파일 위치 지정 |
+
+여기서 중요한 점은 문자열 변환 과정과 파일 기록 과정이 분리되어 있다는 것입니다.
+
+BeanWrapperFieldExtractor는 객체의 필드를 추출합니다.
+
+FormatterLineAggregator는 추출한 필드에 포맷을 적용합니다.
+
+FlatFileItemWriter는 완성된 문자열을 출력 파일에 기록합니다.
+
+---
+
+### 정리
+
+Spring Batch의 `FormatterLineAggregator`는 Java 객체의 필드 값을 지정한 포맷에 따라 하나의 문자열로 변환하는 LineAggregator 구현체입니다.
+
+FormatterLineAggregator는 ExtractorLineAggregator를 상속하며 FieldExtractor를 통해 객체의 프로퍼티 값을 추출합니다.
+
+이후 추출된 값을 Object 배열로 전달받아 Java Formatter 문법에 따라 문자열로 변환합니다.
+
+주요 포맷 문법은 다음과 같습니다.
+
+| 포맷 | 설명 |
+|---|---|
+| `%d` | 정수 |
+| `%s` | 문자열 |
+| `%2d` | 최소 2칸, 오른쪽 정렬 |
+| `%-15s` | 최소 15칸, 왼쪽 정렬 |
+| `%05d` | 최소 5칸, 0으로 채움 |
+| `%.2f` | 소수점 2자리 |
+
+예를 들어 다음과 같은 Customer 객체가 있다고 가정하겠습니다.
+
+```text
+Customer {
+    id = 1,
+    name = "홍길동",
+    age = 45
+}
+```
+
+FormatterLineAggregator에 다음 포맷을 지정합니다.
+
+```java
+"%2d%-15s%-2d"
+```
+
+그러면 다음과 같은 문자열을 생성할 수 있습니다.
+
+```text
+ 1홍길동            45
+```
+
+최종적으로 FlatFileItemWriter가 해당 문자열을 파일에 기록합니다.
+
+Spring Batch에서는 `FlatFileItemWriterBuilder`의 formatted(), format(), names() API를 이용하여 FormatterLineAggregator와 BeanWrapperFieldExtractor를 간편하게 구성할 수 있습니다.
+
+또한 minimumLength()와 maximumLength()를 사용하면 최종 문자열의 길이를 검증할 수 있습니다.
+
+하지만 포맷 문자열에 지정한 width는 기본적으로 최소 출력 너비입니다.
+
+따라서 값이 지정한 너비를 초과하면 문자열 길이가 증가할 수 있습니다.
+
+또한 한글처럼 여러 바이트로 인코딩되는 문자가 포함된 경우에는 Java 문자열 길이와 실제 파일의 바이트 길이가 다를 수 있습니다.
+
+따라서 운영 환경에서 고정 길이 파일을 생성한다면 **필드 순서, 포맷 타입, 문자 길이, 바이트 길이, 문자 인코딩, 파일 생성 정책, 재시작 안정성까지 함께 고려해야 합니다.**
+
+#### 한 줄 요약
+
+**FormatterLineAggregator는 BeanWrapperFieldExtractor를 통해 Java 객체의 필드 값을 추출하고, Java Formatter 문법에 따라 각 필드의 너비와 정렬 방식을 적용하여 하나의 문자열로 변환하는 Spring Batch의 LineAggregator 구현체로, 고정 길이 파일 생성 시 문자 길이와 바이트 길이의 차이를 반드시 고려해야 합니다.**
+
+## XML StaxEventItemWriter
+
+
+### Spring Batch StaxEventItemWriter의 개념과 내부 구조 및 XML 파일 생성 방법
+
+Spring Batch는 다양한 데이터 소스에서 데이터를 읽어 Java 객체로 변환하는 `ItemReader`와, Java 객체를 전달받아 외부 저장소에 기록하는 `ItemWriter`를 제공합니다.
+
+앞서 살펴본 `FlatFileItemWriter`는 Java 객체를 CSV나 고정 길이 형식의 텍스트 파일로 변환하는 역할을 담당했습니다.
+
+반면 `StaxEventItemWriter`는 Java 객체를 XML 문서로 변환하여 파일에 기록하는 구현체입니다.
+
+예를 들어 데이터베이스에 다음과 같은 Customer 데이터가 존재한다고 가정하겠습니다.
+
+| ID | FIRST_NAME | LAST_NAME | BIRTH_DATE |
+|---:|---|---|---|
+| 1 | Alice | Kim | 1990-01-01 |
+| 2 | Andrew | Lee | 1992-05-10 |
+| 3 | Amy | Park | 1995-09-20 |
+
+Spring Batch는 `JdbcPagingItemReader`를 이용하여 이러한 데이터를 Customer 객체로 변환할 수 있습니다.
+
+```java
+Customer customer = new Customer(
+        1L,
+        "Alice",
+        "Kim",
+        LocalDate.of(1990, 1, 1)
+);
+```
+
+이 객체를 XML 파일로 출력하려면 다음과 같은 구조로 변환해야 합니다.
+
+```xml
+<customer>
+    <id>1</id>
+    <firstName>Alice</firstName>
+    <lastName>Kim</lastName>
+    <birthDate>1990-01-01</birthDate>
+</customer>
+```
+
+여러 Customer 객체가 존재한다면 각각의 객체를 XML 요소로 변환하고, 하나의 XML 문서로 구성해야 합니다.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<customers>
+    <customer>
+        <id>1</id>
+        <firstName>Alice</firstName>
+        <lastName>Kim</lastName>
+        <birthDate>1990-01-01</birthDate>
+    </customer>
+    <customer>
+        <id>2</id>
+        <firstName>Andrew</firstName>
+        <lastName>Lee</lastName>
+        <birthDate>1992-05-10</birthDate>
+    </customer>
+</customers>
+```
+
+이러한 변환을 개발자가 직접 구현할 수도 있습니다.
+
+하지만 XML 태그 생성, 객체 필드 매핑, 특수 문자 처리, 문서 구조 관리, 파일 기록 등을 모두 직접 구현하려면 상당한 코드가 필요합니다.
+
+Spring Batch는 이러한 작업을 단순화하기 위해 `StaxEventItemWriter`를 제공합니다.
+
+전체적인 처리 과정은 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Database"] --> B["JdbcPagingItemReader"]
+
+    B --> C["Customer 객체"]
+
+    C --> D["Chunk"]
+
+    D --> E["StaxEventItemWriter"]
+
+    E --> F["Marshaller"]
+
+    F --> G["객체를 XML로 직렬화"]
+
+    G --> H["XMLEventWriter"]
+
+    H --> I["customer.xml"]
+```
+
+이번에는 StaxEventItemWriter의 기본 개념부터 내부 구조, 주요 API, XStreamMarshaller 설정, 실제 XML 파일 생성까지 살펴보겠습니다.
+
+---
+
+### 개념
+
+#### StaxEventItemWriter란?
+
+`StaxEventItemWriter<T>`는 Java 객체를 XML로 직렬화하고, StAX API를 이용하여 XML 문서에 기록하는 Spring Batch의 ItemWriter 구현체입니다.
+
+StAX는 **Streaming API for XML**의 약자입니다.
+
+XML 문서를 이벤트 기반으로 읽거나 쓸 수 있도록 제공하는 Java API입니다.
+
+StaxEventItemWriter는 Spring의 OXM(Object-XML Mapping) 기능을 활용하여 객체를 XML로 변환합니다.
+
+이때 실제 객체와 XML 사이의 변환은 `Marshaller`가 담당합니다.
+
+StaxEventItemWriter의 핵심 구성 요소는 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| `StaxEventItemWriter` | XML 파일에 Item을 기록 |
+| `Resource` | XML 출력 파일 지정 |
+| `Marshaller` | Java 객체를 XML로 직렬화 |
+| `XStreamMarshaller` | XStream 기반 객체·XML 매핑 |
+| `XMLEventWriter` | XML 이벤트를 실제 출력 스트림에 기록 |
+| `rootTagName` | XML 문서 전체의 최상위 태그 이름 |
+| `overwriteOutput` | 기존 출력 파일 덮어쓰기 여부 |
+| `headerCallback` | XML 문서의 추가 Header 요소 기록 |
+| `footerCallback` | XML 문서의 추가 Footer 요소 기록 |
+| `ExecutionContext` | XML 출력 상태 및 재시작 정보 관리 |
+
+여기서 가장 중요한 요소는 다음 세 가지입니다.
+
+**Resource, Marshaller, rootTagName**
+
+Resource는 XML을 어디에 기록할지 결정합니다.
+
+Marshaller는 객체를 어떤 XML 구조로 변환할지 결정합니다.
+
+rootTagName은 여러 Item을 하나의 XML 문서로 감싸는 최상위 요소의 이름을 결정합니다.
+
+---
+
+### StaxEventItemReader와 StaxEventItemWriter의 관계
+
+앞서 살펴본 `StaxEventItemReader`는 XML을 Java 객체로 변환했습니다.
+
+반면 `StaxEventItemWriter`는 Java 객체를 XML로 변환합니다.
+
+두 구현체는 서로 반대 방향으로 동작합니다.
+
+#### StaxEventItemReader
+
+```text
+XML 문서
+    │
+    ▼
+XML Fragment
+    │
+    ▼
+Unmarshaller
+    │
+    ▼
+Customer 객체
+```
+
+#### StaxEventItemWriter
+
+```text
+Customer 객체
+    │
+    ▼
+Marshaller
+    │
+    ▼
+XML Fragment
+    │
+    ▼
+XML 문서
+```
+
+두 구현체의 차이를 정리하면 다음과 같습니다.
+
+| 구분 | StaxEventItemReader | StaxEventItemWriter |
+|---|---|---|
+| 처리 방향 | XML → 객체 | 객체 → XML |
+| 주요 역할 | XML 읽기 | XML 쓰기 |
+| 변환 과정 | Unmarshalling | Marshalling |
+| 핵심 인터페이스 | Unmarshaller | Marshaller |
+| 대표 구현체 | XStreamMarshaller | XStreamMarshaller |
+| 데이터 처리 단위 | XML Fragment | XML Fragment |
+| 주요 설정 | fragmentRootElementName | rootTagName |
+| 파일 관리 | 입력 Resource | 출력 Resource |
+| 핵심 메서드 | read() | write() |
+
+여기서 주목할 점은 `XStreamMarshaller`입니다.
+
+XStreamMarshaller는 Marshaller와 Unmarshaller 기능을 함께 제공합니다.
+
+따라서 동일한 객체 매핑 설정을 XML 읽기와 쓰기에 활용할 수 있습니다.
+
+하지만 XML을 읽는 과정과 XML을 쓰는 과정에서 사용하는 메서드와 실행 흐름은 다릅니다.
+
+---
+
+### Marshalling과 Unmarshalling
+
+XML 처리에서 가장 중요한 개념은 Marshalling과 Unmarshalling입니다.
+
+#### Marshalling
+
+Marshalling은 Java 객체를 XML로 직렬화하는 과정입니다.
+
+예를 들어 다음과 같은 Customer 객체가 있다고 가정하겠습니다.
+
+```java
+Customer customer = new Customer(
+        1L,
+        "Alice",
+        "Kim",
+        LocalDate.of(1990, 1, 1)
+);
+```
+
+Marshaller는 이 객체를 다음과 같은 XML로 변환할 수 있습니다.
+
+```xml
+<customer>
+    <id>1</id>
+    <firstName>Alice</firstName>
+    <lastName>Kim</lastName>
+    <birthDate>1990-01-01</birthDate>
+</customer>
+```
+
+이 과정을 Marshalling이라고 합니다.
+
+```mermaid
+flowchart LR
+    A["Java Object"] --> B["Marshaller"]
+
+    B --> C["XML"]
+```
+
+#### Unmarshalling
+
+반대로 XML을 Java 객체로 변환하는 과정을 Unmarshalling이라고 합니다.
+
+```mermaid
+flowchart LR
+    A["XML"] --> B["Unmarshaller"]
+
+    B --> C["Java Object"]
+```
+
+두 개념의 차이를 정리하면 다음과 같습니다.
+
+| 구분 | Marshalling | Unmarshalling |
+|---|---|---|
+| 입력 | Java 객체 | XML |
+| 출력 | XML | Java 객체 |
+| 주요 목적 | 직렬화 | 역직렬화 |
+| 사용 위치 | ItemWriter | ItemReader |
+
+Spring Batch의 StaxEventItemWriter는 Marshalling 과정에 해당합니다.
+
+---
+
+### XML Fragment란?
+
+StaxEventItemWriter를 이해하려면 XML Fragment 개념이 필요합니다.
+
+XML Fragment는 하나의 XML 문서에서 독립적으로 처리할 수 있는 XML 요소 단위를 의미합니다.
+
+예를 들어 다음과 같은 XML 문서가 있다고 가정하겠습니다.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<customers>
+    <customer>
+        <id>1</id>
+        <firstName>Alice</firstName>
+    </customer>
+    <customer>
+        <id>2</id>
+        <firstName>Andrew</firstName>
+    </customer>
+</customers>
+```
+
+이 문서에서 각각의 `<customer>` 요소는 하나의 Fragment가 됩니다.
+
+첫 번째 Fragment는 다음과 같습니다.
+
+```xml
+<customer>
+    <id>1</id>
+    <firstName>Alice</firstName>
+</customer>
+```
+
+두 번째 Fragment는 다음과 같습니다.
+
+```xml
+<customer>
+    <id>2</id>
+    <firstName>Andrew</firstName>
+</customer>
+```
+
+StaxEventItemWriter는 하나의 Item을 하나의 XML Fragment로 변환하는 방식으로 동작합니다.
+
+```text
+Customer 1
+    │
+    ▼
+<customer>...</customer>
+
+Customer 2
+    │
+    ▼
+<customer>...</customer>
+
+Customer 3
+    │
+    ▼
+<customer>...</customer>
+```
+
+이렇게 생성한 여러 Fragment를 하나의 최상위 요소 안에 기록합니다.
+
+```xml
+<customers>
+    <customer>...</customer>
+    <customer>...</customer>
+    <customer>...</customer>
+</customers>
+```
+
+이러한 방식으로 여러 Java 객체를 하나의 XML 문서로 만들 수 있습니다.
+
+---
+
+### rootTagName의 정확한 역할
+
+`rootTagName()`은 StaxEventItemWriter에서 중요한 설정입니다.
+
+```java
+.rootTagName("customers")
+```
+
+이 설정은 **XML 문서 전체를 감싸는 최상위 요소의 이름**을 지정합니다.
+
+따라서 다음과 같은 XML이 만들어집니다.
+
+```xml
+<customers>
+    ...
+</customers>
+```
+
+반면 각각의 Customer 객체를 나타내는 `<customer>` 요소의 이름은 Marshaller의 객체 매핑 설정으로 결정됩니다.
+
+예를 들어 XStreamMarshaller에서 다음과 같이 설정할 수 있습니다.
+
+```java
+marshaller.setAliases(
+        Map.of(
+                "customer",
+                Customer.class
+        )
+);
+```
+
+이 설정은 Customer 객체를 `<customer>`라는 XML 요소로 직렬화하도록 지정합니다.
+
+두 설정을 함께 사용하면 다음과 같은 구조가 됩니다.
+
+```xml
+<customers>
+    <customer>
+        <id>1</id>
+        <firstName>Alice</firstName>
+    </customer>
+    <customer>
+        <id>2</id>
+        <firstName>Andrew</firstName>
+    </customer>
+</customers>
+```
+
+각 설정을 비교하면 다음과 같습니다.
+
+| 설정 | 역할 | XML 요소 |
+|---|---|---|
+| `rootTagName("customers")` | 문서 전체의 최상위 요소 | `<customers>` |
+| `setAliases(Map.of("customer", Customer.class))` | Customer 객체의 요소 이름 | `<customer>` |
+| Customer의 `id` 필드 | 객체의 속성값 | `<id>` |
+| Customer의 `firstName` 필드 | 객체의 속성값 | `<firstName>` |
+
+이러한 차이를 이해하면 XML 전체 구조와 개별 Item의 XML 구조를 명확하게 분리하여 관리할 수 있습니다.
+
+---
+
+### 왜 StaxEventItemWriter를 사용하는가?
+
+#### 1. Java 객체를 XML 파일로 변환하기 위해
+
+Java 객체를 XML 문서로 변환하려면 여러 작업이 필요합니다.
+
+예를 들어 다음과 같은 작업을 직접 구현해야 할 수 있습니다.
+
+- XML 선언 생성
+- 최상위 요소 생성
+- 각 Item의 요소 생성
+- 객체 필드를 XML 요소로 매핑
+- 특수 문자 이스케이프 처리
+- XML 요소의 시작과 종료 처리
+- 파일 출력 스트림 관리
+
+StaxEventItemWriter를 이용하면 이러한 XML 출력 구조를 Spring Batch의 Chunk 처리 과정에 연결할 수 있습니다.
+
+개발자는 주로 객체의 XML 매핑 방식과 출력 파일의 위치를 설정하면 됩니다.
+
+#### 2. 대량 데이터를 하나의 XML 문서로 기록하기 위해
+
+예를 들어 고객 데이터가 100만 건 존재한다고 가정하겠습니다.
+
+모든 Customer 객체를 하나의 List로 만든 뒤 전체 XML 문서를 생성하면 많은 메모리가 필요할 수 있습니다.
+
+하지만 Spring Batch에서는 데이터를 일정한 크기로 나누어 처리할 수 있습니다.
+
+```text
+Database
+    │
+    ▼
+Customer 100건 조회
+    │
+    ▼
+Chunk 100건
+    │
+    ▼
+StaxEventItemWriter
+    │
+    ▼
+XML Fragment 100개 기록
+```
+
+이러한 작업을 반복하면 전체 Customer 데이터를 하나의 XML 문서로 생성할 수 있습니다.
+
+StaxEventItemWriter는 Chunk에 포함된 Item을 순차적으로 직렬화하고 기록하므로, 전체 XML 문서를 DOM 트리로 메모리에 보관하는 방식을 피할 수 있습니다.
+
+다만 한 번에 처리하는 Chunk 크기와 Marshaller가 생성하는 객체 구조에 따라 메모리 사용량이 달라질 수 있습니다.
+
+#### 3. 기존 Spring Batch의 Chunk 구조를 재사용하기 위해
+
+StaxEventItemWriter는 ItemWriter 인터페이스를 구현합니다.
+
+따라서 기존의 Chunk 기반 Step에서 사용할 수 있습니다.
+
+```text
+ItemReader
+    │
+    ▼
+ItemProcessor
+    │
+    ▼
+StaxEventItemWriter
+```
+
+ItemReader의 구현체는 어떤 것이든 사용할 수 있습니다.
+
+예를 들어 다음과 같은 구성이 가능합니다.
+
+| ItemReader | ItemWriter | 활용 |
+|---|---|---|
+| JdbcPagingItemReader | StaxEventItemWriter | DB 데이터를 XML로 내보내기 |
+| JpaPagingItemReader | StaxEventItemWriter | JPA 엔티티를 XML로 변환 |
+| FlatFileItemReader | StaxEventItemWriter | CSV를 XML로 변환 |
+| JsonItemReader | StaxEventItemWriter | JSON을 XML로 변환 |
+| StaxEventItemReader | StaxEventItemWriter | XML 구조 변환 |
+
+이번 예제에서는 JdbcPagingItemReader와 StaxEventItemWriter를 연결하겠습니다.
+
+---
+
+### 주요 특징
+
+#### StaxEventItemWriterBuilder
+
+Spring Batch는 StaxEventItemWriter를 간편하게 생성하기 위한 Builder를 제공합니다.
+
+대표적인 설정은 다음과 같습니다.
+
+```java
+return new StaxEventItemWriterBuilder<Customer>()
+        .name("customerXmlWriter")
+        .resource(
+                new FileSystemResource(
+                        "build/output/customer.xml"
+                )
+        )
+        .marshaller(customerMarshaller)
+        .rootTagName("customers")
+        .overwriteOutput(true)
+        .encoding("UTF-8")
+        .saveState(true)
+        .build();
+```
+
+주요 API는 다음과 같습니다.
+
+| API | 역할 |
+|---|---|
+| `name()` | Writer 이름 지정 |
+| `resource()` | 출력 XML 파일 지정 |
+| `marshaller()` | 객체를 XML로 변환할 Marshaller 지정 |
+| `rootTagName()` | XML 문서의 최상위 요소 이름 지정 |
+| `overwriteOutput()` | 기존 파일 덮어쓰기 여부 |
+| `headerCallback()` | 추가 Header 요소 기록 |
+| `footerCallback()` | 추가 Footer 요소 기록 |
+| `encoding()` | XML 파일의 문자 인코딩 설정 |
+| `version()` | XML 버전 설정 |
+| `standalone()` | XML 선언의 standalone 속성 설정 |
+| `rootElementAttributes()` | 최상위 요소의 속성 지정 |
+| `shouldDeleteIfEmpty()` | 데이터가 없는 출력 파일 삭제 여부 |
+| `saveState()` | 재시작을 위한 상태 저장 여부 |
+| `transactional()` | 트랜잭션과 연계한 출력 지연 여부 |
+| `forceSync()` | 파일 변경 내용의 디스크 동기화 여부 |
+| `build()` | StaxEventItemWriter 생성 |
+
+가장 중요한 설정은 Resource, Marshaller, rootTagName입니다.
+
+---
+
+### Resource
+
+Resource는 XML 파일을 기록할 위치를 나타냅니다.
+
+예를 들어 다음과 같이 설정할 수 있습니다.
+
+```java
+.resource(
+        new FileSystemResource(
+                "build/output/customer.xml"
+        )
+)
+```
+
+이 설정은 다음 위치에 파일을 생성하도록 지정합니다.
+
+```text
+build/output/customer.xml
+```
+
+Spring Batch 6.x에서는 쓰기 가능한 리소스를 의미하는 `WritableResource`를 사용합니다.
+
+일반적인 파일 시스템 경로에는 `FileSystemResource`를 사용할 수 있습니다.
+
+```java
+FileSystemResource resource =
+        new FileSystemResource(
+                "build/output/customer.xml"
+        );
+```
+
+여기서 주의할 점은 출력 디렉터리입니다.
+
+파일을 생성할 디렉터리는 미리 준비하는 것이 좋습니다.
+
+```java
+Files.createDirectories(
+        Path.of("build/output")
+);
+```
+
+실무에서는 애플리케이션의 Classpath 내부보다 별도의 출력 디렉터리를 사용하는 것이 적절합니다.
+
+특히 애플리케이션을 실행 가능한 JAR로 패키징하면 `src/main/resources`의 파일을 일반 파일처럼 수정하는 구조가 아닙니다.
+
+따라서 출력 파일은 애플리케이션 배포 리소스와 분리하여 관리하는 것이 좋습니다.
+
+---
+
+### Marshaller
+
+Marshaller는 Java 객체를 XML로 변환하는 역할을 담당합니다.
+
+Spring Framework는 `Marshaller` 인터페이스를 제공합니다.
+
+핵심 메서드는 다음과 같습니다.
+
+```java
+void marshal(
+        Object graph,
+        Result result
+) throws IOException, XmlMappingException;
+```
+
+여기서 graph는 XML로 변환할 객체입니다.
+
+result는 변환된 XML을 기록할 대상입니다.
+
+예를 들어 다음 Customer 객체가 있다고 가정하겠습니다.
+
+```java
+Customer customer = new Customer(
+        1L,
+        "Alice",
+        "Kim",
+        LocalDate.of(1990, 1, 1)
+);
+```
+
+Marshaller는 이 객체를 XML 구조로 변환합니다.
+
+```xml
+<customer>
+    <id>1</id>
+    <firstName>Alice</firstName>
+    <lastName>Kim</lastName>
+    <birthDate>1990-01-01</birthDate>
+</customer>
+```
+
+StaxEventItemWriter는 Marshaller의 결과를 이용하여 XML Fragment를 기록합니다.
+
+---
+
+### XStreamMarshaller
+
+#### 기본 개념
+
+`XStreamMarshaller`는 Spring Framework에서 제공하는 XStream 기반 OXM 구현체입니다.
+
+XStream은 Java 객체를 XML로 직렬화하거나 XML을 Java 객체로 역직렬화할 수 있는 라이브러리입니다.
+
+Spring의 XStreamMarshaller는 이러한 기능을 Marshaller와 Unmarshaller 인터페이스로 제공합니다.
+
+따라서 XML 읽기와 쓰기에 모두 사용할 수 있습니다.
+
+#### XStreamMarshaller의 주요 설정
+
+대표적인 설정은 다음과 같습니다.
+
+```java
+@Bean
+public XStreamMarshaller customerMarshaller() {
+
+    XStreamMarshaller marshaller =
+            new XStreamMarshaller();
+
+    marshaller.setAliases(
+            Map.of(
+                    "customer",
+                    Customer.class
+            )
+    );
+
+    marshaller.setSupportedClasses(
+            Customer.class
+    );
+
+    return marshaller;
+}
+```
+
+여기서 가장 중요한 설정은 `setAliases()`입니다.
+
+```java
+marshaller.setAliases(
+        Map.of(
+                "customer",
+                Customer.class
+        )
+);
+```
+
+이 설정은 Customer 객체의 XML 요소 이름을 `customer`로 지정합니다.
+
+```xml
+<customer>
+    ...
+</customer>
+```
+
+Customer 객체의 id, firstName, lastName, birthDate와 같은 필드는 기본적인 매핑 규칙에 따라 하위 XML 요소로 표현할 수 있습니다.
+
+따라서 단순한 Customer 객체를 직렬화하기 위해 모든 String, Long 필드의 타입을 aliases Map에 등록해야 하는 것은 아닙니다.
+
+필드의 XML 태그 이름을 변경해야 한다면 별도의 Field Alias 설정이나 XML 매핑 전략을 적용할 수 있습니다.
+
+---
+
+### XStreamMarshaller의 보안 설정
+
+XStreamMarshaller는 직렬화뿐 아니라 역직렬화 기능도 제공합니다.
+
+하지만 외부에서 전달받은 XML을 역직렬화하는 경우에는 주의가 필요합니다.
+
+XML 역직렬화 과정에서 허용하지 않은 객체 타입이 생성되지 않도록 제한해야 하기 때문입니다.
+
+따라서 이번 예제에서는 다음과 같이 지원할 클래스를 명시하겠습니다.
+
+```java
+marshaller.setSupportedClasses(
+        Customer.class
+);
+```
+
+이 설정은 XStreamMarshaller가 처리할 수 있는 객체 타입을 제한하는 데 사용됩니다.
+
+이번 예제는 객체를 XML로 출력하는 작업이므로 외부 XML을 역직렬화하지 않습니다.
+
+하지만 같은 Marshaller를 XML 입력에도 재사용한다면 허용 타입, Converter, 외부 엔티티 처리 정책 등을 별도로 검토해야 합니다.
+
+특히 외부에서 제공한 XML을 역직렬화할 때는 객체 생성 권한을 제한하는 것이 중요합니다.
+
+---
+
+### XMLEventWriter
+
+#### 기본 개념
+
+`XMLEventWriter`는 Java StAX API에서 XML 이벤트를 기록하는 인터페이스입니다.
+
+XML 문서는 여러 이벤트로 구성됩니다.
+
+대표적인 이벤트는 다음과 같습니다.
+
+| 이벤트 | 역할 |
+|---|---|
+| StartDocument | XML 문서 시작 |
+| StartElement | XML 요소 시작 |
+| Characters | 요소의 텍스트 내용 |
+| EndElement | XML 요소 종료 |
+| EndDocument | XML 문서 종료 |
+
+예를 들어 다음 XML이 있다고 가정하겠습니다.
+
+```xml
+<customer>
+    <id>1</id>
+</customer>
+```
+
+이 XML은 개념적으로 다음 이벤트로 표현할 수 있습니다.
+
+```text
+StartElement(customer)
+    │
+    ▼
+StartElement(id)
+    │
+    ▼
+Characters("1")
+    │
+    ▼
+EndElement(id)
+    │
+    ▼
+EndElement(customer)
+```
+
+StaxEventItemWriter는 이러한 XML 이벤트를 이용하여 파일을 기록합니다.
+
+---
+
+### StartDocument와 EndDocument 이벤트를 필터링하는 이유
+
+StaxEventItemWriter의 내부 동작에서 중요한 부분입니다.
+
+일반적으로 하나의 XML 문서는 하나의 최상위 요소를 가져야 합니다.
+
+예를 들어 다음 구조는 정상적인 XML 문서입니다.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<customers>
+    <customer>
+        <id>1</id>
+    </customer>
+    <customer>
+        <id>2</id>
+    </customer>
+</customers>
+```
+
+하지만 각각의 Customer를 독립적인 XML 문서로 직렬화한 결과를 단순히 연결하면 문제가 발생할 수 있습니다.
+
+예를 들어 다음과 같은 구조입니다.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<customer>
+    <id>1</id>
+</customer>
+
+<?xml version="1.0" encoding="UTF-8"?>
+<customer>
+    <id>2</id>
+</customer>
+```
+
+이 구조에는 XML 선언과 최상위 요소가 여러 번 등장합니다.
+
+따라서 하나의 정상적인 XML 문서가 아닙니다.
+
+StaxEventItemWriter는 이러한 문제를 방지하기 위해 각 Item의 직렬화 과정에서 발생하는 문서 시작·종료 이벤트를 필터링합니다.
+
+그리고 문서 전체에 대한 XML 선언과 최상위 요소는 Writer가 관리합니다.
+
+```mermaid
+flowchart TD
+    A["Customer 1"] --> B["Marshaller"]
+
+    B --> C["XML 이벤트 생성"]
+
+    C --> D["StartDocument / EndDocument 필터링"]
+
+    D --> E["customer Fragment"]
+
+    F["Customer 2"] --> G["Marshaller"]
+
+    G --> H["XML 이벤트 생성"]
+
+    H --> I["StartDocument / EndDocument 필터링"]
+
+    I --> J["customer Fragment"]
+
+    E --> K["StaxEventItemWriter"]
+
+    J --> K
+
+    K --> L["customers 최상위 요소"]
+
+    L --> M["하나의 XML 문서"]
+```
+
+이것이 StaxEventItemWriter가 여러 객체를 하나의 XML 문서로 안전하게 구성할 수 있는 중요한 이유입니다.
+
+---
+
+### StaxEventItemWriter의 내부 처리 과정
+
+이제 Spring Batch에서 StaxEventItemWriter가 호출되는 전체 과정을 살펴보겠습니다.
+
+Spring Batch는 Chunk에 포함된 Customer 객체를 StaxEventItemWriter에 전달합니다.
+
+예를 들어 다음과 같은 Chunk가 있다고 가정하겠습니다.
+
+```text
+Chunk<Customer>
+
+Customer 1
+Customer 2
+Customer 3
+```
+
+StaxEventItemWriter는 각 Customer 객체를 순차적으로 처리합니다.
+
+전체 호출 구조는 다음과 같습니다.
+
+```mermaid
+sequenceDiagram
+    participant Step as Spring Batch Step
+    participant Writer as StaxEventItemWriter
+    participant Marshaller as XStreamMarshaller
+    participant EventWriter as XMLEventWriter
+    participant File as customer.xml
+
+    Step->>Writer: open(ExecutionContext)
+
+    Writer->>EventWriter: XML 출력 준비
+
+    Writer->>EventWriter: XML 선언 및 최상위 요소 시작
+
+    Step->>Writer: write(Chunk<Customer>)
+
+    loop Customer 객체마다 반복
+        Writer->>Marshaller: marshal(Customer, Result)
+
+        Marshaller->>EventWriter: XML 이벤트 생성
+
+        EventWriter->>EventWriter: 문서 시작·종료 이벤트 필터링
+
+        EventWriter->>File: customer Fragment 기록
+    end
+
+    Step->>Writer: update(ExecutionContext)
+
+    Step->>Writer: close()
+
+    Writer->>EventWriter: 최상위 요소 종료
+
+    EventWriter->>File: XML 문서 마무리
+```
+
+여기서 핵심적인 동작을 구분하면 다음과 같습니다.
+
+#### 1. open()
+
+Writer가 XML 파일을 기록할 수 있도록 준비합니다.
+
+기존 출력 파일의 존재 여부를 확인하고, 새로운 문서 생성 또는 재시작에 필요한 상태를 준비합니다.
+
+새로운 문서를 생성하는 경우 XML 선언과 최상위 요소의 시작을 기록합니다.
+
+#### 2. write()
+
+Chunk에 포함된 Item을 전달받습니다.
+
+각 Item을 Marshaller에 전달하여 XML로 변환합니다.
+
+#### 3. marshal()
+
+Marshaller가 Java 객체를 XML 이벤트로 변환합니다.
+
+#### 4. XMLEventWriter
+
+생성된 XML 이벤트를 실제 출력 파일에 기록합니다.
+
+각 Item의 독립적인 문서 시작·종료 이벤트는 필터링합니다.
+
+#### 5. update()
+
+ExecutionContext에 XML 출력 상태를 저장합니다.
+
+#### 6. close()
+
+XML 문서의 최상위 요소를 닫고 출력 리소스를 정리합니다.
+
+이 과정을 통해 여러 Customer 객체가 하나의 XML 문서로 저장됩니다.
+
+---
+
+### 예제
+
+이번에는 실제 데이터베이스에서 Customer 데이터를 조회하여 XML 파일로 기록하는 Spring Batch Job을 구성하겠습니다.
+
+#### 구현 요구사항
+
+다음과 같은 작업을 구현합니다.
+
+1. Customer 테이블을 생성합니다.
+2. Customer 데이터를 110건 입력합니다.
+3. 이름이 대문자 A로 시작하는 고객만 조회합니다.
+4. JdbcPagingItemReader를 이용하여 데이터를 읽습니다.
+5. RowMapper로 조회 결과를 Customer 객체로 변환합니다.
+6. XStreamMarshaller를 이용하여 Customer 객체를 XML로 직렬화합니다.
+7. StaxEventItemWriter를 이용하여 XML 파일을 생성합니다.
+8. XML 문서의 최상위 요소는 `<customers>`로 설정합니다.
+9. 개별 고객 데이터는 `<customer>` 요소로 생성합니다.
+10. 생성된 XML 파일의 구조와 데이터 개수를 검증합니다.
+
+예제의 주요 구성은 다음과 같습니다.
+
+```text
+Customer Table
+       │
+       ▼
+JdbcPagingItemReader
+       │
+       ▼
+Customer 객체
+       │
+       ▼
+Chunk<Customer>
+       │
+       ▼
+StaxEventItemWriter
+       │
+       ▼
+XStreamMarshaller
+       │
+       ▼
+customer.xml
+```
+
+이번 예제는 Spring Boot 4.x와 Spring Batch 6.x 환경을 기준으로 작성합니다.
+
+---
+
+#### 1. 프로젝트 구조
+
+프로젝트 구조는 다음과 같습니다.
+
+```text
+src
+ └── main
+     ├── java
+     │   └── com/example/batch
+     │       ├── BatchApplication.java
+     │       ├── domain
+     │       │   └── Customer.java
+     │       └── config
+     │           └── XmlWriterBatchConfig.java
+     │
+     └── resources
+         ├── application.properties
+         ├── schema.sql
+         └── data.sql
+
+build
+ └── output
+     └── customer.xml
+```
+
+XML 출력 파일은 `build/output`에 생성하겠습니다.
+
+---
+
+#### 2. Gradle 의존성 설정
+
+이번 예제에서는 Spring Batch, JDBC, Spring OXM, XStream을 사용합니다.
+
+기존 Spring Boot 4.x 프로젝트에 다음 의존성을 추가합니다.
+
+```gradle
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-batch-jdbc'
+
+    implementation 'org.springframework:spring-oxm'
+
+    implementation 'com.thoughtworks.xstream:xstream:1.4.21'
+
+    runtimeOnly 'com.h2database:h2'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}
+```
+
+각 의존성의 역할은 다음과 같습니다.
+
+| 의존성 | 역할 |
+|---|---|
+| spring-boot-starter-batch-jdbc | Spring Batch와 JDBC 기반 JobRepository |
+| spring-oxm | Marshaller, Unmarshaller 인터페이스 및 XML 매핑 지원 |
+| xstream | Java 객체와 XML 사이의 직렬화 및 역직렬화 |
+| h2 | 예제 데이터베이스 |
+| spring-boot-starter-test | 테스트 환경 구성 |
+
+Spring OXM은 XML 매핑 기능을 추상화합니다.
+
+XStream은 실제 객체 직렬화를 수행합니다.
+
+따라서 XStreamMarshaller를 사용하려면 XStream 라이브러리가 필요합니다.
+
+이번 예제는 XStream 1.4.21을 사용합니다.
+
+실제 프로젝트에서는 의존성 관리 정책과 보안 업데이트 상태를 함께 확인해야 합니다.
+
+---
+
+#### 3. Customer 테이블 생성
+
+먼저 Customer 테이블을 생성하겠습니다.
+
+`schema.sql`을 작성합니다.
+
+```sql
+CREATE TABLE customer (
+    id BIGINT PRIMARY KEY,
+    first_name VARCHAR(100) NOT NULL,
+    last_name VARCHAR(100) NOT NULL,
+    birth_date DATE NOT NULL
+);
+```
+
+Customer 테이블은 네 개의 컬럼으로 구성됩니다.
+
+| 컬럼 | 타입 | 설명 |
+|---|---|---|
+| id | BIGINT | 고객 식별자 |
+| first_name | VARCHAR | 이름 |
+| last_name | VARCHAR | 성 |
+| birth_date | DATE | 생년월일 |
+
+이번 예제에서는 ID를 Primary Key로 사용하겠습니다.
+
+---
+
+#### 4. Customer 데이터 110건 생성
+
+H2 데이터베이스의 `SYSTEM_RANGE` 기능을 이용하여 고객 데이터를 생성하겠습니다.
+
+`data.sql`을 작성합니다.
+
+```sql
+INSERT INTO customer (
+    id,
+    first_name,
+    last_name,
+    birth_date
+)
+SELECT
+    X,
+    CASE
+        WHEN X IN (7, 23, 44, 81, 105)
+        THEN CONCAT('Alice', X)
+        ELSE CONCAT('User', X)
+    END,
+    CONCAT('Family', X),
+    DATEADD('DAY', X, DATE '1990-01-01')
+FROM SYSTEM_RANGE(1, 110);
+```
+
+이 SQL은 총 110건의 Customer 데이터를 생성합니다.
+
+그중 다섯 건은 이름이 Alice로 시작하도록 설정했습니다.
+
+| ID | FIRST_NAME | LAST_NAME |
+|---:|---|---|
+| 7 | Alice7 | Family7 |
+| 23 | Alice23 | Family23 |
+| 44 | Alice44 | Family44 |
+| 81 | Alice81 | Family81 |
+| 105 | Alice105 | Family105 |
+
+이후 다음 SQL로 조회하면 다섯 건이 반환됩니다.
+
+```sql
+SELECT
+    id,
+    first_name,
+    last_name,
+    birth_date
+FROM customer
+WHERE first_name LIKE 'A%'
+ORDER BY id;
+```
+
+이 데이터를 Spring Batch로 읽어 XML 파일로 변환하겠습니다.
+
+---
+
+#### 5. Customer 클래스 생성
+
+조회 결과를 매핑할 Customer 클래스를 생성합니다.
+
+```java
+package com.example.batch.domain;
+
+import java.time.LocalDate;
+
+public class Customer {
+
+    private Long id;
+
+    private String firstName;
+
+    private String lastName;
+
+    private LocalDate birthDate;
+
+    public Customer() {
+    }
+
+    public Customer(
+            Long id,
+            String firstName,
+            String lastName,
+            LocalDate birthDate
+    ) {
+        this.id = id;
+        this.firstName = firstName;
+        this.lastName = lastName;
+        this.birthDate = birthDate;
+    }
+
+    public Long getId() {
+        return id;
+    }
+
+    public void setId(Long id) {
+        this.id = id;
+    }
+
+    public String getFirstName() {
+        return firstName;
+    }
+
+    public void setFirstName(String firstName) {
+        this.firstName = firstName;
+    }
+
+    public String getLastName() {
+        return lastName;
+    }
+
+    public void setLastName(String lastName) {
+        this.lastName = lastName;
+    }
+
+    public LocalDate getBirthDate() {
+        return birthDate;
+    }
+
+    public void setBirthDate(LocalDate birthDate) {
+        this.birthDate = birthDate;
+    }
+}
+```
+
+Customer 객체는 다음 네 가지 필드를 가지고 있습니다.
+
+```text
+Customer
+    │
+    ├── id
+    ├── firstName
+    ├── lastName
+    └── birthDate
+```
+
+XStreamMarshaller는 이러한 필드를 XML 요소로 변환합니다.
+
+---
+
+#### 6. JdbcPagingItemReader 생성
+
+이번에는 JdbcPagingItemReader를 이용하여 Customer 데이터를 읽겠습니다.
+
+```java
+@Bean
+@StepScope
+public JdbcPagingItemReader<Customer> customerReader(
+        DataSource dataSource
+) throws Exception {
+
+    return new JdbcPagingItemReaderBuilder<Customer>()
+            .name("customerJdbcPagingReader")
+            .dataSource(dataSource)
+            .pageSize(10)
+            .selectClause("""
+                    SELECT
+                        id,
+                        first_name,
+                        last_name,
+                        birth_date
+                    """)
+            .fromClause("""
+                    FROM customer
+                    """)
+            .whereClause("""
+                    WHERE first_name LIKE :firstName
+                    """)
+            .sortKeys(
+                    Map.of(
+                            "id",
+                            Order.ASCENDING
+                    )
+            )
+            .parameterValues(
+                    Map.of(
+                            "firstName",
+                            "A%"
+                    )
+            )
+            .rowMapper(
+                    (rs, rowNum) -> new Customer(
+                            rs.getLong("id"),
+                            rs.getString("first_name"),
+                            rs.getString("last_name"),
+                            rs.getDate("birth_date").toLocalDate()
+                    )
+            )
+            .saveState(true)
+            .build();
+}
+```
+
+이번 설정에서 중요한 부분은 다음과 같습니다.
+
+**Page Size**
+
+```java
+.pageSize(10)
+```
+
+한 번의 조회에서 최대 10건의 Customer 데이터를 가져옵니다.
+
+**조회 조건**
+
+```java
+.whereClause("""
+        WHERE first_name LIKE :firstName
+        """)
+```
+
+고객 이름을 기준으로 조회 조건을 설정합니다.
+
+**Query Parameter**
+
+```java
+.parameterValues(
+        Map.of(
+                "firstName",
+                "A%"
+        )
+)
+```
+
+이름이 대문자 A로 시작하는 데이터를 조회합니다.
+
+**정렬 기준**
+
+```java
+.sortKeys(
+        Map.of(
+                "id",
+                Order.ASCENDING
+        )
+)
+```
+
+ID를 기준으로 정렬합니다.
+
+JdbcPagingItemReader는 고유한 Sort Key를 사용하는 것이 중요합니다.
+
+**RowMapper**
+
+```java
+.rowMapper(
+        (rs, rowNum) -> new Customer(
+                rs.getLong("id"),
+                rs.getString("first_name"),
+                rs.getString("last_name"),
+                rs.getDate("birth_date").toLocalDate()
+        )
+)
+```
+
+SQL 조회 결과를 Customer 객체로 변환합니다.
+
+이 Reader는 최종적으로 다섯 개의 Customer 객체를 반환합니다.
+
+---
+
+#### 7. XStreamMarshaller Bean 생성
+
+이제 Customer 객체를 XML로 변환할 Marshaller를 생성하겠습니다.
+
+```java
+@Bean
+public XStreamMarshaller customerMarshaller() {
+
+    XStreamMarshaller marshaller =
+            new XStreamMarshaller();
+
+    marshaller.setAliases(
+            Map.of(
+                    "customer",
+                    Customer.class
+            )
+    );
+
+    marshaller.setSupportedClasses(
+            Customer.class
+    );
+
+    return marshaller;
+}
+```
+
+여기서 중요한 설정은 다음과 같습니다.
+
+```java
+marshaller.setAliases(
+        Map.of(
+                "customer",
+                Customer.class
+        )
+);
+```
+
+이 설정은 Customer 객체를 `<customer>` 요소로 변환하도록 지정합니다.
+
+예를 들어 다음 Customer 객체가 있다고 가정하겠습니다.
+
+```java
+Customer customer = new Customer(
+        7L,
+        "Alice7",
+        "Family7",
+        LocalDate.of(1990, 1, 8)
+);
+```
+
+XStreamMarshaller는 개념적으로 다음과 같은 XML을 생성합니다.
+
+```xml
+<customer>
+    <id>7</id>
+    <firstName>Alice7</firstName>
+    <lastName>Family7</lastName>
+    <birthDate>1990-01-08</birthDate>
+</customer>
+```
+
+XStream은 `LocalDate`와 같은 java.time 타입을 위한 Converter를 제공합니다.
+
+다만 실제 XML의 세부 표현은 XStream 버전과 Converter 설정에 영향을 받을 수 있습니다.
+
+외부 시스템과 XML 구조를 계약한 경우에는 최종 직렬화 결과를 테스트하여 검증하는 것이 좋습니다.
+
+---
+
+#### 8. StaxEventItemWriter 생성
+
+이제 StaxEventItemWriter를 생성하겠습니다.
+
+```java
+@Bean
+public StaxEventItemWriter<Customer> customerXmlWriter(
+        XStreamMarshaller customerMarshaller
+) throws IOException {
+
+    Files.createDirectories(
+            Path.of("build/output")
+    );
+
+    return new StaxEventItemWriterBuilder<Customer>()
+            .name("customerXmlWriter")
+            .resource(
+                    new FileSystemResource(
+                            "build/output/customer.xml"
+                    )
+            )
+            .marshaller(customerMarshaller)
+            .rootTagName("customers")
+            .overwriteOutput(true)
+            .encoding("UTF-8")
+            .version("1.0")
+            .saveState(true)
+            .transactional(true)
+            .build();
+}
+```
+
+각 설정을 살펴보겠습니다.
+
+**name()**
+
+```java
+.name("customerXmlWriter")
+```
+
+Writer의 이름을 설정합니다.
+
+ExecutionContext에 상태 정보를 저장할 때 식별자로 활용됩니다.
+
+**resource()**
+
+```java
+.resource(
+        new FileSystemResource(
+                "build/output/customer.xml"
+        )
+)
+```
+
+XML을 기록할 파일을 지정합니다.
+
+**marshaller()**
+
+```java
+.marshaller(customerMarshaller)
+```
+
+Customer 객체를 XML로 직렬화할 Marshaller를 설정합니다.
+
+**rootTagName()**
+
+```java
+.rootTagName("customers")
+```
+
+XML 문서의 최상위 요소를 설정합니다.
+
+```xml
+<customers>
+    ...
+</customers>
+```
+
+**overwriteOutput()**
+
+```java
+.overwriteOutput(true)
+```
+
+새로운 실행에서 출력 파일이 이미 존재하는 경우 덮어쓸 수 있도록 설정합니다.
+
+**encoding()**
+
+```java
+.encoding("UTF-8")
+```
+
+XML 파일의 인코딩을 UTF-8로 지정합니다.
+
+**version()**
+
+```java
+.version("1.0")
+```
+
+XML 문서의 버전을 설정합니다.
+
+**saveState()**
+
+```java
+.saveState(true)
+```
+
+XML 출력 상태를 ExecutionContext에 저장합니다.
+
+**transactional()**
+
+```java
+.transactional(true)
+```
+
+트랜잭션이 존재할 때 출력 버퍼의 반영 시점을 트랜잭션 처리와 연계합니다.
+
+이 설정은 파일 시스템 자체에 데이터베이스와 동일한 ACID 트랜잭션을 부여하는 것은 아닙니다.
+
+---
+
+#### 9. Job과 Step 구성
+
+이제 Reader와 Writer를 연결하겠습니다.
+
+이번 예제에서는 Chunk Size를 5로 설정합니다.
+
+```java
+.<Customer, Customer>chunk(5)
+```
+
+조회 대상 Customer가 다섯 건이므로 하나의 Chunk에서 처리할 수 있습니다.
+
+다음은 전체 Batch 설정입니다.
+
+```java
+package com.example.batch.config;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+
+import javax.sql.DataSource;
+
+import com.example.batch.domain.Customer;
+
+import org.springframework.batch.core.configuration.annotation.StepScope;
+
+import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.builder.JobBuilder;
+
+import org.springframework.batch.core.repository.JobRepository;
+
+import org.springframework.batch.core.step.Step;
+import org.springframework.batch.core.step.builder.StepBuilder;
+
+import org.springframework.batch.infrastructure.item.database.JdbcPagingItemReader;
+import org.springframework.batch.infrastructure.item.database.Order;
+import org.springframework.batch.infrastructure.item.database.builder.JdbcPagingItemReaderBuilder;
+
+import org.springframework.batch.infrastructure.item.xml.StaxEventItemWriter;
+import org.springframework.batch.infrastructure.item.xml.builder.StaxEventItemWriterBuilder;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import org.springframework.core.io.FileSystemResource;
+
+import org.springframework.oxm.xstream.XStreamMarshaller;
+
+import org.springframework.transaction.PlatformTransactionManager;
+
+@Configuration
+public class XmlWriterBatchConfig {
+
+    @Bean
+    public Job customerXmlJob(
+            JobRepository jobRepository,
+            Step customerXmlStep
+    ) {
+
+        return new JobBuilder(
+                "customerXmlJob",
+                jobRepository
+        )
+                .start(customerXmlStep)
+                .build();
+    }
+
+    @Bean
+    public Step customerXmlStep(
+            JobRepository jobRepository,
+            PlatformTransactionManager transactionManager,
+            JdbcPagingItemReader<Customer> customerReader,
+            StaxEventItemWriter<Customer> customerXmlWriter
+    ) {
+
+        return new StepBuilder(
+                "customerXmlStep",
+                jobRepository
+        )
+                .<Customer, Customer>chunk(5)
+                .transactionManager(transactionManager)
+                .reader(customerReader)
+                .writer(customerXmlWriter)
+                .build();
+    }
+
+    @Bean
+    @StepScope
+    public JdbcPagingItemReader<Customer> customerReader(
+            DataSource dataSource
+    ) throws Exception {
+
+        return new JdbcPagingItemReaderBuilder<Customer>()
+                .name("customerJdbcPagingReader")
+                .dataSource(dataSource)
+                .pageSize(10)
+                .selectClause("""
+                        SELECT
+                            id,
+                            first_name,
+                            last_name,
+                            birth_date
+                        """)
+                .fromClause("""
+                        FROM customer
+                        """)
+                .whereClause("""
+                        WHERE first_name LIKE :firstName
+                        """)
+                .sortKeys(
+                        Map.of(
+                                "id",
+                                Order.ASCENDING
+                        )
+                )
+                .parameterValues(
+                        Map.of(
+                                "firstName",
+                                "A%"
+                        )
+                )
+                .rowMapper(
+                        (rs, rowNum) -> new Customer(
+                                rs.getLong("id"),
+                                rs.getString("first_name"),
+                                rs.getString("last_name"),
+                                rs.getDate("birth_date").toLocalDate()
+                        )
+                )
+                .saveState(true)
+                .build();
+    }
+
+    @Bean
+    public XStreamMarshaller customerMarshaller() {
+
+        XStreamMarshaller marshaller =
+                new XStreamMarshaller();
+
+        marshaller.setAliases(
+                Map.of(
+                        "customer",
+                        Customer.class
+                )
+        );
+
+        marshaller.setSupportedClasses(
+                Customer.class
+        );
+
+        return marshaller;
+    }
+
+    @Bean
+    public StaxEventItemWriter<Customer> customerXmlWriter(
+            XStreamMarshaller customerMarshaller
+    ) throws IOException {
+
+        Files.createDirectories(
+                Path.of("build/output")
+        );
+
+        return new StaxEventItemWriterBuilder<Customer>()
+                .name("customerXmlWriter")
+                .resource(
+                        new FileSystemResource(
+                                "build/output/customer.xml"
+                        )
+                )
+                .marshaller(customerMarshaller)
+                .rootTagName("customers")
+                .overwriteOutput(true)
+                .encoding("UTF-8")
+                .version("1.0")
+                .saveState(true)
+                .transactional(true)
+                .build();
+    }
+}
+```
+
+이번 설정의 실행 흐름은 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["customerXmlJob"] --> B["customerXmlStep"]
+
+    B --> C["JdbcPagingItemReader"]
+
+    C --> D["Customer 5건 조회"]
+
+    D --> E["Chunk 5건"]
+
+    E --> F["StaxEventItemWriter"]
+
+    F --> G["XStreamMarshaller"]
+
+    G --> H["Customer별 XML Fragment 생성"]
+
+    H --> I["customers 최상위 요소에 기록"]
+
+    I --> J["customer.xml"]
+```
+
+---
+
+#### 10. Spring Boot 설정
+
+`application.properties`를 작성합니다.
+
+```properties
+spring.application.name=spring-batch-xml-writer
+
+spring.datasource.url=jdbc:h2:mem:batchdb
+spring.datasource.driver-class-name=org.h2.Driver
+spring.datasource.username=sa
+spring.datasource.password=
+
+spring.sql.init.mode=always
+
+spring.batch.jdbc.initialize-schema=always
+spring.batch.job.enabled=true
+```
+
+각 설정은 다음과 같은 역할을 합니다.
+
+| 설정 | 역할 |
+|---|---|
+| spring.datasource.url | H2 데이터베이스 연결 |
+| spring.sql.init.mode | schema.sql, data.sql 초기화 |
+| spring.batch.jdbc.initialize-schema | Spring Batch 메타데이터 테이블 초기화 |
+| spring.batch.job.enabled | 애플리케이션 시작 시 Job 실행 |
+
+이번 예제에서는 H2 데이터베이스를 사용합니다.
+
+운영 환경에서는 실제 사용하는 DBMS의 JDBC 드라이버와 연결 정보를 적용하면 됩니다.
+
+---
+
+#### 11. Spring Boot 실행 클래스
+
+```java
+package com.example.batch;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BatchApplication {
+
+    public static void main(String[] args) {
+
+        SpringApplication.run(
+                BatchApplication.class,
+                args
+        );
+    }
+}
+```
+
+이제 애플리케이션을 실행합니다.
+
+```bash
+./gradlew bootRun
+```
+
+이 명령은 Spring Boot 애플리케이션을 실행합니다.
+
+정상적으로 Job이 시작되면 JdbcPagingItemReader가 Customer 데이터를 조회합니다.
+
+조회 결과는 Customer 객체로 변환되어 Chunk에 전달됩니다.
+
+StaxEventItemWriter는 해당 객체를 XML로 직렬화하여 파일에 기록합니다.
+
+---
+
+#### 12. 예상 실행 결과
+
+이번 예제에서는 110건 중 이름이 A로 시작하는 다섯 건만 조회합니다.
+
+따라서 다음 다섯 개의 Customer 객체가 Writer로 전달됩니다.
+
+```text
+Customer 7
+Customer 23
+Customer 44
+Customer 81
+Customer 105
+```
+
+Chunk Size는 5입니다.
+
+따라서 다음과 같은 Chunk가 구성됩니다.
+
+```text
+Chunk<Customer>
+
+[
+    Customer 7,
+    Customer 23,
+    Customer 44,
+    Customer 81,
+    Customer 105
+]
+```
+
+StaxEventItemWriter는 각 Customer를 XML Fragment로 변환합니다.
+
+최종적으로 `build/output/customer.xml` 파일이 생성됩니다.
+
+XML 파일의 예상 구조는 다음과 같습니다.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<customers>
+    <customer>
+        <id>7</id>
+        <firstName>Alice7</firstName>
+        <lastName>Family7</lastName>
+        <birthDate>1990-01-08</birthDate>
+    </customer>
+    <customer>
+        <id>23</id>
+        <firstName>Alice23</firstName>
+        <lastName>Family23</lastName>
+        <birthDate>1990-01-24</birthDate>
+    </customer>
+    <customer>
+        <id>44</id>
+        <firstName>Alice44</firstName>
+        <lastName>Family44</lastName>
+        <birthDate>1990-02-14</birthDate>
+    </customer>
+    <customer>
+        <id>81</id>
+        <firstName>Alice81</firstName>
+        <lastName>Family81</lastName>
+        <birthDate>1990-03-23</birthDate>
+    </customer>
+    <customer>
+        <id>105</id>
+        <firstName>Alice105</firstName>
+        <lastName>Family105</lastName>
+        <birthDate>1990-04-16</birthDate>
+    </customer>
+</customers>
+```
+
+위 XML은 이해하기 쉽도록 들여쓰기를 적용한 예상 구조입니다.
+
+실제 생성되는 XML의 공백과 줄바꿈은 Marshaller와 XMLEventWriter의 설정에 따라 달라질 수 있습니다.
+
+이러한 차이가 존재하더라도 XML 요소와 값이 동일하다면 논리적으로 같은 XML 문서입니다.
+
+---
+
+### XML 파일의 구조 확인
+
+XML은 단순한 문자열 파일과 달리 문서 구조가 중요합니다.
+
+따라서 파일이 생성되었다는 사실만으로 작업이 정상적으로 완료되었다고 판단해서는 안 됩니다.
+
+다음과 같은 사항을 확인해야 합니다.
+
+1. XML 선언이 존재하는가?
+2. 최상위 요소가 하나인가?
+3. 최상위 요소가 정상적으로 닫혔는가?
+4. Customer 요소의 개수가 일치하는가?
+5. 각 Customer의 필드 값이 정확한가?
+6. XML 특수 문자가 올바르게 처리되었는가?
+
+예를 들어 이번 예제에서는 `<customer>` 요소가 다섯 개 존재해야 합니다.
+
+```text
+customers
+    │
+    ├── customer 7
+    ├── customer 23
+    ├── customer 44
+    ├── customer 81
+    └── customer 105
+```
+
+이러한 구조를 자동으로 검증하는 테스트를 작성할 수 있습니다.
+
+---
+
+### XML 생성 결과 테스트
+
+생성된 XML 파일을 XML Parser로 읽고, 예상한 구조가 존재하는지 확인하겠습니다.
+
+```java
+package com.example.batch;
+
+import java.io.File;
+
+import javax.xml.parsers.DocumentBuilderFactory;
+
+import org.junit.jupiter.api.Test;
+
+import org.w3c.dom.Document;
+import org.w3c.dom.NodeList;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class CustomerXmlFileTest {
+
+    @Test
+    void 생성된_XML_파일의_구조를_검증한다()
+            throws Exception {
+
+        File file = new File(
+                "build/output/customer.xml"
+        );
+
+        DocumentBuilderFactory factory =
+                DocumentBuilderFactory.newInstance();
+
+        factory.setFeature(
+                "http://apache.org/xml/features/disallow-doctype-decl",
+                true
+        );
+
+        factory.setFeature(
+                "http://xml.org/sax/features/external-general-entities",
+                false
+        );
+
+        factory.setFeature(
+                "http://xml.org/sax/features/external-parameter-entities",
+                false
+        );
+
+        factory.setXIncludeAware(false);
+
+        factory.setExpandEntityReferences(false);
+
+        Document document =
+                factory.newDocumentBuilder().parse(file);
+
+        assertEquals(
+                "customers",
+                document.getDocumentElement().getTagName()
+        );
+
+        NodeList customers =
+                document.getElementsByTagName("customer");
+
+        assertEquals(
+                5,
+                customers.getLength()
+        );
+
+        NodeList firstNames =
+                document.getElementsByTagName("firstName");
+
+        assertEquals(
+                "Alice7",
+                firstNames.item(0).getTextContent()
+        );
+    }
+}
+```
+
+이 테스트는 생성된 XML 파일을 대상으로 실행하는 검증 코드입니다.
+
+따라서 테스트 실행 전에 Batch Job을 통해 출력 파일이 생성되어 있어야 합니다.
+
+실제 통합 테스트에서는 Job 실행과 XML 검증을 하나의 테스트 흐름으로 구성하는 것이 좋습니다.
+
+이번 예제에서 검증하는 항목은 다음과 같습니다.
+
+| 검증 항목 | 예상 결과 |
+|---|---|
+| 최상위 요소 | customers |
+| customer 요소 개수 | 5 |
+| 첫 번째 firstName | Alice7 |
+
+또한 XML Parser에서 외부 엔티티와 DTD 처리를 제한하여 불필요한 외부 리소스 접근을 방지하도록 설정했습니다.
+
+---
+
+### StaxEventItemWriter의 XML 출력 구조
+
+지금까지 작성한 내용을 내부 동작과 연결해 보겠습니다.
+
+Step은 StaxEventItemWriter에 Chunk를 전달합니다.
+
+```java
+writer.write(chunk);
+```
+
+이때 Chunk에는 Customer 객체 다섯 개가 존재합니다.
+
+StaxEventItemWriter는 각 Item을 반복적으로 처리합니다.
+
+내부 동작을 단순화하면 다음과 같습니다.
+
+```java
+// 실제 내부 호출 관계를 설명하기 위한 의사 코드
+
+public void write(Chunk<? extends Customer> items)
+        throws Exception {
+
+    for (Customer customer : items) {
+
+        marshaller.marshal(
+                customer,
+                xmlResult
+        );
+    }
+
+    // 출력 버퍼 처리
+}
+```
+
+실제 구현에서는 XML 이벤트 필터링, 파일 출력 상태, 예외 처리, 트랜잭션 연계 버퍼링 등이 추가로 수행됩니다.
+
+핵심은 Item마다 Marshaller의 marshal()을 호출한다는 점입니다.
+
+```text
+Customer 7
+    │
+    ▼
+marshal()
+    │
+    ▼
+<customer>...</customer>
+```
+
+이 과정이 다섯 번 반복됩니다.
+
+그리고 StaxEventItemWriter가 관리하는 `<customers>` 요소 내부에 기록됩니다.
+
+---
+
+### headerCallback()과 footerCallback()
+
+StaxEventItemWriter는 XML 문서에 추가적인 내용을 기록하기 위한 Callback을 제공합니다.
+
+대표적으로 다음 두 가지가 있습니다.
+
+```java
+.headerCallback(...)
+```
+
+```java
+.footerCallback(...)
+```
+
+FlatFileItemWriter에서도 비슷한 개념의 Callback을 제공했습니다.
+
+다만 XML에서는 단순히 문자열을 추가하는 것이 아니라 정상적인 XML 문서 구조를 유지해야 합니다.
+
+#### HeaderCallback
+
+HeaderCallback은 Item을 기록하기 전에 추가적인 XML 이벤트를 생성하는 데 사용할 수 있습니다.
+
+예를 들어 XML 문서에 생성 시스템 정보를 추가한다고 가정하겠습니다.
+
+```xml
+<customers>
+    <exportInfo>
+        <system>batch-system</system>
+    </exportInfo>
+
+    <customer>
+        ...
+    </customer>
+</customers>
+```
+
+HeaderCallback을 이용하여 이러한 XML 요소를 추가할 수 있습니다.
+
+예를 들어 다음과 같이 XML 주석을 기록할 수도 있습니다.
+
+```java
+.headerCallback(
+        writer -> writer.add(
+                XMLEventFactory.newInstance()
+                        .createComment("Customer export")
+        )
+)
+```
+
+이 코드는 XML 출력 이벤트에 주석을 추가합니다.
+
+필요한 import는 다음과 같습니다.
+
+```java
+import javax.xml.stream.XMLEventFactory;
+```
+
+#### FooterCallback
+
+FooterCallback은 모든 Item을 기록한 후 추가적인 XML 이벤트를 생성하는 데 사용할 수 있습니다.
+
+예를 들어 다음과 같은 구조입니다.
+
+```xml
+<customers>
+    <customer>...</customer>
+    <customer>...</customer>
+
+    <exportSummary>
+        <count>2</count>
+    </exportSummary>
+</customers>
+```
+
+이러한 구조를 구현하려면 실제 기록 건수를 정확하게 계산해야 합니다.
+
+특히 Job 재시작이나 Chunk 재처리가 발생할 수 있으므로 단순한 메모리 카운터에 의존하지 않는 것이 좋습니다.
+
+또한 Header와 Footer에서 생성한 요소는 XML 문서 구조를 훼손하지 않도록 설계해야 합니다.
+
+---
+
+### overwriteOutput()
+
+`overwriteOutput()`은 기존 XML 파일이 존재할 때 덮어쓸지 결정하는 설정입니다.
+
+```java
+.overwriteOutput(true)
+```
+
+기본값은 true입니다.
+
+#### overwriteOutput(true)
+
+새로운 실행에서 출력 파일이 이미 존재한다면 기존 내용을 덮어쓸 수 있습니다.
+
+예를 들어 기존 파일에 다음 데이터가 있다고 가정하겠습니다.
+
+```xml
+<customers>
+    <customer>
+        <id>1</id>
+    </customer>
+</customers>
+```
+
+새로운 Job 실행에서 ID가 2인 고객을 출력한다면 새 XML 문서로 교체할 수 있습니다.
+
+```xml
+<customers>
+    <customer>
+        <id>2</id>
+    </customer>
+</customers>
+```
+
+#### overwriteOutput(false)
+
+```java
+.overwriteOutput(false)
+```
+
+기존 출력 파일을 덮어쓰지 않도록 설정합니다.
+
+기존 파일이 존재하는 상황에서는 새로운 실행의 파일 초기화가 실패할 수 있습니다.
+
+여기서 중요한 점은 **overwriteOutput(false)가 기존 XML 문서의 마지막에 데이터를 추가하는 기능은 아니라는 사실**입니다.
+
+XML은 문서 전체의 최상위 요소를 하나로 유지해야 합니다.
+
+따라서 기존 XML 문서 끝에 단순히 새로운 XML 문서를 추가하면 정상적인 XML이 되지 않을 수 있습니다.
+
+예를 들어 다음 구조는 잘못된 XML입니다.
+
+```xml
+<customers>
+    <customer>
+        <id>1</id>
+    </customer>
+</customers>
+
+<customers>
+    <customer>
+        <id>2</id>
+    </customer>
+</customers>
+```
+
+최상위 요소가 두 개이기 때문입니다.
+
+따라서 XML 파일에 새로운 데이터를 추가해야 한다면 기존 문서를 읽어 다시 생성하거나, 별도의 XML 병합 처리를 설계하는 것이 적절합니다.
+
+---
+
+### saveState()와 ExecutionContext
+
+StaxEventItemWriter는 ItemStream 기능을 제공합니다.
+
+따라서 다음과 같은 생명주기를 가집니다.
+
+```text
+open()
+   │
+   ▼
+write()
+   │
+   ▼
+update()
+   │
+   ▼
+close()
+```
+
+각 메서드의 역할은 다음과 같습니다.
+
+| 메서드 | 역할 |
+|---|---|
+| open() | XML 출력 리소스 준비 및 상태 복원 |
+| write() | Chunk의 Item을 XML로 직렬화 |
+| update() | 출력 상태를 ExecutionContext에 저장 |
+| close() | XML 문서를 마무리하고 리소스 정리 |
+
+여기서 중요한 설정은 다음과 같습니다.
+
+```java
+.saveState(true)
+```
+
+이 설정은 XML 출력 상태를 ExecutionContext에 저장하도록 합니다.
+
+#### 재시작 상황
+
+예를 들어 전체 고객 데이터가 100건이라고 가정하겠습니다.
+
+Chunk Size는 10입니다.
+
+```text
+Chunk 1
+
+Customer 1 ~ 10
+
+COMMIT
+```
+
+첫 번째 Chunk는 정상적으로 완료되었습니다.
+
+```text
+Chunk 2
+
+Customer 11 ~ 20
+
+COMMIT
+```
+
+두 번째 Chunk도 정상적으로 완료되었습니다.
+
+이후 세 번째 Chunk에서 오류가 발생했습니다.
+
+```text
+Chunk 3
+
+Customer 21 ~ 30
+
+ERROR
+```
+
+이 경우 Spring Batch는 마지막으로 정상 커밋된 실행 상태를 기준으로 재시작을 시도할 수 있습니다.
+
+StaxEventItemWriter는 ExecutionContext에 저장된 출력 상태를 이용하여 기존 파일의 기록 위치를 복원합니다.
+
+단순히 XML 문서 끝에 내용을 추가하는 것이 아니라 이전 실행의 체크포인트 정보를 활용합니다.
+
+다만 실제 재시작이 성공하려면 다음 조건도 함께 충족해야 합니다.
+
+- 출력 파일이 이전 실행 이후 임의로 변경되지 않아야 합니다.
+- Reader도 재시작 가능한 상태를 유지해야 합니다.
+- JobRepository의 메타데이터가 보존되어야 합니다.
+- 동일한 JobInstance의 정상적인 재시작이어야 합니다.
+- 파일 출력 상태와 Chunk 커밋 상태가 일관성을 유지해야 합니다.
+
+따라서 saveState(true)만 설정했다고 모든 장애 상황에서 재시작이 보장되는 것은 아닙니다.
+
+---
+
+### transactional() 설정과 XML 파일 쓰기
+
+StaxEventItemWriter는 다음 설정을 제공합니다.
+
+```java
+.transactional(true)
+```
+
+이 설정은 Writer가 트랜잭션에 참여하여 출력 내용을 가능한 한 늦게 반영하도록 하는 기능입니다.
+
+Spring Batch 6.x의 Builder API에서 `transactional()`의 기본값은 false입니다.
+
+따라서 이번 예제에서는 의도를 명확하게 하기 위해 true를 지정했습니다.
+
+#### transactional(false)
+
+```java
+.transactional(false)
+```
+
+별도의 트랜잭션 연계 출력 지연 기능을 활성화하지 않습니다.
+
+#### transactional(true)
+
+```java
+.transactional(true)
+```
+
+트랜잭션이 활성화된 경우 출력 버퍼의 반영 시점을 트랜잭션 완료 과정과 연계합니다.
+
+이러한 기능은 Chunk 처리 중 발생하는 예외에 대응하는 데 도움이 될 수 있습니다.
+
+다만 파일 시스템에는 데이터베이스와 동일한 트랜잭션 기능이 존재하지 않습니다.
+
+따라서 다음과 같은 상황은 별도로 고려해야 합니다.
+
+```text
+Chunk 처리
+    │
+    ▼
+XML 데이터 기록
+    │
+    ▼
+예상하지 못한 프로세스 종료
+    │
+    ▼
+XML 문서가 완성되지 않았을 가능성
+```
+
+특히 XML 문서의 최상위 요소는 Writer가 정상적으로 종료되어야 닫힐 수 있습니다.
+
+따라서 프로세스가 비정상적으로 종료되면 출력 파일이 완전한 XML 문서가 아닐 수 있습니다.
+
+이러한 위험을 줄이려면 임시 파일에 출력한 뒤 Job 완료 후 최종 파일로 변경하는 방식을 고려할 수 있습니다.
+
+---
+
+### StaxEventItemWriter와 FlatFileItemWriter 비교
+
+앞서 살펴본 FlatFileItemWriter와 비교하면 다음과 같습니다.
+
+| 구분 | FlatFileItemWriter | StaxEventItemWriter |
+|---|---|---|
+| 출력 형식 | 텍스트 | XML |
+| 객체 변환 | LineAggregator | Marshaller |
+| 필드 추출 | FieldExtractor | XML 매핑 규칙 |
+| 파일 기록 | 텍스트 기반 출력 | StAX 이벤트 기반 출력 |
+| 주요 설정 | resource, lineAggregator | resource, marshaller, rootTagName |
+| 최상위 구조 | 일반적으로 없음 | XML 최상위 요소 필요 |
+| Header/Footer | 지원 | 지원 |
+| 재시작 | 지원 | 지원 |
+| 기존 파일 정책 | append, shouldDeleteIfExists | overwriteOutput |
+| 주요 주의사항 | 구분자 및 인코딩 | XML 구조 및 직렬화 |
+
+두 구현체 모두 Java 객체를 파일에 기록하는 역할을 담당합니다.
+
+하지만 객체를 문자열로 변환하는 방식은 다릅니다.
+
+FlatFileItemWriter는 LineAggregator를 사용합니다.
+
+StaxEventItemWriter는 Marshaller를 사용합니다.
+
+이 차이를 이해하면 파일 출력 구현체들의 구조를 쉽게 비교할 수 있습니다.
+
+---
+
+### 실무에서의 활용
+
+#### 1. XML 전체의 최상위 요소와 Item 요소를 명확하게 구분
+
+XML을 생성할 때 가장 먼저 결정해야 하는 것은 문서 구조입니다.
+
+예를 들어 다음과 같은 구조를 요구한다고 가정하겠습니다.
+
+```xml
+<customers>
+    <customer>
+        ...
+    </customer>
+</customers>
+```
+
+여기서 customers는 문서 전체를 감싸는 요소입니다.
+
+customer는 개별 Item을 나타내는 요소입니다.
+
+따라서 각각 다른 설정으로 관리해야 합니다.
+
+```java
+.rootTagName("customers")
+```
+
+```java
+marshaller.setAliases(
+        Map.of(
+                "customer",
+                Customer.class
+        )
+);
+```
+
+두 설정을 혼동하면 의도하지 않은 XML 구조가 생성될 수 있습니다.
+
+---
+
+#### 2. XML 직렬화 라이브러리와 객체 모델을 분리
+
+실무에서는 데이터베이스 엔티티를 XML로 직접 직렬화하는 것보다 출력 전용 DTO를 사용하는 것이 유리할 수 있습니다.
+
+예를 들어 JPA 엔티티에 복잡한 연관관계가 존재한다면 객체 그래프 전체가 직렬화 대상이 될 수 있습니다.
+
+이 경우 다음과 같은 문제가 발생할 수 있습니다.
+
+- 불필요한 필드 출력
+- 순환 참조
+- 민감한 정보 노출
+- 연관 객체에 따른 출력 크기 증가
+- 외부 XML 규격과 도메인 모델의 결합
+
+따라서 XML 출력 전용 객체를 정의할 수 있습니다.
+
+```java
+public record CustomerXmlDto(
+        Long id,
+        String firstName,
+        String lastName,
+        String birthDate
+) {
+}
+```
+
+ItemProcessor에서 도메인 객체를 출력 DTO로 변환하면 데이터 조회 구조와 XML 출력 규격을 분리할 수 있습니다.
+
+---
+
+#### 3. XML 특수 문자를 올바르게 처리
+
+XML에서는 일부 문자가 특별한 의미를 가집니다.
+
+대표적인 문자는 다음과 같습니다.
+
+| 문자 | XML 표현 |
+|---|---|
+| `&` | `&amp;` |
+| `<` | `&lt;` |
+| `>` | `&gt;` |
+| `"` | `&quot;` |
+
+예를 들어 고객 이름에 다음 문자열이 포함되어 있다고 가정하겠습니다.
+
+```text
+Tom & Jerry
+```
+
+이를 XML 요소에 그대로 삽입하면 문제가 발생할 수 있습니다.
+
+```xml
+<firstName>Tom & Jerry</firstName>
+```
+
+정상적인 XML에서는 다음과 같이 표현해야 합니다.
+
+```xml
+<firstName>Tom &amp; Jerry</firstName>
+```
+
+Marshaller는 이러한 XML 문자 처리 기능을 제공합니다.
+
+하지만 커스텀 XML 문자열을 직접 생성한다면 특수 문자 이스케이프를 개발자가 직접 처리해야 할 수 있습니다.
+
+따라서 가능한 한 표준 Marshaller를 활용하는 것이 좋습니다.
+
+---
+
+#### 4. 대량 XML 출력 시 전체 문서를 메모리에 보관하지 않도록 설계
+
+XML을 생성할 때 DOM 기반으로 전체 문서를 메모리에 구성할 수도 있습니다.
+
+하지만 데이터량이 많아지면 메모리 사용량이 증가할 수 있습니다.
+
+StaxEventItemWriter는 StAX 기반의 이벤트 기록 방식을 사용합니다.
+
+따라서 모든 Customer 객체를 하나의 DOM 트리로 구성하지 않고 XML을 생성할 수 있습니다.
+
+```text
+Customer 1
+    │
+    ▼
+XML 기록
+
+Customer 2
+    │
+    ▼
+XML 기록
+
+Customer 3
+    │
+    ▼
+XML 기록
+```
+
+다만 Chunk에 포함된 Item과 Marshaller가 사용하는 임시 객체는 여전히 메모리를 사용합니다.
+
+따라서 대용량 데이터 처리에서는 Chunk Size와 객체 크기를 함께 고려해야 합니다.
+
+---
+
+#### 5. XML 파일 생성과 외부 시스템 공개를 분리
+
+XML 문서는 최상위 요소가 정상적으로 닫혀야 유효한 문서가 됩니다.
+
+하지만 배치가 실행되는 동안에는 해당 요소가 아직 닫히지 않았을 수 있습니다.
+
+이때 다른 시스템이 파일을 읽으면 불완전한 XML을 전달받을 가능성이 있습니다.
+
+따라서 다음과 같은 구조를 고려할 수 있습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch 시작"] --> B["customer.xml.tmp 생성"]
+
+    B --> C["XML Fragment 기록"]
+
+    C --> D["XML 문서 종료"]
+
+    D --> E["XML 구조 검증"]
+
+    E --> F{"Job 정상 완료?"}
+
+    F -->|"예"| G["customer.xml로 변경"]
+
+    F -->|"아니요"| H["임시 파일 유지 또는 정리"]
+
+    G --> I["외부 시스템 공개"]
+```
+
+이러한 방식은 불완전한 XML 문서가 외부 시스템으로 전달되는 문제를 줄일 수 있습니다.
+
+---
+
+#### 6. XML 스키마 검증을 고려
+
+외부 시스템이 XML Schema Definition(XSD)을 제공하는 경우가 있습니다.
+
+예를 들어 XML 구조가 다음과 같이 정의되어 있다고 가정하겠습니다.
+
+```xml
+<customers>
+    <customer>
+        <id>...</id>
+        <firstName>...</firstName>
+        <lastName>...</lastName>
+        <birthDate>...</birthDate>
+    </customer>
+</customers>
+```
+
+이때 실제 출력 XML이 XSD의 규칙을 만족하는지 검증할 수 있습니다.
+
+검증 대상에는 다음과 같은 요소가 포함될 수 있습니다.
+
+- 필수 요소 존재 여부
+- 요소 순서
+- 데이터 타입
+- 문자열 최대 길이
+- 날짜 형식
+- 요소의 반복 횟수
+- 네임스페이스
+
+이러한 검증은 단순히 XML을 생성하는 것보다 더 중요한 품질 보증 단계가 될 수 있습니다.
+
+---
+
+#### 7. XML 생성 결과의 건수를 검증
+
+이번 예제에서는 Customer 다섯 건을 조회했습니다.
+
+따라서 XML에도 `<customer>` 요소가 다섯 개 존재해야 합니다.
+
+```text
+Read Count  = 5
+
+Write Count = 5
+
+XML customer 요소 = 5
+```
+
+이 세 값이 일치하는지 확인하면 데이터 누락 여부를 검증하는 데 도움이 됩니다.
+
+다만 ItemProcessor가 특정 데이터를 필터링하는 구조라면 Read Count와 Write Count가 다를 수 있습니다.
+
+따라서 실제 처리 정책을 기준으로 검증해야 합니다.
+
+---
+
+#### 8. XML 생성 실패 원인을 구분
+
+StaxEventItemWriter에서 발생할 수 있는 오류는 크게 세 가지로 구분할 수 있습니다.
+
+| 오류 유형 | 예시 |
+|---|---|
+| 객체 매핑 오류 | 지원하지 않는 객체 타입, Converter 오류 |
+| XML 생성 오류 | 유효하지 않은 XML 구조 |
+| 파일 I/O 오류 | 쓰기 권한 부족, 디스크 공간 부족 |
+
+이러한 오류를 모두 동일하게 처리하기보다 원인을 구분하여 기록하는 것이 좋습니다.
+
+특히 외부 시스템으로 파일을 전송하는 작업에서는 데이터 변환 오류와 실제 파일 기록 오류를 별도로 모니터링하는 것이 유용합니다.
+
+---
+
+#### 9. XML 파일의 덮어쓰기 정책을 명확하게 관리
+
+StaxEventItemWriter는 overwriteOutput을 제공합니다.
+
+하지만 여러 Job 실행이 동일한 출력 파일을 사용한다면 파일 충돌이 발생할 수 있습니다.
+
+예를 들어 두 Job이 모두 다음 경로를 사용한다고 가정하겠습니다.
+
+```text
+build/output/customer.xml
+```
+
+동시에 실행되면 한 Job이 다른 Job의 출력 파일을 덮어쓸 가능성이 있습니다.
+
+따라서 실무에서는 실행일이나 Job Parameters를 이용하여 출력 파일명을 구분할 수 있습니다.
+
+```text
+customer_20261210_001.xml
+
+customer_20261210_002.xml
+
+customer_20261211_001.xml
+```
+
+이러한 방식은 파일 덮어쓰기와 동시 실행 문제를 줄이는 데 도움이 됩니다.
+
+---
+
+#### 10. 멀티스레드 환경에서 Writer 공유에 주의
+
+StaxEventItemWriter는 기본적으로 스레드 안전성을 보장하지 않습니다.
+
+여러 스레드가 하나의 Writer를 공유하여 XML 이벤트를 동시에 기록하면 출력 순서와 문서 구조에 문제가 발생할 수 있습니다.
+
+예를 들어 다음과 같은 문제가 발생할 수 있습니다.
+
+```xml
+<customer>
+    <id>1</id>
+<customer>
+    <id>2</id>
+</customer>
+</customer>
+```
+
+이러한 구조는 의도하지 않은 XML 중첩을 발생시킵니다.
+
+따라서 여러 스레드가 동시에 XML을 생성해야 한다면 각 Partition이 독립적인 파일을 생성하도록 구성하는 방식을 고려할 수 있습니다.
+
+이후 별도의 단계에서 XML을 병합하는 방법도 가능합니다.
+
+다만 XML 병합 시에는 각 파일의 XML 선언과 최상위 요소를 그대로 연결하지 않도록 주의해야 합니다.
+
+---
+
+#### 11. 파일 생성 과정의 트랜잭션과 재시작 정책을 함께 설계
+
+StaxEventItemWriter는 ExecutionContext를 이용한 재시작 기능을 제공합니다.
+
+하지만 XML 파일은 데이터베이스 테이블과 다르게 관리됩니다.
+
+예를 들어 데이터베이스 트랜잭션이 롤백되더라도 이미 외부로 전송된 XML 파일은 자동으로 회수되지 않습니다.
+
+따라서 다음 세 가지를 구분해야 합니다.
+
+| 구분 | 의미 |
+|---|---|
+| Chunk Commit | Spring Batch의 처리 단위 확정 |
+| XML 파일 기록 | 파일 시스템에 출력 데이터 반영 |
+| 외부 시스템 전송 | 생성된 파일을 외부에 전달 |
+
+이러한 단계를 명확하게 분리해야 장애가 발생했을 때 어느 작업을 재시도해야 하는지 판단하기 쉽습니다.
+
+---
+
+#### 12. XML 생성용 Marshaller의 보안 설정 확인
+
+XStreamMarshaller는 편리하지만 역직렬화 기능을 함께 제공합니다.
+
+특히 외부에서 받은 XML을 객체로 변환하는 경우에는 허용하지 않은 타입이 생성되지 않도록 제한해야 합니다.
+
+따라서 다음과 같은 설정을 고려할 수 있습니다.
+
+```java
+marshaller.setSupportedClasses(
+        Customer.class
+);
+```
+
+하지만 이 설정 하나만으로 모든 역직렬화 보안 문제가 해결되는 것은 아닙니다.
+
+외부 XML을 역직렬화하는 경우에는 실제 허용 타입과 Converter, XML Parser의 외부 엔티티 설정 등을 함께 검토해야 합니다.
+
+단순한 출력 전용 XML 변환이라면 복잡한 역직렬화 기능을 사용하지 않는 구조도 고려할 수 있습니다.
+
+---
+
+### StaxEventItemWriter와 다른 ItemWriter 비교
+
+지금까지 살펴본 주요 ItemWriter 구현체를 비교하겠습니다.
+
+| 구분 | FlatFileItemWriter | StaxEventItemWriter | JsonFileItemWriter |
+|---|---|---|---|
+| 출력 형식 | CSV, TXT | XML | JSON |
+| 변환 도구 | LineAggregator | Marshaller | JsonObjectMarshaller |
+| 데이터 구조 | 행 기반 | 계층형 | 객체·배열 기반 |
+| 복잡한 중첩 구조 | 제한적 | 지원 | 지원 |
+| 주요 설정 | delimiter, format | marshaller, rootTagName | jsonObjectMarshaller |
+| 출력 특성 | 단순한 데이터 교환 | 구조화된 XML 문서 | JSON 문서 |
+| 대표 활용 | 정산·대사 파일 | XML 기반 외부 연동 | API·데이터 교환 |
+
+FlatFileItemWriter는 행과 컬럼으로 표현되는 데이터를 기록하는 데 적합합니다.
+
+StaxEventItemWriter는 계층 구조를 가지는 XML 문서를 생성하는 데 적합합니다.
+
+JsonFileItemWriter는 JSON 형식의 데이터를 생성하는 데 적합합니다.
+
+어떤 Writer를 사용할지는 외부 시스템이 요구하는 파일 형식과 데이터 구조에 따라 결정해야 합니다.
+
+---
+
+### 전체 구조
+
+지금까지 살펴본 StaxEventItemWriter의 전체 처리 과정을 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Job"] --> B["Step"]
+
+    B --> C["JdbcPagingItemReader"]
+
+    C --> D["Database 조회"]
+
+    D --> E["RowMapper"]
+
+    E --> F["Customer 객체"]
+
+    F --> G["Chunk<Customer>"]
+
+    G --> H["StaxEventItemWriter"]
+
+    H --> I["XStreamMarshaller"]
+
+    I --> J["marshal(Customer)"]
+
+    J --> K["XML 이벤트 생성"]
+
+    K --> L["StartDocument / EndDocument 필터링"]
+
+    L --> M["XMLEventWriter"]
+
+    M --> N["XML Fragment 기록"]
+
+    N --> O["customers 최상위 요소"]
+
+    O --> P["customer.xml"]
+
+    H --> Q["ExecutionContext"]
+
+    Q --> R["재시작 상태 관리"]
+```
+
+각 구성 요소의 역할은 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| JdbcPagingItemReader | 데이터베이스에서 고객 데이터 조회 |
+| RowMapper | 조회 결과를 Customer 객체로 변환 |
+| Chunk | 여러 Customer 객체를 처리 단위로 구성 |
+| StaxEventItemWriter | XML 파일 기록 |
+| Marshaller | Java 객체를 XML로 직렬화 |
+| XStreamMarshaller | XStream 기반 직렬화 수행 |
+| XMLEventWriter | XML 이벤트를 출력 스트림에 기록 |
+| Resource | 출력 파일 지정 |
+| rootTagName | XML 문서의 최상위 요소 지정 |
+| overwriteOutput | 기존 출력 파일 덮어쓰기 정책 |
+| ExecutionContext | XML 출력 상태 저장 및 재시작 |
+
+핵심은 StaxEventItemWriter가 직접 Java 객체의 필드를 하나씩 XML 문자열로 결합하지 않는다는 점입니다.
+
+객체를 XML로 변환하는 작업은 Marshaller에 위임합니다.
+
+Marshaller가 생성한 XML 이벤트는 XMLEventWriter를 통해 실제 출력 파일에 기록됩니다.
+
+StaxEventItemWriter는 XML 문서 전체의 구조와 출력 리소스를 관리합니다.
+
+---
+
+### 정리
+
+Spring Batch의 `StaxEventItemWriter`는 Java 객체를 XML 파일로 변환하고 기록하는 ItemWriter 구현체입니다.
+
+StaxEventItemReader가 XML을 읽어 Java 객체로 변환한다면, StaxEventItemWriter는 Java 객체를 전달받아 XML 문서로 변환합니다.
+
+이 과정에서 가장 중요한 요소는 Resource, Marshaller, rootTagName입니다.
+
+Resource는 XML 파일의 출력 위치를 결정합니다.
+
+Marshaller는 Java 객체를 XML로 직렬화합니다.
+
+rootTagName은 XML 문서 전체의 최상위 요소를 지정합니다.
+
+이번 예제에서는 Customer 객체를 XML로 변환하기 위해 XStreamMarshaller를 사용했습니다.
+
+```java
+marshaller.setAliases(
+        Map.of(
+                "customer",
+                Customer.class
+        )
+);
+```
+
+이 설정은 Customer 객체를 `<customer>`라는 XML 요소로 변환하도록 지정합니다.
+
+반면 다음 설정은 XML 문서 전체를 감싸는 요소를 지정합니다.
+
+```java
+.rootTagName("customers")
+```
+
+따라서 최종 XML은 다음과 같은 구조를 가집니다.
+
+```xml
+<customers>
+    <customer>...</customer>
+    <customer>...</customer>
+    <customer>...</customer>
+</customers>
+```
+
+StaxEventItemWriter는 Chunk에 포함된 Item을 하나씩 Marshaller에 전달합니다.
+
+Marshaller는 각 Item을 XML로 직렬화합니다.
+
+이때 각 Item의 StartDocument와 EndDocument 이벤트는 필터링하여 하나의 XML 문서 안에 여러 Fragment를 구성할 수 있도록 처리합니다.
+
+또한 StaxEventItemWriter는 ItemStream 기능을 제공하므로 open(), update(), close()를 통해 파일 출력 리소스와 재시작 상태를 관리할 수 있습니다.
+
+하지만 XML 파일은 데이터베이스와 동일한 트랜잭션 기능을 제공하지 않습니다.
+
+따라서 실제 운영 환경에서는 파일 기록과 Job 성공 여부, 외부 시스템 공개 시점을 분리하는 것이 중요합니다.
+
+또한 StaxEventItemWriter는 기본적으로 스레드 안전성을 보장하지 않으므로 멀티스레드 환경에서 하나의 Writer를 공유하는 방식에는 주의해야 합니다.
+
+대용량 XML 파일을 안정적으로 생성하려면 **객체 직렬화 방식, XML 문서 구조, Chunk 처리, 재시작 상태, 파일 덮어쓰기 정책, 트랜잭션, 출력 파일 검증 및 외부 전송 과정까지 함께 고려해야 합니다.**
+
+#### 한 줄 요약
+
+**StaxEventItemWriter는 Spring OXM의 Marshaller를 이용하여 Java 객체를 XML Fragment로 직렬화하고, XMLEventWriter를 통해 여러 Fragment를 하나의 XML 문서에 기록하는 Spring Batch의 XML 기반 ItemWriter로, Resource·Marshaller·rootTagName 설정과 재시작 및 파일 출력 정책을 함께 관리해야 합니다.**
