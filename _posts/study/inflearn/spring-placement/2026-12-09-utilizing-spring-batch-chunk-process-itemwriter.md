@@ -18389,3 +18389,2460 @@ Flush는 영속성 컨텍스트의 변경 내용을 데이터베이스에 반영
 #### 한 줄 요약
 
 **JpaItemWriter는 Chunk에 포함된 JPA Entity를 EntityManager의 persist() 또는 merge()로 처리한 후 flush()를 수행하는 Spring Batch의 ItemWriter로, 기본 저장 방식은 merge()이며 Entity 상태 관리와 트랜잭션, 영속성 컨텍스트 Clear 및 Hibernate JDBC Batch 최적화를 함께 고려해야 합니다.**
+
+
+## ItemWriterAdapter
+
+
+### Spring Batch ItemWriterAdapter의 개념과 내부 동작 및 기존 Service 재사용 방법
+
+Spring Batch는 데이터를 읽고 처리한 후 저장하기 위한 다양한 ItemWriter 구현체를 제공합니다.
+
+대표적인 구현체는 다음과 같습니다.
+
+| 구현체 | 역할 |
+|---|---|
+| `FlatFileItemWriter` | Java 객체를 텍스트 파일로 기록 |
+| `StaxEventItemWriter` | Java 객체를 XML 파일로 기록 |
+| `JsonFileItemWriter` | Java 객체를 JSON 파일로 기록 |
+| `JdbcBatchItemWriter` | JDBC Batch를 이용하여 데이터베이스에 기록 |
+| `JpaItemWriter` | JPA EntityManager를 이용하여 Entity 저장 |
+| `ItemWriterAdapter` | 기존 Service나 DAO의 메서드에 쓰기 작업 위임 |
+
+일반적인 ItemWriter는 Spring Batch에서 제공하는 구현체를 사용하거나, 개발자가 ItemWriter 인터페이스를 직접 구현하는 방식으로 구성합니다.
+
+하지만 이미 운영 중인 애플리케이션에 데이터를 저장하는 Service나 DAO가 존재한다면 어떨까요?
+
+예를 들어 다음과 같은 서비스가 있다고 가정하겠습니다.
+
+```java
+@Service
+public class CustomService {
+
+    public void customWrite(String item) {
+        System.out.println("데이터 저장: " + item);
+    }
+}
+```
+
+이 서비스는 Spring Batch와 관계없이 기존 애플리케이션에서 사용하고 있는 서비스입니다.
+
+이제 이 서비스를 Spring Batch에서도 사용하고 싶다고 가정하겠습니다.
+
+가장 단순한 방법은 ItemWriter 인터페이스를 구현하고, 해당 서비스의 메서드를 직접 호출하는 것입니다.
+
+```java
+public class CustomItemWriter
+        implements ItemWriter<String> {
+
+    private final CustomService customService;
+
+    public CustomItemWriter(CustomService customService) {
+        this.customService = customService;
+    }
+
+    @Override
+    public void write(Chunk<? extends String> chunk) {
+
+        for (String item : chunk) {
+            customService.customWrite(item);
+        }
+    }
+}
+```
+
+이 방법도 정상적인 구현입니다.
+
+하지만 단순히 기존 서비스의 메서드를 호출하는 것이 목적이라면, 별도의 ItemWriter 클래스를 작성하는 것이 불필요한 중복 코드가 될 수 있습니다.
+
+Spring Batch는 이러한 문제를 해결하기 위해 `ItemWriterAdapter`를 제공합니다.
+
+ItemWriterAdapter를 사용하면 다음과 같이 기존 서비스 객체와 호출할 메서드 이름만 설정하면 됩니다.
+
+```java
+@Bean
+public ItemWriterAdapter<String> itemWriterAdapter(
+        CustomService customService
+) {
+
+    ItemWriterAdapter<String> adapter =
+            new ItemWriterAdapter<>();
+
+    adapter.setTargetObject(customService);
+    adapter.setTargetMethod("customWrite");
+
+    return adapter;
+}
+```
+
+이제 Spring Batch는 ItemWriterAdapter를 통해 CustomService의 customWrite()를 호출할 수 있습니다.
+
+전체적인 구조는 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["ItemReader"] --> B["Chunk"]
+    B --> C["ItemWriterAdapter"]
+    C --> D["CustomService"]
+    D --> E["customWrite(item)"]
+    E --> F["기존 비즈니스 로직 실행"]
+```
+
+이처럼 ItemWriterAdapter는 Spring Batch와 기존 서비스 사이에서 중간 연결 역할을 수행합니다.
+
+---
+
+### 개념
+
+#### ItemWriterAdapter란?
+
+`ItemWriterAdapter<T>`는 Spring Batch의 ItemWriter 인터페이스와 기존 Java 객체의 메서드를 연결하는 어댑터 구현체입니다.
+
+기존 Service나 DAO가 ItemWriter 인터페이스를 구현하지 않아도 해당 객체의 메서드를 ItemWriter의 쓰기 작업으로 사용할 수 있도록 합니다.
+
+여기서 핵심은 **위임(Delegation)**입니다.
+
+위임은 어떤 객체가 직접 작업을 처리하지 않고, 다른 객체에 해당 작업을 맡기는 설계 방식입니다.
+
+ItemWriterAdapter는 전달받은 Item을 직접 저장하지 않습니다.
+
+대신 설정된 객체의 메서드를 호출합니다.
+
+예를 들어 다음과 같은 서비스가 있다고 가정하겠습니다.
+
+```java
+public class CustomerService {
+
+    public void saveCustomer(Customer customer) {
+
+        // 기존 고객 저장 로직
+    }
+}
+```
+
+이 서비스는 Spring Batch의 ItemWriter를 구현하지 않습니다.
+
+하지만 ItemWriterAdapter를 사용하면 다음과 같이 연결할 수 있습니다.
+
+```java
+ItemWriterAdapter<Customer> adapter =
+        new ItemWriterAdapter<>();
+
+adapter.setTargetObject(customerService);
+adapter.setTargetMethod("saveCustomer");
+```
+
+이후 Spring Batch가 ItemWriterAdapter의 write()를 호출하면 CustomerService의 saveCustomer()가 실행됩니다.
+
+#### 핵심 특징
+
+| 특징 | 설명 |
+|---|---|
+| 구현체 | ItemWriterAdapter |
+| 주요 인터페이스 | ItemWriter |
+| 상위 클래스 | AbstractMethodInvokingDelegator |
+| 대상 객체 | 기존 Service, DAO 등 |
+| 호출 메서드 | targetMethod에 지정 |
+| 호출 방식 | Reflection 기반 동적 메서드 호출 |
+| 처리 단위 | Item 하나씩 위임 |
+| 입력 데이터 | Chunk |
+| 기존 코드 변경 | 일반적으로 불필요 |
+| 주요 목적 | 기존 비즈니스 로직 재사용 |
+
+여기서 중요한 점은 ItemWriterAdapter가 Chunk 전체를 기존 서비스에 전달하지 않는다는 사실입니다.
+
+Chunk에 포함된 Item을 하나씩 꺼내 기존 서비스의 메서드에 전달합니다.
+
+이 부분을 정확하게 이해해야 합니다.
+
+---
+
+### 왜 ItemWriterAdapter를 사용하는가?
+
+#### 1. 기존 Service나 DAO를 재사용하기 위해
+
+이미 운영 중인 시스템에는 다양한 비즈니스 로직이 존재합니다.
+
+예를 들어 다음과 같은 서비스가 있다고 가정하겠습니다.
+
+```java
+@Service
+public class OrderService {
+
+    public void completeOrder(Order order) {
+
+        // 주문 상태 변경
+        // 결제 정보 확인
+        // 주문 완료 처리
+    }
+}
+```
+
+이 서비스는 일반적인 API에서도 사용될 수 있습니다.
+
+```text
+REST API
+    │
+    ▼
+OrderService.completeOrder()
+```
+
+그런데 특정 날짜에 완료되지 않은 주문을 일괄 처리하는 배치가 필요해졌다고 가정하겠습니다.
+
+이때 Spring Batch에서 동일한 로직을 다시 구현하면 비즈니스 규칙이 중복됩니다.
+
+```text
+REST API
+    │
+    ▼
+OrderService
+
+Spring Batch
+    │
+    ▼
+별도 주문 완료 로직
+```
+
+이렇게 두 개의 로직이 존재하면 한쪽만 수정되는 문제가 발생할 수 있습니다.
+
+반면 ItemWriterAdapter를 사용하면 다음과 같은 구조가 가능합니다.
+
+```mermaid
+flowchart TD
+    A["REST API"] --> C["OrderService"]
+    B["Spring Batch"] --> D["ItemWriterAdapter"]
+    D --> C
+    C --> E["주문 완료 비즈니스 로직"]
+```
+
+기존 서비스의 비즈니스 로직을 유지하면서 Spring Batch에서도 재사용할 수 있습니다.
+
+#### 2. 기존 코드의 변경을 최소화하기 위해
+
+레거시 시스템에는 Spring Batch의 ItemWriter 인터페이스를 구현하지 않은 서비스가 많습니다.
+
+예를 들어 다음과 같은 메서드가 있다고 가정하겠습니다.
+
+```java
+public void updateStatus(Long customerId) {
+
+    // 상태 변경
+}
+```
+
+Spring Batch를 도입하기 위해 기존 서비스가 ItemWriter 인터페이스를 구현하도록 변경할 필요는 없습니다.
+
+ItemWriterAdapter를 이용하여 호출 대상 객체와 메서드를 지정하면 됩니다.
+
+이러한 방식은 기존 시스템의 구조를 유지하면서 배치 기능을 추가할 때 유용합니다.
+
+#### 3. Spring Batch와 비즈니스 로직의 결합을 줄이기 위해
+
+기존 서비스가 Spring Batch를 직접 의존하지 않도록 할 수 있습니다.
+
+예를 들어 다음과 같은 구조입니다.
+
+```text
+Spring Batch
+    │
+    ▼
+ItemWriterAdapter
+    │
+    ▼
+Business Service
+    │
+    ▼
+Repository
+```
+
+Business Service는 Spring Batch의 Chunk나 ItemWriter 인터페이스를 알 필요가 없습니다.
+
+단지 전달받은 객체를 처리하면 됩니다.
+
+이러한 구조는 비즈니스 로직과 배치 실행 로직을 분리하는 데 도움이 됩니다.
+
+---
+
+### ItemWriterAdapter와 ItemReaderAdapter의 차이
+
+ItemWriterAdapter는 앞서 살펴본 ItemReaderAdapter와 매우 유사한 구조를 가지고 있습니다.
+
+두 구현체 모두 `AbstractMethodInvokingDelegator`를 상속합니다.
+
+하지만 위임하는 작업의 방향은 다릅니다.
+
+#### ItemReaderAdapter
+
+ItemReaderAdapter는 기존 서비스에서 데이터를 하나씩 가져오는 역할을 합니다.
+
+```text
+Spring Batch
+    │
+    ▼
+ItemReaderAdapter.read()
+    │
+    ▼
+CustomService.read()
+    │
+    ▼
+Item 반환
+```
+
+예를 들어 다음과 같은 서비스를 사용할 수 있습니다.
+
+```java
+public String read() {
+
+    return "item";
+}
+```
+
+ItemReaderAdapter는 해당 메서드를 호출하여 Item을 반환받습니다.
+
+여기서 기존 서비스의 메서드는 데이터가 더 이상 존재하지 않을 때 null을 반환해야 합니다.
+
+Spring Batch의 ItemReader가 null을 데이터 종료 신호로 사용하기 때문입니다.
+
+#### ItemWriterAdapter
+
+반대로 ItemWriterAdapter는 기존 서비스에 Item을 전달합니다.
+
+```text
+Spring Batch
+    │
+    ▼
+ItemWriterAdapter.write(Chunk)
+    │
+    ▼
+CustomService.customWrite(item)
+    │
+    ▼
+데이터 처리
+```
+
+ItemWriterAdapter는 Chunk에 포함된 각 Item을 기존 서비스로 전달합니다.
+
+#### 비교
+
+| 구분 | ItemReaderAdapter | ItemWriterAdapter |
+|---|---|---|
+| 역할 | 기존 서비스에서 데이터 읽기 | 기존 서비스에 데이터 쓰기 |
+| 핵심 메서드 | read() | write() |
+| 위임 메서드의 입력 | 일반적으로 인자 없음 | Item 하나 |
+| 위임 메서드의 반환 | Item 또는 null | 일반적으로 void |
+| 데이터 방향 | Service → Spring Batch | Spring Batch → Service |
+| 공통 상위 클래스 | AbstractMethodInvokingDelegator | AbstractMethodInvokingDelegator |
+| 메서드 호출 | Reflection | Reflection |
+
+두 구현체는 같은 위임 구조를 사용하지만, ItemReaderAdapter는 데이터를 가져오는 역할이고 ItemWriterAdapter는 데이터를 전달하는 역할이라는 차이가 있습니다.
+
+---
+
+### 주요 특징
+
+#### ItemWriterAdapter의 클래스 구조
+
+ItemWriterAdapter는 `AbstractMethodInvokingDelegator`를 상속합니다.
+
+전체 구조는 다음과 같습니다.
+
+```mermaid
+classDiagram
+    class ItemWriter {
+        <<interface>>
+        +write(Chunk) void
+    }
+
+    class InitializingBean {
+        <<interface>>
+        +afterPropertiesSet() void
+    }
+
+    class AbstractMethodInvokingDelegator {
+        -Object targetObject
+        -String targetMethod
+        -Object[] arguments
+        +setTargetObject(Object)
+        +setTargetMethod(String)
+        +setArguments(Object[])
+        +invokeDelegateMethodWithArgument(Object)
+    }
+
+    class ItemWriterAdapter {
+        +write(Chunk) void
+    }
+
+    class CustomService {
+        +customWrite(String) void
+    }
+
+    ItemWriter <|.. ItemWriterAdapter
+    InitializingBean <|.. AbstractMethodInvokingDelegator
+    AbstractMethodInvokingDelegator <|-- ItemWriterAdapter
+
+    ItemWriterAdapter --> CustomService
+```
+
+여기서 중요한 구성 요소는 다음 세 가지입니다.
+
+**ItemWriterAdapter**
+
+Spring Batch의 ItemWriter 인터페이스를 구현하고 Chunk의 Item을 하나씩 처리합니다.
+
+**AbstractMethodInvokingDelegator**
+
+호출 대상 객체와 메서드를 관리하며, 동적 메서드 호출을 수행합니다.
+
+**CustomService**
+
+실제 데이터 처리를 수행하는 기존 비즈니스 서비스입니다.
+
+---
+
+### AbstractMethodInvokingDelegator
+
+#### 기본 개념
+
+`AbstractMethodInvokingDelegator<T>`는 Spring Batch에서 기존 Java 객체의 메서드를 동적으로 호출하기 위한 공통 기능을 제공합니다.
+
+대표적으로 다음과 같은 기능을 담당합니다.
+
+- 호출할 대상 객체 관리
+- 호출할 메서드 이름 관리
+- 메서드 인자 구성
+- Reflection 기반 메서드 호출
+- 메서드 호출 과정의 예외 처리
+
+ItemWriterAdapter와 ItemReaderAdapter는 이 클래스를 상속합니다.
+
+#### targetObject
+
+`targetObject`는 실제 메서드를 호출할 객체입니다.
+
+예를 들어 다음 서비스가 있다고 가정하겠습니다.
+
+```java
+@Service
+public class CustomService {
+
+    public void customWrite(String item) {
+        System.out.println(item);
+    }
+}
+```
+
+ItemWriterAdapter에서 다음과 같이 설정합니다.
+
+```java
+adapter.setTargetObject(customService);
+```
+
+이때 targetObject는 CustomService 객체를 참조합니다.
+
+```text
+targetObject = CustomService
+```
+
+#### targetMethod
+
+`targetMethod`는 호출할 메서드 이름입니다.
+
+```java
+adapter.setTargetMethod("customWrite");
+```
+
+이 설정은 CustomService의 customWrite()를 호출하도록 지정합니다.
+
+```text
+targetObject = CustomService
+
+targetMethod = "customWrite"
+```
+
+따라서 실제 호출 대상은 다음과 같습니다.
+
+```java
+customService.customWrite(item);
+```
+
+다만 개발자가 위 메서드를 직접 호출하는 코드를 작성하는 것은 아닙니다.
+
+ItemWriterAdapter가 설정된 객체와 메서드 이름을 이용하여 동적으로 호출합니다.
+
+---
+
+### Reflection을 이용한 메서드 호출
+
+Reflection은 실행 중인 Java 프로그램에서 클래스의 메서드나 필드 정보를 조회하고, 메서드를 동적으로 호출할 수 있도록 하는 기능입니다.
+
+예를 들어 다음과 같은 클래스가 있다고 가정하겠습니다.
+
+```java
+public class CustomService {
+
+    public void customWrite(String item) {
+        System.out.println(item);
+    }
+}
+```
+
+일반적인 메서드 호출은 다음과 같습니다.
+
+```java
+CustomService service = new CustomService();
+
+service.customWrite("item0");
+```
+
+반면 Reflection을 사용하면 메서드 이름을 문자열로 지정하여 실행할 수 있습니다.
+
+```java
+CustomService service = new CustomService();
+
+Method method =
+        CustomService.class.getMethod(
+                "customWrite",
+                String.class
+        );
+
+method.invoke(
+        service,
+        "item0"
+);
+```
+
+필요한 import는 다음과 같습니다.
+
+```java
+import java.lang.reflect.Method;
+```
+
+이 코드는 메서드 이름을 문자열로 조회하고, 해당 메서드를 실행합니다.
+
+ItemWriterAdapter 역시 이러한 동적 호출 방식을 활용합니다.
+
+다만 실제 구현에서는 Spring의 메서드 호출 유틸리티를 이용하여 대상 메서드와 인자를 처리합니다.
+
+#### 처리 구조
+
+```mermaid
+sequenceDiagram
+    participant Step as Spring Batch Step
+    participant Adapter as ItemWriterAdapter
+    participant Delegator as AbstractMethodInvokingDelegator
+    participant Invoker as MethodInvoker
+    participant Service as CustomService
+
+    Step->>Adapter: write(Chunk)
+
+    loop Chunk의 각 Item
+        Adapter->>Delegator: invokeDelegateMethodWithArgument(item)
+        Delegator->>Invoker: 대상 객체와 메서드 설정
+        Invoker->>Service: customWrite(item)
+        Service-->>Invoker: 실행 완료
+        Invoker-->>Delegator: 호출 결과
+    end
+
+    Adapter-->>Step: write 완료
+```
+
+여기서 중요한 점은 ItemWriterAdapter가 기존 Service의 내부 비즈니스 로직을 알 필요가 없다는 것입니다.
+
+호출할 객체와 메서드만 알고 있으면 됩니다.
+
+---
+
+### ItemWriterAdapter의 write() 내부 동작
+
+ItemWriterAdapter는 Spring Batch의 ItemWriter 인터페이스를 구현합니다.
+
+따라서 다음 메서드를 제공합니다.
+
+```java
+void write(Chunk<? extends T> items) throws Exception;
+```
+
+Spring Batch는 여러 Item이 포함된 Chunk를 전달합니다.
+
+예를 들어 다음과 같습니다.
+
+```text
+Chunk<String>
+
+[
+    item0,
+    item1,
+    item2,
+    item3,
+    item4
+]
+```
+
+ItemWriterAdapter는 이 Chunk를 기존 서비스에 그대로 전달하지 않습니다.
+
+Chunk에 포함된 Item을 하나씩 꺼내 위임합니다.
+
+내부 동작을 단순화하면 다음과 같습니다.
+
+```java
+@Override
+public void write(Chunk<? extends T> items) throws Exception {
+
+    for (T item : items) {
+
+        invokeDelegateMethodWithArgument(item);
+    }
+}
+```
+
+이 코드는 핵심 실행 과정을 설명하기 위한 단순화된 형태입니다.
+
+여기서 중요한 부분은 다음 메서드입니다.
+
+```java
+invokeDelegateMethodWithArgument(item);
+```
+
+이 메서드는 AbstractMethodInvokingDelegator에서 제공하는 기능입니다.
+
+현재 Item을 인자로 전달하여 설정된 메서드를 호출합니다.
+
+예를 들어 다음과 같은 설정이 존재한다고 가정하겠습니다.
+
+```java
+adapter.setTargetObject(customService);
+
+adapter.setTargetMethod("customWrite");
+```
+
+Spring Batch가 다음 Item을 전달합니다.
+
+```text
+item0
+```
+
+그러면 결과적으로 다음 메서드가 호출됩니다.
+
+```java
+customService.customWrite("item0");
+```
+
+다음 Item을 전달하면 동일한 메서드가 다시 호출됩니다.
+
+```java
+customService.customWrite("item1");
+```
+
+이러한 과정이 Chunk에 포함된 Item의 개수만큼 반복됩니다.
+
+---
+
+### Chunk Size와 실제 Service 호출 횟수
+
+ItemWriterAdapter를 이해할 때 반드시 알아야 하는 부분입니다.
+
+Spring Batch의 Chunk Size가 10이라고 가정하겠습니다.
+
+```java
+chunk(10)
+```
+
+ItemReader는 다음 데이터 10건을 반환합니다.
+
+```text
+item0
+item1
+item2
+item3
+item4
+item5
+item6
+item7
+item8
+item9
+```
+
+Spring Batch는 해당 데이터를 하나의 Chunk로 구성합니다.
+
+```text
+Chunk<String>
+
+[
+    item0,
+    item1,
+    item2,
+    item3,
+    item4,
+    item5,
+    item6,
+    item7,
+    item8,
+    item9
+]
+```
+
+이제 ItemWriterAdapter의 write()가 호출됩니다.
+
+```java
+writer.write(chunk);
+```
+
+이때 write()는 한 번 호출됩니다.
+
+하지만 기존 서비스의 customWrite()는 10번 호출됩니다.
+
+```text
+ItemWriterAdapter.write() → 1회
+
+CustomService.customWrite() → 10회
+```
+
+이를 표로 정리하면 다음과 같습니다.
+
+| 항목 | 호출 횟수 |
+|---|---:|
+| ItemWriterAdapter.write() | 1회 |
+| CustomService.customWrite() | 10회 |
+| 전체 Item 수 | 10건 |
+| Chunk Size | 10 |
+
+이것이 ItemWriterAdapter의 가장 중요한 특징입니다.
+
+**Spring Batch의 Writer 호출은 Chunk 단위지만, 기존 Service에 대한 위임 호출은 Item 단위입니다.**
+
+따라서 ItemWriterAdapter를 사용한다고 해서 기존 서비스의 여러 호출이 자동으로 하나의 JDBC Batch나 Bulk API 요청으로 변환되는 것은 아닙니다.
+
+---
+
+### 예제
+
+이번에는 ItemWriterAdapter를 이용하여 실제 Spring Batch Job을 구현하겠습니다.
+
+#### 구현 요구사항
+
+다음과 같은 작업을 구현합니다.
+
+1. ItemReader에서 문자열 10개를 생성합니다.
+2. 문자열은 item0부터 item9까지 생성합니다.
+3. Chunk Size를 5로 설정합니다.
+4. ItemWriterAdapter를 생성합니다.
+5. targetObject에 CustomService를 지정합니다.
+6. targetMethod에 customWrite를 지정합니다.
+7. CustomService가 Item을 하나씩 전달받습니다.
+8. 서비스에서 전달받은 Item을 로그로 출력합니다.
+9. 전체 Item 10건이 처리되는지 확인합니다.
+
+이번 예제는 Spring Boot 4.2와 Spring Batch 6.1을 기준으로 작성합니다.
+
+---
+
+#### 1. 프로젝트 구조
+
+프로젝트는 다음과 같이 구성하겠습니다.
+
+```text
+src
+ ├── main
+ │   ├── java
+ │   │   └── com/example/batch
+ │   │       ├── BatchApplication.java
+ │   │       │
+ │   │       ├── config
+ │   │       │   └── ItemWriterAdapterConfig.java
+ │   │       │
+ │   │       └── service
+ │   │           └── CustomService.java
+ │   │
+ │   └── resources
+ │       └── application.yml
+ │
+ └── test
+     └── java
+         └── com/example/batch
+             └── ItemWriterAdapterTest.java
+```
+
+---
+
+#### 2. Gradle 의존성 설정
+
+Spring Batch와 Spring Boot를 사용하기 위한 의존성을 추가합니다.
+
+```gradle
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '4.2.0'
+    id 'io.spring.dependency-management' version '1.1.7'
+}
+
+group = 'com.example'
+version = '0.0.1-SNAPSHOT'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-batch-jdbc'
+
+    runtimeOnly 'com.h2database:h2'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+```
+
+각 의존성의 역할은 다음과 같습니다.
+
+| 의존성 | 역할 |
+|---|---|
+| spring-boot-starter-batch-jdbc | Spring Batch 및 JDBC 기반 JobRepository 구성 |
+| h2 | 배치 실행 메타데이터 저장 |
+| spring-boot-starter-test | 테스트 환경 구성 |
+
+이번 예제에서는 실제 비즈니스 데이터를 데이터베이스에 저장하지 않습니다.
+
+CustomService에서 로그만 출력하기 때문입니다.
+
+다만 JobRepository의 실행 이력과 Step 상태를 관리하기 위해 H2를 사용하겠습니다.
+
+---
+
+### 3. CustomService 생성
+
+먼저 기존 서비스 역할을 담당하는 CustomService를 생성하겠습니다.
+
+```java
+package com.example.batch.service;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import org.springframework.stereotype.Service;
+
+@Service
+public class CustomService {
+
+    private static final Logger log =
+            LoggerFactory.getLogger(CustomService.class);
+
+    public void customWrite(String item) {
+
+        log.info("기존 서비스에서 처리한 데이터: {}", item);
+    }
+}
+```
+
+이 서비스는 Spring Batch의 ItemWriter 인터페이스를 구현하지 않습니다.
+
+단지 문자열 하나를 전달받아 처리하는 메서드를 제공합니다.
+
+```java
+public void customWrite(String item)
+```
+
+이번에는 로그를 출력하도록 구성했습니다.
+
+하지만 실제 운영에서는 이 메서드에 다음과 같은 비즈니스 로직이 존재할 수 있습니다.
+
+```text
+고객 상태 변경
+
+주문 완료 처리
+
+쿠폰 사용 이력 저장
+
+정산 데이터 생성
+
+외부 API 호출
+```
+
+ItemWriterAdapter는 이러한 기존 메서드를 Spring Batch에서 사용할 수 있도록 연결합니다.
+
+---
+
+### 4. ItemReader 생성
+
+이번에는 ItemReader에서 문자열 10개를 생성하겠습니다.
+
+Reader는 다음 데이터를 반환해야 합니다.
+
+```text
+item0
+item1
+item2
+item3
+item4
+item5
+item6
+item7
+item8
+item9
+```
+
+Spring Batch의 ItemReader는 더 이상 읽을 데이터가 없다면 null을 반환해야 합니다.
+
+다음과 같이 구현하겠습니다.
+
+```java
+@Bean
+@StepScope
+public ItemReader<String> tenItemReader() {
+
+    return new ItemReader<>() {
+
+        private int index = 0;
+
+        @Override
+        public String read() {
+
+            if (index >= 10) {
+                return null;
+            }
+
+            return "item" + index++;
+        }
+    };
+}
+```
+
+이 Reader는 내부적으로 index 값을 관리합니다.
+
+초기값은 0입니다.
+
+```java
+private int index = 0;
+```
+
+read()가 호출될 때마다 현재 index를 이용해 문자열을 반환하고 값을 증가시킵니다.
+
+```java
+return "item" + index++;
+```
+
+index가 10 이상이 되면 null을 반환합니다.
+
+```java
+if (index >= 10) {
+    return null;
+}
+```
+
+따라서 다음과 같이 동작합니다.
+
+| read() 호출 | 반환값 |
+|---:|---|
+| 1 | item0 |
+| 2 | item1 |
+| 3 | item2 |
+| 4 | item3 |
+| 5 | item4 |
+| 6 | item5 |
+| 7 | item6 |
+| 8 | item7 |
+| 9 | item8 |
+| 10 | item9 |
+| 11 | null |
+
+여기서 `@StepScope`를 사용하는 이유는 Step 실행마다 새로운 Reader를 생성하기 위해서입니다.
+
+이렇게 하면 서로 다른 Step 실행에서 index 상태가 불필요하게 공유되는 문제를 줄일 수 있습니다.
+
+다만 이 Reader는 ItemStream을 구현하지 않으므로 **ExecutionContext에 현재 읽기 위치를 저장하지 않습니다.**
+
+따라서 장애 후 재시작할 때 이전 읽기 위치를 자동으로 복원하지는 못합니다.
+
+이번에는 ItemWriterAdapter의 동작을 확인하기 위한 간단한 Reader로 사용하겠습니다.
+
+---
+
+### 5. ItemWriterAdapter 생성
+
+이제 핵심인 ItemWriterAdapter를 생성하겠습니다.
+
+```java
+@Bean
+public ItemWriterAdapter<String> itemWriterAdapter(
+        CustomService customService
+) {
+
+    ItemWriterAdapter<String> adapter =
+            new ItemWriterAdapter<>();
+
+    adapter.setTargetObject(customService);
+
+    adapter.setTargetMethod("customWrite");
+
+    return adapter;
+}
+```
+
+설정은 간단합니다.
+
+#### ItemWriterAdapter 생성
+
+```java
+ItemWriterAdapter<String> adapter =
+        new ItemWriterAdapter<>();
+```
+
+String 타입의 Item을 처리하도록 설정합니다.
+
+이번 예제에서는 ItemReader가 String을 반환하므로 Writer도 String 타입을 사용합니다.
+
+#### setTargetObject()
+
+```java
+adapter.setTargetObject(customService);
+```
+
+실제 호출할 대상 객체를 지정합니다.
+
+이번에는 CustomService를 전달합니다.
+
+#### setTargetMethod()
+
+```java
+adapter.setTargetMethod("customWrite");
+```
+
+호출할 메서드 이름을 지정합니다.
+
+따라서 ItemWriterAdapter는 다음 메서드를 호출합니다.
+
+```java
+customService.customWrite(item);
+```
+
+이것으로 ItemWriterAdapter 설정은 완료됩니다.
+
+별도의 ItemWriter 구현 클래스를 작성하지 않아도 됩니다.
+
+---
+
+### 6. Job과 Step 구성
+
+이제 Reader와 Writer를 연결하겠습니다.
+
+Chunk Size는 5로 설정합니다.
+
+```text
+Chunk Size = 5
+```
+
+전체 Item은 10개이므로 데이터가 포함된 Chunk는 두 개가 됩니다.
+
+```text
+Chunk 1
+
+item0
+item1
+item2
+item3
+item4
+```
+
+```text
+Chunk 2
+
+item5
+item6
+item7
+item8
+item9
+```
+
+Spring Batch 6.1에서는 `ChunkOrientedStepBuilder`를 이용하여 Chunk 기반 Step을 구성할 수 있습니다.
+
+#### 전체 설정 코드
+
+```java
+package com.example.batch.config;
+
+import com.example.batch.service.CustomService;
+
+import org.springframework.batch.core.configuration.annotation.StepScope;
+
+import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.builder.JobBuilder;
+
+import org.springframework.batch.core.repository.JobRepository;
+
+import org.springframework.batch.core.step.Step;
+import org.springframework.batch.core.step.builder.ChunkOrientedStepBuilder;
+
+import org.springframework.batch.infrastructure.item.ItemReader;
+import org.springframework.batch.infrastructure.item.adapter.ItemWriterAdapter;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import org.springframework.transaction.PlatformTransactionManager;
+
+@Configuration
+public class ItemWriterAdapterConfig {
+
+    @Bean
+    public Job itemWriterAdapterJob(
+            JobRepository jobRepository,
+            Step itemWriterAdapterStep
+    ) {
+
+        return new JobBuilder(
+                "itemWriterAdapterJob",
+                jobRepository
+        )
+                .start(itemWriterAdapterStep)
+                .build();
+    }
+
+    @Bean
+    public Step itemWriterAdapterStep(
+            JobRepository jobRepository,
+            PlatformTransactionManager transactionManager,
+            ItemReader<String> tenItemReader,
+            ItemWriterAdapter<String> itemWriterAdapter
+    ) {
+
+        return new ChunkOrientedStepBuilder<String, String>(
+                "itemWriterAdapterStep",
+                jobRepository,
+                5
+        )
+                .transactionManager(transactionManager)
+                .reader(tenItemReader)
+                .writer(itemWriterAdapter)
+                .build();
+    }
+
+    @Bean
+    @StepScope
+    public ItemReader<String> tenItemReader() {
+
+        return new ItemReader<>() {
+
+            private int index = 0;
+
+            @Override
+            public String read() {
+
+                if (index >= 10) {
+                    return null;
+                }
+
+                return "item" + index++;
+            }
+        };
+    }
+
+    @Bean
+    public ItemWriterAdapter<String> itemWriterAdapter(
+            CustomService customService
+    ) {
+
+        ItemWriterAdapter<String> adapter =
+                new ItemWriterAdapter<>();
+
+        adapter.setTargetObject(customService);
+        adapter.setTargetMethod("customWrite");
+
+        return adapter;
+    }
+}
+```
+
+여기서 중요한 부분은 다음과 같습니다.
+
+```java
+new ChunkOrientedStepBuilder<String, String>(
+        "itemWriterAdapterStep",
+        jobRepository,
+        5
+)
+```
+
+String 타입의 데이터를 읽고 String 타입의 데이터를 쓰는 Step을 생성합니다.
+
+Chunk Size는 5입니다.
+
+```java
+.reader(tenItemReader)
+.writer(itemWriterAdapter)
+```
+
+Reader와 Writer를 연결합니다.
+
+Writer는 ItemWriterAdapter입니다.
+
+따라서 Spring Batch에서 write()를 호출하면 CustomService의 customWrite()가 실행됩니다.
+
+---
+
+### 7. Spring Boot 설정
+
+`application.yml`을 작성하겠습니다.
+
+```yaml
+spring:
+  application:
+    name: spring-batch-item-writer-adapter
+
+  datasource:
+    url: jdbc:h2:mem:batchdb
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+
+  batch:
+    jdbc:
+      initialize-schema: always
+
+    job:
+      enabled: true
+
+logging:
+  level:
+    com.example.batch: INFO
+```
+
+이번 예제에서는 H2를 사용합니다.
+
+Spring Batch의 실행 메타데이터를 저장하기 위한 설정입니다.
+
+```yaml
+spring:
+  batch:
+    jdbc:
+      initialize-schema: always
+```
+
+예제에서는 애플리케이션 시작 시 Batch 메타데이터 테이블을 준비하도록 설정했습니다.
+
+실제 운영 환경에서는 실행 이력과 재시작 정보를 보존할 수 있도록 메타데이터 스키마 관리 정책을 별도로 구성해야 합니다.
+
+---
+
+### 8. Spring Boot 실행 클래스
+
+```java
+package com.example.batch;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BatchApplication {
+
+    public static void main(String[] args) {
+
+        SpringApplication.run(
+                BatchApplication.class,
+                args
+        );
+    }
+}
+```
+
+이제 애플리케이션을 실행하겠습니다.
+
+```bash
+./gradlew bootRun
+```
+
+이 명령은 Spring Boot 애플리케이션을 실행합니다.
+
+Spring Boot가 구성한 Job이 시작되면 ItemReader에서 문자열을 생성하고, ItemWriterAdapter를 통해 CustomService로 전달합니다.
+
+---
+
+### 9. 실행 결과
+
+정상적으로 실행되면 CustomService에서 다음과 같은 로그가 출력됩니다.
+
+```text
+기존 서비스에서 처리한 데이터: item0
+기존 서비스에서 처리한 데이터: item1
+기존 서비스에서 처리한 데이터: item2
+기존 서비스에서 처리한 데이터: item3
+기존 서비스에서 처리한 데이터: item4
+
+기존 서비스에서 처리한 데이터: item5
+기존 서비스에서 처리한 데이터: item6
+기존 서비스에서 처리한 데이터: item7
+기존 서비스에서 처리한 데이터: item8
+기존 서비스에서 처리한 데이터: item9
+```
+
+총 10개의 Item이 전달되었습니다.
+
+여기서 실제 호출 횟수를 비교해 보겠습니다.
+
+| 구분 | 호출 횟수 |
+|---|---:|
+| 정상 Item 반환 | 10회 |
+| 데이터 종료를 나타내는 null 반환 | 1회 |
+| ItemWriterAdapter.write() | 2회 |
+| CustomService.customWrite() | 10회 |
+| 데이터가 포함된 Chunk | 2개 |
+
+ItemWriterAdapter의 write()는 Chunk 단위로 호출됩니다.
+
+하지만 CustomService의 customWrite()는 Item마다 호출됩니다.
+
+이를 그림으로 표현하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["ItemReader - 10건"] --> B["Chunk 1 - 5건"]
+    A --> C["Chunk 2 - 5건"]
+
+    B --> D["ItemWriterAdapter.write() - 1회"]
+    C --> E["ItemWriterAdapter.write() - 1회"]
+
+    D --> F["CustomService.customWrite() - 5회"]
+    E --> G["CustomService.customWrite() - 5회"]
+
+    F --> H["총 10건 처리"]
+    G --> H
+```
+
+이것이 ItemWriterAdapter의 핵심적인 동작입니다.
+
+---
+
+### ItemWriterAdapter의 내부 실행 과정
+
+이번에는 실제 메서드 호출 흐름을 자세히 살펴보겠습니다.
+
+#### 1. Step에서 write() 호출
+
+Spring Batch는 Chunk를 생성한 후 ItemWriter의 write()를 호출합니다.
+
+```java
+writer.write(chunk);
+```
+
+전달되는 Chunk는 다음과 같습니다.
+
+```text
+Chunk<String>
+
+[
+    item0,
+    item1,
+    item2,
+    item3,
+    item4
+]
+```
+
+#### 2. ItemWriterAdapter에서 Item 순회
+
+ItemWriterAdapter는 Chunk에 포함된 Item을 반복합니다.
+
+개념적으로 다음과 같습니다.
+
+```java
+for (String item : items) {
+
+    invokeDelegateMethodWithArgument(item);
+}
+```
+
+#### 3. AbstractMethodInvokingDelegator 호출
+
+각 Item을 다음 메서드에 전달합니다.
+
+```java
+invokeDelegateMethodWithArgument(item);
+```
+
+이 메서드는 설정된 targetObject와 targetMethod를 이용하여 메서드를 실행합니다.
+
+#### 4. Reflection 기반 호출
+
+설정된 값은 다음과 같습니다.
+
+```text
+targetObject = CustomService
+
+targetMethod = customWrite
+
+argument = item0
+```
+
+따라서 결과적으로 다음 메서드가 실행됩니다.
+
+```java
+customService.customWrite("item0");
+```
+
+#### 5. 다음 Item 처리
+
+첫 번째 Item의 처리가 끝나면 다음 Item을 전달합니다.
+
+```java
+customService.customWrite("item1");
+```
+
+이 과정이 Chunk에 포함된 Item 개수만큼 반복됩니다.
+
+#### 6. Chunk 처리 종료
+
+모든 Item의 처리가 완료되면 ItemWriterAdapter의 write()도 종료됩니다.
+
+이후 Step은 정상적인 Chunk 트랜잭션 흐름에 따라 커밋을 진행합니다.
+
+---
+
+### ItemWriterAdapter의 호출 구조를 이해하는 예제
+
+다음 코드가 있다고 가정하겠습니다.
+
+```java
+ItemWriterAdapter<String> adapter =
+        new ItemWriterAdapter<>();
+
+adapter.setTargetObject(customService);
+adapter.setTargetMethod("customWrite");
+```
+
+그리고 다음 Chunk를 전달합니다.
+
+```java
+Chunk<String> chunk =
+        new Chunk<>(
+                List.of(
+                        "item0",
+                        "item1",
+                        "item2"
+                )
+        );
+```
+
+ItemWriterAdapter의 write()를 호출합니다.
+
+```java
+adapter.write(chunk);
+```
+
+이때 실제로 발생하는 메서드 호출은 개념적으로 다음과 같습니다.
+
+```java
+customService.customWrite("item0");
+
+customService.customWrite("item1");
+
+customService.customWrite("item2");
+```
+
+즉, 다음과 같은 구조입니다.
+
+```text
+ItemWriterAdapter.write(chunk)
+        │
+        ├── CustomService.customWrite("item0")
+        │
+        ├── CustomService.customWrite("item1")
+        │
+        └── CustomService.customWrite("item2")
+```
+
+서비스가 Chunk 전체를 처리하는 것이 아니라 각 Item을 개별적으로 처리한다는 사실을 다시 확인할 수 있습니다.
+
+---
+
+### 단위 테스트
+
+이번에는 실제 Spring Batch Job을 실행하지 않고 ItemWriterAdapter의 위임 기능을 검증하겠습니다.
+
+핵심은 다음 두 가지입니다.
+
+1. 설정된 서비스의 메서드가 정상적으로 호출되는가?
+2. Chunk의 모든 Item이 하나씩 전달되는가?
+
+#### 테스트 코드
+
+```java
+package com.example.batch;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import org.junit.jupiter.api.Test;
+
+import org.springframework.batch.infrastructure.item.Chunk;
+import org.springframework.batch.infrastructure.item.adapter.ItemWriterAdapter;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class ItemWriterAdapterTest {
+
+    @Test
+    void Chunk의_각_Item을_기존_서비스에_위임한다()
+            throws Exception {
+
+        RecordingService service =
+                new RecordingService();
+
+        ItemWriterAdapter<String> adapter =
+                new ItemWriterAdapter<>();
+
+        adapter.setTargetObject(service);
+        adapter.setTargetMethod("customWrite");
+
+        adapter.afterPropertiesSet();
+
+        Chunk<String> chunk =
+                new Chunk<>(
+                        List.of(
+                                "item0",
+                                "item1",
+                                "item2"
+                        )
+                );
+
+        adapter.write(chunk);
+
+        assertEquals(
+                List.of(
+                        "item0",
+                        "item1",
+                        "item2"
+                ),
+                service.getWrittenItems()
+        );
+    }
+
+    public static class RecordingService {
+
+        private final List<String> writtenItems =
+                new ArrayList<>();
+
+        public void customWrite(String item) {
+
+            writtenItems.add(item);
+        }
+
+        public List<String> getWrittenItems() {
+
+            return writtenItems;
+        }
+    }
+}
+```
+
+이 테스트에서는 실제 데이터베이스를 사용하지 않습니다.
+
+대신 RecordingService가 전달받은 Item을 List에 저장하도록 구성했습니다.
+
+ItemWriterAdapter의 write()를 한 번 호출합니다.
+
+```java
+adapter.write(chunk);
+```
+
+그리고 실제로 서비스가 전달받은 데이터를 검증합니다.
+
+```java
+assertEquals(
+        List.of(
+                "item0",
+                "item1",
+                "item2"
+        ),
+        service.getWrittenItems()
+);
+```
+
+이 테스트가 성공한다면 Chunk에 포함된 세 개의 Item이 각각 CustomService에 전달되었다는 사실을 확인할 수 있습니다.
+
+---
+
+### ItemWriterAdapter의 예외 처리
+
+ItemWriterAdapter는 위임 대상 메서드를 실행합니다.
+
+따라서 실제 비즈니스 로직에서 예외가 발생할 수 있습니다.
+
+예를 들어 다음과 같은 서비스가 있다고 가정하겠습니다.
+
+```java
+@Service
+public class CustomService {
+
+    public void customWrite(String item) {
+
+        if ("item3".equals(item)) {
+
+            throw new IllegalStateException(
+                    "item3 처리 실패"
+            );
+        }
+
+        System.out.println("처리 완료: " + item);
+    }
+}
+```
+
+이 서비스는 item3을 전달받으면 예외를 발생시킵니다.
+
+Chunk에는 다음 데이터가 존재합니다.
+
+```text
+item0
+item1
+item2
+item3
+item4
+```
+
+ItemWriterAdapter는 다음과 같이 처리합니다.
+
+```text
+item0 → 성공
+
+item1 → 성공
+
+item2 → 성공
+
+item3 → 예외 발생
+
+item4 → 정상 흐름에서는 호출되지 않음
+```
+
+예외가 발생하면 ItemWriterAdapter의 write()도 정상적으로 완료되지 못합니다.
+
+따라서 Spring Batch는 해당 Step의 예외 처리 정책에 따라 Rollback, Retry, Skip 등을 수행할 수 있습니다.
+
+다만 여기서 중요한 점은 기존 서비스가 실제로 어떤 작업을 수행했는지입니다.
+
+---
+
+### 트랜잭션 처리
+
+ItemWriterAdapter는 기존 서비스의 메서드를 호출하는 역할만 담당합니다.
+
+**ItemWriterAdapter 자체가 기존 서비스에 데이터베이스 트랜잭션을 자동으로 제공하는 것은 아닙니다.**
+
+일반적인 Chunk 기반 Step에서는 TransactionManager가 Chunk 트랜잭션을 관리합니다.
+
+이때 기존 서비스가 동일한 트랜잭션에 참여하는 데이터베이스 작업을 수행한다면 해당 작업도 Chunk 트랜잭션에 포함될 수 있습니다.
+
+예를 들어 다음과 같은 구조입니다.
+
+```mermaid
+sequenceDiagram
+    participant Step as Spring Batch Step
+    participant TX as TransactionManager
+    participant Adapter as ItemWriterAdapter
+    participant Service as CustomService
+    participant DB as Database
+
+    Step->>TX: 트랜잭션 시작
+
+    Step->>Adapter: write(Chunk)
+
+    loop Chunk의 각 Item
+        Adapter->>Service: customWrite(item)
+        Service->>DB: 데이터 변경
+    end
+
+    Adapter-->>Step: write 완료
+
+    Step->>TX: commit()
+
+    TX->>DB: Commit
+```
+
+하지만 트랜잭션 중간에 예외가 발생하면 다음과 같이 동작할 수 있습니다.
+
+```mermaid
+sequenceDiagram
+    participant Step as Spring Batch Step
+    participant TX as TransactionManager
+    participant Adapter as ItemWriterAdapter
+    participant Service as CustomService
+    participant DB as Database
+
+    Step->>TX: 트랜잭션 시작
+
+    Step->>Adapter: write(Chunk)
+
+    Adapter->>Service: customWrite(item0)
+    Service->>DB: INSERT
+
+    Adapter->>Service: customWrite(item1)
+    Service->>DB: INSERT
+
+    Adapter->>Service: customWrite(item2)
+    Service-->>Adapter: Exception
+
+    Adapter-->>Step: Exception
+
+    Step->>TX: Rollback
+
+    TX->>DB: Rollback
+```
+
+동일한 데이터베이스 트랜잭션에 정상적으로 참여했다면 해당 Chunk에서 수행한 데이터베이스 변경을 롤백할 수 있습니다.
+
+그러나 기존 서비스가 별도의 트랜잭션을 사용하거나 외부 시스템에 요청을 전송한다면 결과가 달라질 수 있습니다.
+
+---
+
+### 기존 서비스의 @Transactional과 Chunk 트랜잭션
+
+기존 서비스에 다음과 같은 코드가 있다고 가정하겠습니다.
+
+```java
+@Service
+public class CustomerService {
+
+    private final CustomerRepository customerRepository;
+
+    public CustomerService(
+            CustomerRepository customerRepository
+    ) {
+        this.customerRepository = customerRepository;
+    }
+
+    @Transactional
+    public void saveCustomer(Customer customer) {
+
+        customerRepository.save(customer);
+    }
+}
+```
+
+Spring Batch에서 이 메서드를 ItemWriterAdapter로 호출한다고 가정하겠습니다.
+
+```java
+adapter.setTargetObject(customerService);
+
+adapter.setTargetMethod("saveCustomer");
+```
+
+일반적인 `@Transactional`의 전파 속성은 REQUIRED입니다.
+
+따라서 동일한 TransactionManager와 트랜잭션 자원을 사용하고, 서비스의 트랜잭션 프록시를 통해 메서드가 호출된다면 기존 Chunk 트랜잭션에 참여할 수 있습니다.
+
+반면 다음과 같이 설정되어 있다면 주의해야 합니다.
+
+```java
+@Transactional(
+        propagation = Propagation.REQUIRES_NEW
+)
+public void saveCustomer(Customer customer) {
+
+    customerRepository.save(customer);
+}
+```
+
+REQUIRES_NEW는 별도의 트랜잭션을 시작합니다.
+
+따라서 각 Item에 대한 서비스 호출이 독립적으로 커밋될 수 있습니다.
+
+이 경우 이후 Item에서 오류가 발생하여 외부 Chunk 트랜잭션이 롤백되더라도 이미 커밋된 독립 트랜잭션까지 자동으로 롤백되는 것은 아닙니다.
+
+따라서 ItemWriterAdapter를 사용하는 경우에는 다음 사항을 함께 확인해야 합니다.
+
+| 항목 | 확인할 내용 |
+|---|---|
+| Step TransactionManager | 어떤 트랜잭션 관리자를 사용하는가? |
+| Service TransactionManager | Step과 같은 자원을 관리하는가? |
+| @Transactional | 서비스에 적용되어 있는가? |
+| Propagation | REQUIRED, REQUIRES_NEW 등 |
+| DataSource | 동일한 데이터베이스 연결 자원인가? |
+| 외부 API | DB 트랜잭션으로 롤백할 수 있는가? |
+
+특히 기존 서비스의 트랜잭션 전파 속성은 배치에 재사용하기 전에 반드시 확인해야 하는 요소입니다.
+
+---
+
+### 실무에서의 활용
+
+#### 1. 기존 비즈니스 로직을 재사용할 때 적합하다
+
+ItemWriterAdapter는 기존 서비스에 이미 필요한 기능이 구현되어 있을 때 유용합니다.
+
+예를 들어 다음과 같은 서비스입니다.
+
+```java
+public void issueCoupon(CouponIssueRequest request) {
+
+    // 쿠폰 발급 비즈니스 로직
+}
+```
+
+API에서도 사용하는 이 메서드를 Spring Batch의 대량 쿠폰 발급 작업에서도 사용할 수 있습니다.
+
+이를 통해 비즈니스 로직의 중복 구현을 줄일 수 있습니다.
+
+다만 대량 호출에 적합한 서비스인지 확인해야 합니다.
+
+---
+
+#### 2. Chunk Size를 늘려도 서비스의 호출 횟수가 줄어들지 않는다
+
+ItemWriterAdapter는 Chunk에 포함된 Item을 하나씩 위임합니다.
+
+예를 들어 1,000건의 데이터를 처리한다고 가정하겠습니다.
+
+Chunk Size를 10으로 설정하면 다음과 같습니다.
+
+```text
+Writer 호출 → 약 100회
+
+Service 호출 → 1,000회
+```
+
+Chunk Size를 100으로 설정하면 다음과 같습니다.
+
+```text
+Writer 호출 → 약 10회
+
+Service 호출 → 1,000회
+```
+
+Chunk Size를 500으로 설정하면 다음과 같습니다.
+
+```text
+Writer 호출 → 약 2회
+
+Service 호출 → 1,000회
+```
+
+이를 표로 정리하면 다음과 같습니다.
+
+| Chunk Size | Writer 호출 | Service 호출 |
+|---:|---:|---:|
+| 10 | 100 | 1,000 |
+| 100 | 10 | 1,000 |
+| 500 | 2 | 1,000 |
+
+중요한 점은 **Chunk Size가 커져도 ItemWriterAdapter가 기존 서비스의 메서드를 호출하는 횟수는 동일하다는 사실**입니다.
+
+따라서 대량 데이터를 처리할 때 기존 서비스가 건별 데이터베이스 I/O를 수행한다면 성능상의 이점이 제한될 수 있습니다.
+
+---
+
+#### 3. 대량 데이터 저장에는 전용 Batch Writer가 더 적합할 수 있다
+
+예를 들어 기존 서비스가 다음과 같이 구현되어 있다고 가정하겠습니다.
+
+```java
+public void saveCustomer(Customer customer) {
+
+    jdbcTemplate.update(
+            """
+            INSERT INTO customer (
+                id,
+                name
+            )
+            VALUES (?, ?)
+            """,
+            customer.getId(),
+            customer.getName()
+    );
+}
+```
+
+ItemWriterAdapter를 이용하여 10,000건을 처리한다면 이 메서드도 10,000번 호출됩니다.
+
+이 경우 JdbcBatchItemWriter를 사용하는 방식과 비교해야 합니다.
+
+| 구분 | ItemWriterAdapter | JdbcBatchItemWriter |
+|---|---|---|
+| 주요 목적 | 기존 서비스 재사용 | JDBC Batch 실행 |
+| Service 호출 | Item마다 1회 | 별도 Service 호출 불필요 |
+| SQL 처리 | 기존 서비스 구현에 따름 | JDBC Batch |
+| 비즈니스 로직 재사용 | 유리 | 별도 구성 필요 |
+| 대량 INSERT 최적화 | 기존 서비스에 의존 | Batch 실행 기능 제공 |
+
+따라서 단순한 대량 INSERT라면 JdbcBatchItemWriter가 더 적합할 수 있습니다.
+
+반면 저장 과정에 복잡한 비즈니스 규칙이 존재한다면 ItemWriterAdapter를 이용한 기존 서비스 재사용이 유리할 수 있습니다.
+
+---
+
+#### 4. 메서드 이름을 문자열로 관리하기 때문에 리팩터링에 주의해야 한다
+
+ItemWriterAdapter는 다음과 같이 메서드 이름을 문자열로 지정합니다.
+
+```java
+adapter.setTargetMethod("customWrite");
+```
+
+그런데 기존 서비스의 메서드 이름을 다음과 같이 변경했다고 가정하겠습니다.
+
+```java
+public void saveItem(String item) {
+    // ...
+}
+```
+
+ItemWriterAdapter의 설정을 수정하지 않았다면 호출 대상 메서드를 찾지 못할 수 있습니다.
+
+```java
+adapter.setTargetMethod("customWrite");
+```
+
+따라서 메서드 이름을 문자열로 관리하는 방식은 컴파일 단계에서 오류를 발견하기 어려울 수 있습니다.
+
+특히 메서드 이름이 자주 변경되는 시스템에서는 이러한 단점이 중요합니다.
+
+이 경우 ItemWriter를 직접 구현하여 메서드를 정적으로 호출하는 방식도 고려할 수 있습니다.
+
+---
+
+#### 5. 오버로딩된 메서드를 사용할 때는 타입을 명확하게 관리해야 한다
+
+다음과 같은 서비스가 있다고 가정하겠습니다.
+
+```java
+public void save(Object item) {
+    // ...
+}
+
+public void save(Customer customer) {
+    // ...
+}
+```
+
+두 메서드의 이름이 동일합니다.
+
+```text
+save
+```
+
+ItemWriterAdapter에서 다음과 같이 설정합니다.
+
+```java
+adapter.setTargetMethod("save");
+```
+
+Reflection을 이용하여 메서드를 선택하므로 전달된 인자와 메서드 시그니처가 중요합니다.
+
+따라서 위임 대상 메서드는 가능한 한 이름과 인자 타입을 명확하게 정의하는 것이 좋습니다.
+
+복잡한 오버로딩이 존재한다면 별도의 위임용 메서드를 만드는 것도 방법입니다.
+
+---
+
+#### 6. 기존 Service의 예외를 어떻게 처리할지 결정해야 한다
+
+기존 서비스에서 예외가 발생하면 ItemWriterAdapter의 write()도 실패할 수 있습니다.
+
+Spring Batch에서는 예외 처리 정책을 통해 Retry나 Skip을 적용할 수 있습니다.
+
+하지만 어떤 예외를 재시도할지는 신중하게 결정해야 합니다.
+
+예를 들어 다음과 같은 상황입니다.
+
+| 예외 | 권장 검토 방향 |
+|---|---|
+| 일시적인 DB 연결 오류 | Retry 고려 |
+| Deadlock | 제한된 Retry 고려 |
+| 데이터 형식 오류 | 검증 또는 Skip 정책 |
+| 필수 값 누락 | 데이터 오류 처리 |
+| 외부 API Timeout | 멱등성 확인 후 Retry |
+| 중복 처리 오류 | 중복 정책 검토 |
+
+특히 기존 서비스가 여러 작업을 수행한다면 하나의 Item을 재시도하면서 일부 작업이 중복 실행될 수 있습니다.
+
+따라서 Retry를 적용하기 전에 위임 대상 메서드의 멱등성을 확인해야 합니다.
+
+---
+
+#### 7. 외부 API 호출은 데이터베이스 트랜잭션으로 롤백할 수 없다
+
+ItemWriterAdapter를 이용하여 다음과 같은 서비스를 호출한다고 가정하겠습니다.
+
+```java
+public void sendNotification(Notification notification) {
+
+    notificationClient.send(notification);
+}
+```
+
+이 서비스는 외부 알림 시스템에 요청을 전송합니다.
+
+Chunk에 다음 Item이 존재한다고 가정하겠습니다.
+
+```text
+Notification 1
+
+Notification 2
+
+Notification 3
+```
+
+처리 과정에서 다음과 같은 상황이 발생할 수 있습니다.
+
+```text
+Notification 1 → 전송 성공
+
+Notification 2 → 전송 성공
+
+Notification 3 → 예외 발생
+```
+
+Spring Batch가 Chunk를 롤백하더라도 이미 전송된 알림이 자동으로 취소되는 것은 아닙니다.
+
+따라서 재시작이나 Retry 과정에서 알림이 중복 전송될 수 있습니다.
+
+이러한 작업에서는 다음과 같은 전략을 고려해야 합니다.
+
+- 멱등성 키
+- 발송 이력
+- 중복 요청 검증
+- Outbox 패턴
+- 재시도 횟수 제한
+- 실패 이벤트 추적
+
+외부 시스템을 호출하는 Writer에서는 트랜잭션보다 멱등성 설계가 더 중요한 경우도 있습니다.
+
+---
+
+#### 8. ItemWriterAdapter 자체는 재시작 상태를 저장하지 않는다
+
+ItemWriterAdapter는 ItemWriter 인터페이스를 구현하지만, 일반적으로 ItemStream을 구현하지 않습니다.
+
+따라서 다음과 같은 메서드를 직접 제공하지 않습니다.
+
+```java
+open(ExecutionContext)
+```
+
+```java
+update(ExecutionContext)
+```
+
+```java
+close()
+```
+
+즉, ItemWriterAdapter 자체에는 별도의 파일 위치나 데이터 처리 위치를 저장하는 기능이 없습니다.
+
+Spring Batch의 재시작은 JobRepository에 저장된 Step 상태와 Reader의 상태 복원 기능 등에 의존합니다.
+
+따라서 재시작 가능한 배치를 구현할 때는 Reader의 상태 저장과 기존 서비스의 멱등성을 함께 고려해야 합니다.
+
+---
+
+#### 9. 기존 서비스의 상태 관리 방식을 확인해야 한다
+
+ItemWriterAdapter는 기존 서비스 객체를 참조합니다.
+
+따라서 해당 서비스가 내부 상태를 관리한다면 주의해야 합니다.
+
+예를 들어 다음과 같은 서비스가 있다고 가정하겠습니다.
+
+```java
+@Service
+public class CustomService {
+
+    private int count = 0;
+
+    public void customWrite(String item) {
+
+        count++;
+
+        System.out.println(item);
+    }
+}
+```
+
+이 서비스는 내부적으로 count 값을 변경합니다.
+
+그런데 Spring의 Service Bean은 일반적으로 Singleton으로 생성됩니다.
+
+따라서 여러 Job이나 Step에서 동일한 객체를 공유할 수 있습니다.
+
+동시에 실행되는 배치가 존재한다면 count 값이 의도하지 않게 변경될 수 있습니다.
+
+따라서 가능하면 기존 서비스를 무상태(Stateless)로 설계하는 것이 좋습니다.
+
+---
+
+#### 10. 멀티스레드 환경에서는 위임 대상 서비스의 스레드 안전성이 중요하다
+
+ItemWriterAdapter의 스레드 안전성은 위임 대상 객체의 스레드 안전성에 영향을 받습니다.
+
+예를 들어 다음과 같은 구조를 생각해 보겠습니다.
+
+```text
+Thread 1
+    │
+    ▼
+ItemWriterAdapter
+    │
+    ▼
+CustomService
+
+Thread 2
+    │
+    ▼
+ItemWriterAdapter
+    │
+    ▼
+CustomService
+```
+
+두 스레드가 같은 CustomService를 호출할 수 있습니다.
+
+따라서 서비스 내부에 변경 가능한 공유 상태가 있다면 동시성 문제가 발생할 수 있습니다.
+
+특히 다음과 같은 요소는 주의해야 합니다.
+
+| 요소 | 위험 |
+|---|---|
+| 공유 List | 동시 수정 문제 |
+| 일반 int 카운터 | Race Condition |
+| 공유 커서 | 읽기·쓰기 위치 충돌 |
+| 변경 가능한 캐시 | 데이터 정합성 문제 |
+| Thread-unsafe 외부 클라이언트 | 요청 충돌 가능성 |
+
+따라서 병렬 처리가 필요한 경우에는 서비스의 스레드 안전성과 트랜잭션 경계를 함께 검토해야 합니다.
+
+---
+
+#### 11. ItemWriterAdapter와 직접 구현한 ItemWriter 중 적절한 방법을 선택해야 한다
+
+ItemWriterAdapter를 사용하지 않고 ItemWriter를 직접 구현할 수도 있습니다.
+
+예를 들어 다음과 같습니다.
+
+```java
+@Component
+public class CustomItemWriter
+        implements ItemWriter<String> {
+
+    private final CustomService customService;
+
+    public CustomItemWriter(
+            CustomService customService
+    ) {
+        this.customService = customService;
+    }
+
+    @Override
+    public void write(Chunk<? extends String> chunk) {
+
+        for (String item : chunk) {
+
+            customService.customWrite(item);
+        }
+    }
+}
+```
+
+두 방식은 결과적으로 비슷한 작업을 수행할 수 있습니다.
+
+하지만 차이점이 있습니다.
+
+| 구분 | ItemWriterAdapter | 직접 구현한 ItemWriter |
+|---|---|---|
+| 구현 코드 | 적음 | 별도 클래스 필요 |
+| 메서드 호출 | Reflection 기반 | 직접 호출 |
+| 메서드 이름 | 문자열로 설정 | 컴파일 시 확인 |
+| 복잡한 변환 | 별도 처리 필요 | 직접 구현 가능 |
+| Chunk 전체 처리 | 기본적으로 Item 단위 위임 | 자유롭게 구현 |
+| 사용 목적 | 기존 서비스 단순 재사용 | 복잡한 Writer 로직 |
+
+단순히 기존 서비스의 메서드를 호출하는 작업이라면 ItemWriterAdapter가 편리합니다.
+
+반면 Chunk 전체를 대상으로 처리하거나 복잡한 변환과 검증이 필요하다면 ItemWriter를 직접 구현하는 것이 더 명확할 수 있습니다.
+
+---
+
+#### 12. Chunk 단위 처리가 필요하다면 기존 서비스의 API 구조를 검토해야 한다
+
+ItemWriterAdapter는 Chunk에 포함된 Item을 하나씩 위임합니다.
+
+하지만 기존 서비스에 다음과 같은 메서드가 있다고 가정하겠습니다.
+
+```java
+public void saveAll(List<Customer> customers) {
+
+    // 여러 고객을 일괄 저장
+}
+```
+
+이 메서드는 List를 전달받습니다.
+
+그런데 ItemWriterAdapter는 Customer 하나씩 전달합니다.
+
+따라서 ItemWriterAdapter를 연결하기만 해서는 Chunk 전체가 saveAll()에 전달되지 않습니다.
+
+이러한 경우에는 ItemWriter를 직접 구현하여 Chunk를 List로 변환하고 서비스에 전달할 수 있습니다.
+
+```java
+@Component
+public class CustomerBulkWriter
+        implements ItemWriter<Customer> {
+
+    private final CustomerService customerService;
+
+    public CustomerBulkWriter(
+            CustomerService customerService
+    ) {
+        this.customerService = customerService;
+    }
+
+    @Override
+    public void write(Chunk<? extends Customer> chunk) {
+
+        customerService.saveAll(
+                new ArrayList<>(chunk.getItems())
+        );
+    }
+}
+```
+
+필요한 import는 다음과 같습니다.
+
+```java
+import java.util.ArrayList;
+```
+
+이 경우 서비스 호출 횟수는 Item 개수가 아니라 Chunk 개수에 비례할 수 있습니다.
+
+따라서 대량 데이터를 처리하는 서비스라면 Item 단위 위임과 Chunk 단위 위임 중 어떤 방식이 적합한지 검토해야 합니다.
+
+---
+
+### ItemWriterAdapter와 PropertyExtractingDelegatingItemWriter
+
+Spring Batch는 ItemWriterAdapter 외에도 기존 서비스의 메서드에 위임하기 위한 구현체를 제공합니다.
+
+대표적인 구현체가 `PropertyExtractingDelegatingItemWriter`입니다.
+
+두 구현체는 비슷하지만 전달하는 인자의 형태가 다릅니다.
+
+#### ItemWriterAdapter
+
+ItemWriterAdapter는 Item 자체를 전달합니다.
+
+예를 들어 다음과 같습니다.
+
+```java
+public void saveCustomer(Customer customer) {
+    // ...
+}
+```
+
+위임 과정은 다음과 같습니다.
+
+```text
+Customer 객체
+    │
+    ▼
+saveCustomer(Customer)
+```
+
+#### PropertyExtractingDelegatingItemWriter
+
+PropertyExtractingDelegatingItemWriter는 Item의 프로퍼티 값을 추출하여 메서드 인자로 전달합니다.
+
+예를 들어 다음과 같은 메서드가 있다고 가정하겠습니다.
+
+```java
+public void saveCustomer(
+        Long customerId,
+        String customerName
+) {
+    // ...
+}
+```
+
+이 경우 Item의 customerId와 customerName 프로퍼티를 추출하여 각각의 인자로 전달하는 구성을 사용할 수 있습니다.
+
+```text
+Customer 객체
+    │
+    ▼
+프로퍼티 추출
+    │
+    ├── customerId
+    └── customerName
+    │
+    ▼
+saveCustomer(customerId, customerName)
+```
+
+두 구현체의 차이를 정리하면 다음과 같습니다.
+
+| 구분 | ItemWriterAdapter | PropertyExtractingDelegatingItemWriter |
+|---|---|---|
+| 위임 방식 | Item 자체 전달 | Item 프로퍼티 추출 |
+| 대상 메서드 | save(Customer) | save(id, name) |
+| 활용 | 객체를 인자로 받는 서비스 | 여러 개의 개별 인자를 받는 서비스 |
+| 공통점 | 기존 서비스 메서드 재사용 | 기존 서비스 메서드 재사용 |
+
+기존 서비스의 메서드 시그니처에 따라 적절한 구현체를 선택할 수 있습니다.
+
+---
+
+### ItemWriterAdapter와 다른 ItemWriter 비교
+
+지금까지 살펴본 주요 Writer를 비교하겠습니다.
+
+| 구분 | JdbcBatchItemWriter | JpaItemWriter | ItemWriterAdapter |
+|---|---|---|---|
+| 주요 역할 | JDBC Batch 실행 | JPA Entity 저장 | 기존 서비스에 위임 |
+| 데이터 처리 | SQL 기반 | Entity 기반 | 위임 대상에 따라 결정 |
+| 주요 설정 | DataSource, SQL | EntityManagerFactory | targetObject, targetMethod |
+| 기존 Service 재사용 | 직접적인 목적 아님 | 직접적인 목적 아님 | 주요 목적 |
+| SQL 직접 작성 | 필요 | 일반적으로 불필요 | 서비스 구현에 따름 |
+| 호출 단위 | Chunk 기반 Batch | Chunk의 Entity 처리 | Item별 서비스 호출 |
+| 트랜잭션 | JDBC 트랜잭션 | JPA 트랜잭션 | 위임 대상과 Step 설정에 의존 |
+| 주요 활용 | 대량 데이터 저장 | Entity 저장 | 레거시 서비스 연결 |
+
+JdbcBatchItemWriter와 JpaItemWriter는 데이터를 저장하기 위한 구체적인 기술을 제공합니다.
+
+반면 ItemWriterAdapter는 특정한 데이터 저장 기술을 제공하지 않습니다.
+
+기존 서비스에 쓰기 작업을 위임하는 역할을 담당합니다.
+
+따라서 위임 대상 서비스가 JDBC를 사용한다면 JDBC 기반 저장이 이루어질 수 있습니다.
+
+JPA를 사용한다면 JPA 기반 저장이 이루어질 수 있습니다.
+
+외부 API를 호출한다면 외부 API 요청이 수행될 수 있습니다.
+
+이처럼 ItemWriterAdapter는 다양한 비즈니스 로직을 Spring Batch와 연결할 수 있습니다.
+
+---
+
+### 전체 구조
+
+지금까지 살펴본 ItemWriterAdapter의 전체 처리 과정을 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Job"] --> B["Step"]
+
+    B --> C["ItemReader"]
+
+    C --> D["Item 생성"]
+
+    D --> E["Chunk"]
+
+    E --> F["ItemWriterAdapter.write()"]
+
+    F --> G["Chunk의 Item 순회"]
+
+    G --> H["AbstractMethodInvokingDelegator"]
+
+    H --> I["targetObject 확인"]
+
+    I --> J["targetMethod 확인"]
+
+    J --> K["Reflection 기반 호출"]
+
+    K --> L["CustomService.customWrite(item)"]
+
+    L --> M["기존 비즈니스 로직 실행"]
+
+    M --> N{"다음 Item 존재?"}
+
+    N -->|"예"| G
+
+    N -->|"아니요"| O["write 완료"]
+
+    O --> P["Chunk 트랜잭션 처리"]
+```
+
+각 구성 요소의 역할은 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| ItemReader | 데이터를 하나씩 반환 |
+| Chunk | 여러 Item을 하나의 처리 단위로 구성 |
+| ItemWriterAdapter | 기존 서비스에 쓰기 작업 위임 |
+| AbstractMethodInvokingDelegator | 동적 메서드 호출 공통 처리 |
+| targetObject | 호출할 대상 객체 |
+| targetMethod | 호출할 메서드 이름 |
+| Reflection | 메서드 동적 호출 |
+| CustomService | 실제 비즈니스 로직 수행 |
+| TransactionManager | Chunk 트랜잭션 관리 |
+
+ItemWriterAdapter의 핵심은 위임 구조입니다.
+
+Spring Batch는 Chunk를 전달합니다.
+
+ItemWriterAdapter는 Chunk에 포함된 Item을 하나씩 꺼냅니다.
+
+AbstractMethodInvokingDelegator는 설정된 대상 객체와 메서드를 이용하여 실제 서비스 메서드를 호출합니다.
+
+따라서 기존 서비스는 Spring Batch의 존재를 알 필요 없이 자신의 비즈니스 로직을 수행할 수 있습니다.
+
+---
+
+### 정리
+
+Spring Batch의 `ItemWriterAdapter`는 기존 Service나 DAO의 메서드를 ItemWriter의 쓰기 작업으로 재사용할 수 있도록 제공하는 어댑터 구현체입니다.
+
+ItemWriterAdapter는 ItemWriter 인터페이스를 구현하며 AbstractMethodInvokingDelegator를 상속합니다.
+
+AbstractMethodInvokingDelegator는 Reflection 기반 메서드 호출 기능을 제공합니다.
+
+따라서 ItemWriterAdapter에서는 다음 두 가지 설정이 핵심입니다.
+
+```java
+adapter.setTargetObject(customService);
+```
+
+호출할 대상 객체를 지정합니다.
+
+```java
+adapter.setTargetMethod("customWrite");
+```
+
+호출할 메서드 이름을 지정합니다.
+
+Spring Batch가 ItemWriterAdapter의 write()를 호출하면 Chunk에 포함된 Item을 하나씩 순회합니다.
+
+그리고 각 Item을 기존 서비스의 메서드에 전달합니다.
+
+예를 들어 Chunk Size가 10이고 총 10개의 Item이 있다면 ItemWriterAdapter의 write()는 한 번 호출되지만, 기존 서비스의 메서드는 10번 호출됩니다.
+
+따라서 ItemWriterAdapter는 Chunk 전체를 일괄 처리하는 구현체가 아니라 **Chunk의 Item을 하나씩 기존 서비스에 위임하는 구현체**라는 점을 기억해야 합니다.
+
+이러한 구조는 기존 비즈니스 로직을 변경하지 않고 Spring Batch를 도입할 때 유용합니다.
+
+특히 이미 운영 중인 Service나 DAO의 기능을 재사용할 수 있기 때문에 중복 구현을 줄이고 비즈니스 로직을 일관되게 유지할 수 있습니다.
+
+하지만 다음과 같은 사항을 함께 고려해야 합니다.
+
+- 기존 서비스의 메서드 시그니처
+- Reflection 기반 메서드 호출
+- Item별 서비스 호출 비용
+- Chunk 트랜잭션과 서비스 트랜잭션의 관계
+- 예외 발생 시 Retry와 Rollback
+- 외부 API 호출의 멱등성
+- 재시작 시 중복 처리
+- 멀티스레드 환경에서의 스레드 안전성
+
+특히 ItemWriterAdapter를 사용한다고 해서 기존 서비스의 여러 호출이 자동으로 JDBC Batch 처리로 변환되는 것은 아닙니다.
+
+따라서 대량 데이터 저장이 필요한 경우에는 JdbcBatchItemWriter나 Chunk 단위의 커스텀 ItemWriter를 사용하는 방식과 비교하는 것이 좋습니다.
+
+또한 기존 서비스가 외부 API를 호출한다면 데이터베이스 트랜잭션만으로는 중복 요청이나 부분 성공 문제를 해결할 수 없으므로 멱등성 설계가 필요합니다.
+
+결국 ItemWriterAdapter를 사용할 때 가장 중요한 기준은 **기존 서비스의 재사용 가치와 Item 단위 위임에 따른 성능 및 트랜잭션 특성을 함께 고려하는 것**입니다.
+
+#### 한 줄 요약
+
+**ItemWriterAdapter는 Spring Batch의 Chunk에 포함된 Item을 하나씩 꺼내 Reflection 기반으로 기존 Service나 DAO의 메서드에 전달하는 ItemWriter 구현체로, 기존 비즈니스 로직을 변경하지 않고 배치에 재사용할 수 있지만 서비스 호출 비용·트랜잭션·멱등성·재시작 안정성을 함께 고려해야 합니다.**
