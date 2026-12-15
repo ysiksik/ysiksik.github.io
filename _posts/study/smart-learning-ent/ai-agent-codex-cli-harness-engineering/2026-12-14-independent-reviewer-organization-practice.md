@@ -20,30 +20,30 @@ comments: true
 
 ### 독립 리뷰어 구성과 하네스 통합 실습
 
-AI 코딩 에이전트를 활용하면 요구사항 분석부터 코드 작성, 테스트 생성, 리팩터링까지 다양한 개발 작업을 자동화할 수 있습니다.
+AI 코딩 에이전트를 활용하면 요구사항 분석부터 코드 작성, 테스트 실행, 오류 수정까지 다양한 개발 작업을 자동화할 수 있습니다.
 
-하지만 AI가 코드를 작성하고 스스로 검증하는 방식에는 구조적인 한계가 존재합니다.
+하지만 AI가 코드를 작성한 뒤 스스로 자신의 구현을 평가하도록 만드는 방식에는 구조적인 한계가 있습니다.
 
 예를 들어 다음과 같은 요청을 한다고 가정하겠습니다.
 
 ```text
-쿠폰 사용 API에 동시성 문제가 발생하지 않도록 수정하고,
-테스트 코드까지 작성해 주세요.
+회의실 예약 API에서 시간이 겹치는 문제를 수정해 주세요.
+
+기존 코드의 구조를 유지하면서 문제를 해결하고,
+관련 테스트까지 실행해 주세요.
 ```
 
-AI 에이전트는 기존 코드를 분석하고, 동시성 문제를 해결하기 위한 로직을 구현할 수 있습니다.
+AI는 코드를 분석한 뒤 수정하고 테스트를 실행할 수 있습니다.
 
-이후 테스트 코드를 작성하고 테스트가 성공하면 다음과 같이 응답할 수 있습니다.
+이후 다음과 같이 결과를 보고할 수 있습니다.
 
 ```text
-쿠폰 사용 API의 동시성 문제를 수정했습니다.
-
-- 쿠폰 상태 검증 로직 추가
-- 트랜잭션 처리 적용
-- 단위 테스트 작성
-- 테스트 성공
-
 작업을 완료했습니다.
+
+- 예약 시간 중복 검사 로직 수정
+- 기존 테스트 실행
+- 테스트 통과
+- 추가적인 문제 없음
 ```
 
 겉으로 보면 정상적인 개발 과정처럼 보입니다.
@@ -52,17 +52,25 @@ AI 에이전트는 기존 코드를 분석하고, 동시성 문제를 해결하�
 
 **코드를 작성한 에이전트가 자신의 구현이 올바르다는 사실까지 스스로 판단하고 있다는 것입니다.**
 
-AI가 작성한 테스트 자체에 결함이 있을 수도 있고, 요구사항을 잘못 이해한 상태에서 코드를 구현했을 수도 있습니다.
+AI가 처음부터 요구사항을 잘못 이해했다면 어떻게 될까요?
 
-특히 동시성 문제처럼 특정 조건에서만 발생하는 오류는 일반적인 단위 테스트만으로 발견하기 어렵습니다.
+테스트 자체가 잘못 작성되었다면 어떻게 될까요?
 
-이를 해결하기 위한 방법 중 하나가 **독립 리뷰어(Independent Reviewer)**를 구성하는 것입니다.
+특정 경계 조건이 테스트에 포함되지 않았다면 어떻게 될까요?
 
-독립 리뷰어는 코드를 작성하는 에이전트와 역할을 분리하고, 구현 결과를 별도의 관점에서 검토하도록 설계한 에이전트입니다.
+이러한 상황에서는 코드 작성과 검증을 동일한 에이전트에게 맡기는 방식만으로 충분한 독립성을 확보하기 어렵습니다.
 
-Codex에서는 Subagent 기능을 활용하여 이러한 구조를 구성할 수 있습니다.
+이를 개선하기 위해 사용하는 방법이 **독립 리뷰어(Independent Reviewer)**입니다.
 
-이번에는 독립 리뷰어의 개념부터 실제 구성 방법까지 살펴보고, AGENTS.md, Skills, Subagents, Sandbox, Rules, Hooks를 하나의 하네스 아키텍처로 통합해 보겠습니다.
+독립 리뷰어는 코드를 작성하는 에이전트와 별도의 컨텍스트에서 구현 결과를 검토하는 에이전트입니다.
+
+특히 Codex에서는 Subagent 기능과 Sandbox를 활용하여 코드 작성과 검토의 역할을 구분할 수 있습니다.
+
+이번에는 Roomly 회의실 예약 프로젝트를 기준으로 독립 리뷰어를 구성하고, 지금까지 작성한 AGENTS.md, Rules, Hooks, 완료 조건과 연결하는 방법을 살펴보겠습니다.
+
+핵심은 단순히 AI 에이전트를 하나 더 실행하는 것이 아닙니다.
+
+**코드를 작성하는 주체와 결과를 검증하는 주체를 분리하고, 그 역할의 경계를 실행 권한으로 제한하는 것**입니다.
 
 ---
 
@@ -70,235 +78,210 @@ Codex에서는 Subagent 기능을 활용하여 이러한 구조를 구성할 수
 
 #### 독립 리뷰어(Independent Reviewer)란?
 
-독립 리뷰어는 다른 에이전트가 작성한 코드나 설계 결과를 검토하는 역할을 수행하는 별도의 에이전트입니다.
+독립 리뷰어는 다른 에이전트가 작성한 코드의 문제점을 검토하는 별도의 에이전트입니다.
 
-일반적인 AI 개발 방식은 다음과 같습니다.
+일반적인 개발 에이전트는 다음과 같은 과정을 수행합니다.
 
 ```mermaid
 flowchart TD
     A["사용자 요구사항"] --> B["AI 개발 에이전트"]
-    B --> C["코드 작성"]
-    C --> D["테스트 작성"]
-    D --> E["자체 검증"]
-    E --> F["작업 완료"]
+    B --> C["기존 코드 분석"]
+    C --> D["코드 구현"]
+    D --> E["테스트 실행"]
+    E --> F["자체 검토"]
+    F --> G["작업 완료"]
 ```
 
-하나의 에이전트가 모든 작업을 수행합니다.
+하나의 에이전트가 구현과 검토를 모두 수행합니다.
 
-이 방식은 단순한 기능을 개발할 때 효율적일 수 있지만, 복잡한 비즈니스 로직에서는 검토의 독립성이 부족해질 수 있습니다.
+단순한 기능 개발에서는 효율적인 방식입니다.
 
-반면 독립 리뷰어를 사용하는 구조는 다음과 같습니다.
+하지만 구현 과정에서 잘못된 가정이 형성되었다면 자체 검토 과정에서도 그 가정이 유지될 가능성이 있습니다.
+
+예를 들어 예약 시간이 서로 맞닿는 경우를 겹치는 예약이라고 판단하여 코드를 작성했다고 가정하겠습니다.
+
+```text
+예약 A: 09:00 ~ 10:00
+예약 B: 10:00 ~ 11:00
+```
+
+두 예약은 실제로 시간이 겹치지 않습니다.
+
+따라서 두 번째 예약은 허용되어야 합니다.
+
+그런데 AI가 예약 종료 시간과 다음 예약의 시작 시간이 같은 경우도 중복 예약으로 판단하도록 구현했다면, 기존 예약 시스템의 비즈니스 요구사항을 위반하게 됩니다.
+
+이때 AI가 잘못된 구현을 기준으로 테스트를 작성한다면 테스트까지 성공할 수 있습니다.
+
+이러한 문제를 줄이기 위해 구현과 검토를 분리합니다.
 
 ```mermaid
 flowchart TD
     A["사용자 요구사항"] --> B["Main Agent"]
 
-    B --> C["Implementation Agent"]
+    B --> C["Implementation"]
     C --> D["코드 구현 및 테스트"]
 
     D --> E["Independent Reviewer"]
-    E --> F["코드 변경 사항 분석"]
 
-    F --> G{"문제 발견?"}
+    E --> F["별도 컨텍스트에서 코드 검토"]
 
-    G -->|Yes| H["문제점 및 근거 전달"]
-    H --> C
+    F --> G{"결함 발견?"}
 
-    G -->|No| I["검증 결과 정리"]
+    G -->|Yes| H["문제점 및 재현 조건 보고"]
+    H --> I["구현 담당자가 수정"]
+    I --> E
 
-    I --> J["최종 결과 보고"]
+    G -->|No| J["검토 결과 정리"]
+
+    J --> K["최종 검증"]
 ```
 
-구현을 담당하는 에이전트와 검토를 담당하는 에이전트가 구분됩니다.
+독립 리뷰어는 코드 수정이 아니라 결함 발견에 집중합니다.
 
-구현 에이전트는 요구사항을 만족하는 코드를 작성하는 데 집중합니다.
+구현 담당자는 리뷰어가 발견한 문제를 수정하고, 리뷰어는 수정된 결과를 다시 검토합니다.
 
-반면 리뷰어는 코드가 잘못되었을 가능성을 적극적으로 탐색합니다.
+이렇게 하면 하나의 에이전트가 구현과 검증을 모두 소유하는 상황을 줄일 수 있습니다.
 
-두 에이전트의 목적이 다르기 때문에 동일한 코드를 바라보더라도 서로 다른 결론을 도출할 수 있습니다.
+#### 생성자와 평가자의 역할 분리
 
-#### 왜 별도의 리뷰어가 필요한가?
+독립 리뷰어 구조를 이해할 때 중요한 개념은 생성자(Generator)와 평가자(Evaluator)의 분리입니다.
 
-독립 리뷰어가 필요한 이유는 단순히 AI를 하나 더 실행하기 위해서가 아닙니다.
+| 구분 | 생성자 | 평가자 |
+|---|---|---|
+| 주요 역할 | 코드 작성 및 수정 | 코드 결함 검토 |
+| 목적 | 요구사항 구현 | 구현 결과 검증 |
+| 작업 방식 | 해결 방법 탐색 | 실패 조건 및 반례 탐색 |
+| 파일 수정 | 허용 | 기본적으로 금지 |
+| 테스트 | 작성 및 실행 | 테스트 누락과 신뢰성 검토 |
+| 산출물 | 코드와 테스트 | Findings 및 재현 절차 |
+| 실행 권한 | 작업에 필요한 쓰기 권한 | 읽기 전용 권한 |
 
-**구현 과정에서 형성된 가정과 판단을 다른 관점에서 재검증하기 위해서입니다.**
+생성자는 기능 구현에 집중합니다.
 
-예를 들어 구현 에이전트가 다음과 같이 판단했다고 가정하겠습니다.
+반면 평가자는 해당 구현이 어떤 상황에서 잘못 동작할 수 있는지 확인합니다.
+
+이러한 방식은 실제 개발 조직에서 코드 작성자와 코드 리뷰어의 역할을 구분하는 것과 유사합니다.
+
+중요한 점은 두 에이전트에게 단순히 서로 다른 역할을 지시하는 것만으로는 충분하지 않다는 사실입니다.
+
+예를 들어 다음 지침을 작성했다고 가정하겠습니다.
 
 ```text
-@Transactional을 적용했으므로
-쿠폰 사용 과정의 데이터 정합성이 보장될 것이다.
+너는 코드 리뷰어다.
+
+코드를 검토하고 문제점만 보고해라.
+수정은 하지 마라.
 ```
 
-하지만 실제로는 트랜잭션을 적용했다는 사실만으로 동시성 문제가 해결되는 것은 아닙니다.
+이것은 역할에 대한 자연어 지침입니다.
 
-두 요청이 동일한 쿠폰 정보를 조회한 뒤 동시에 상태를 변경한다면, 데이터베이스의 격리 수준과 잠금 전략에 따라 문제가 발생할 수 있습니다.
+하지만 리뷰어에게 파일을 수정할 수 있는 권한이 있다면, AI가 실제로 코드를 변경할 가능성을 완전히 제거할 수 없습니다.
 
-이때 독립 리뷰어는 다음과 같은 질문을 할 수 있습니다.
-
-```text
-1. 두 요청이 동시에 AVAILABLE 상태를 조회하면 어떻게 되는가?
-
-2. 트랜잭션 격리 수준은 무엇인가?
-
-3. 낙관적 락 또는 비관적 락이 적용되어 있는가?
-
-4. 상태 변경 결과를 조건부 UPDATE로 검증하는가?
-
-5. 실제 병렬 요청을 발생시키는 테스트가 존재하는가?
-```
-
-이처럼 구현 에이전트가 놓친 가정을 검증하는 것이 독립 리뷰어의 핵심 역할입니다.
-
-#### 독립성은 무엇을 의미하는가?
-
-독립 리뷰어를 구성할 때는 독립성을 여러 수준으로 구분해야 합니다.
-
-| 독립성 | 설명 |
-|---|---|
-| 역할 독립성 | 구현과 검토를 서로 다른 역할로 분리 |
-| 컨텍스트 독립성 | 검토용 에이전트가 별도 컨텍스트에서 판단 |
-| 판단 독립성 | 구현 결과를 정당화하지 않고 반례 탐색 |
-| 실행 권한 독립성 | 리뷰어에게 읽기 전용 권한 부여 |
-| 프로세스 독립성 | 구현 과정과 별도의 세션 또는 실행 단계에서 검토 |
-
-Codex Subagent는 별도의 에이전트 스레드와 컨텍스트를 활용할 수 있습니다.
-
-하지만 Subagent를 구성했다고 해서 모든 측면의 독립성이 자동으로 확보되는 것은 아닙니다.
-
-예를 들어 Subagent는 부모 에이전트의 실행 권한이나 설정을 상속할 수 있습니다.
-
-또한 동일한 모델이 구현과 검토를 모두 담당하면 비슷한 실수를 반복할 가능성도 있습니다.
-
-따라서 중요한 작업에서는 **역할 분리뿐 아니라 입력 정보, 실행 권한, 검증 기준까지 분리하는 것이 좋습니다.**
-
-Codex 공식 문서에서도 코드 검토, 테스트 분석, 코드베이스 탐색처럼 읽기 중심의 작업을 Subagent 활용 사례로 제시하고 있습니다.
+따라서 독립 리뷰어에게는 별도의 실행 권한을 적용해야 합니다.
 
 ---
 
 ### 왜 사용하는가?
 
-#### 1. 구현 결과에 대한 확증 편향을 줄이기 위해
+#### 1. 자기평가 편향을 줄이기 위해
 
-개발자는 자신이 구현한 코드가 올바르게 동작한다고 생각하기 쉽습니다.
+코드를 구현하는 과정에서는 특정 해결 방법이 올바르다는 가정을 형성하기 쉽습니다.
 
-AI 에이전트 역시 자신이 선택한 구현 방향을 중심으로 검증을 수행할 가능성이 있습니다.
-
-예를 들어 다음 코드를 살펴보겠습니다.
-
-```java
-@Service
-@RequiredArgsConstructor
-public class CouponService {
-
-    private final CouponRepository couponRepository;
-
-    @Transactional
-    public void useCoupon(Long couponId) {
-
-        Coupon coupon = couponRepository.findById(couponId)
-                .orElseThrow(() ->
-                        new IllegalArgumentException("쿠폰이 존재하지 않습니다.")
-                );
-
-        if (coupon.getStatus() != CouponStatus.AVAILABLE) {
-            throw new IllegalStateException("사용할 수 없는 쿠폰입니다.");
-        }
-
-        coupon.use();
-    }
-}
-```
-
-코드만 보면 다음과 같은 검증이 수행됩니다.
-
-1. 쿠폰을 조회합니다.
-2. 쿠폰 상태를 확인합니다.
-3. 사용 가능한 상태라면 사용 처리합니다.
-4. 트랜잭션을 통해 변경 사항을 저장합니다.
-
-하지만 두 요청이 동시에 실행되면 문제가 발생할 수 있습니다.
+예를 들어 AI가 다음과 같이 판단했다고 가정하겠습니다.
 
 ```text
-Transaction A                   Transaction B
-      |                               |
-      v                               v
-Coupon 조회                     Coupon 조회
-AVAILABLE                       AVAILABLE
-      |                               |
-      v                               v
-상태 검증 성공                  상태 검증 성공
-      |                               |
-      v                               v
-Coupon 사용 처리                Coupon 사용 처리
-      |                               |
-      v                               v
-Commit                          Commit
+예약 시간이 중복되는 문제는
+overlaps() 함수의 비교 연산자를 수정하면 해결된다.
 ```
 
-두 트랜잭션 모두 사용 가능한 쿠폰이라고 판단할 수 있습니다.
+이후 AI는 `overlaps()` 함수를 수정하고 테스트를 실행합니다.
 
-결과적으로 쿠폰이 한 번만 사용되었다는 비즈니스 불변식이 보장되지 않을 수 있습니다.
+테스트가 성공하면 문제가 해결되었다고 판단할 수 있습니다.
 
-특히 쿠폰 사용과 동시에 다른 주문 처리나 혜택 지급이 진행된다면 중복 처리 문제가 발생할 수 있습니다.
+하지만 실제 오류는 시간 비교 함수뿐 아니라 다음과 같은 부분에서도 발생할 수 있습니다.
 
-독립 리뷰어는 이처럼 정상적인 요청 흐름뿐 아니라 실패하거나 충돌하는 상황을 분석합니다.
+- 예약 데이터를 조회하는 과정
+- 취소된 예약을 필터링하는 과정
+- 서버와 클라이언트의 시간 처리 방식
+- UTC와 로컬 시간의 차이
+- API 응답 상태 코드
+- 테스트에 포함되지 않은 경계 조건
 
-#### 2. 코드 작성과 코드 검토의 목적을 분리하기 위해
+구현 에이전트가 특정 함수의 수정에 집중했다면 이러한 주변 문제를 놓칠 수 있습니다.
 
-구현 에이전트의 목적은 기능 완성입니다.
+독립 리뷰어는 별도의 컨텍스트에서 코드의 실행 경로를 다시 확인하도록 구성할 수 있습니다.
 
-반면 리뷰어의 목적은 결함 발견입니다.
+#### 2. 검토 결과를 재현 가능한 정보로 만들기 위해
 
-두 역할은 평가 기준이 다릅니다.
-
-| 구분 | 구현 에이전트 | 독립 리뷰어 |
-|---|---|---|
-| 목적 | 기능 구현 | 결함 및 위험 발견 |
-| 주요 관심사 | 요구사항 만족 | 정확성 및 안정성 |
-| 접근 방식 | 해결책 탐색 | 반례 및 실패 조건 탐색 |
-| 코드 수정 | 허용 | 기본적으로 금지 |
-| 테스트 | 작성 및 실행 | 누락된 테스트 검토 |
-| 완료 기준 | 기능 구현 및 검증 | 검토 범위와 발견 사항 보고 |
-
-이러한 역할 분리는 실제 개발 조직에서 개발자와 코드 리뷰어의 역할을 구분하는 것과 유사합니다.
-
-#### 3. 검증 결과의 추적 가능성을 확보하기 위해
-
-AI가 단순히 다음과 같이 응답한다면 검토 결과를 신뢰하기 어렵습니다.
+다음과 같은 코드 리뷰는 실제 개발 과정에서 활용하기 어렵습니다.
 
 ```text
-코드를 검토했으며 특별한 문제는 없습니다.
+전체적으로 코드가 잘 작성되었습니다.
+
+다만 날짜 처리와 예외 처리를
+조금 더 개선하면 좋겠습니다.
 ```
 
-어떤 파일을 확인했고, 어떤 기준으로 검토했으며, 어떤 위험을 분석했는지 알 수 없기 때문입니다.
+어떤 파일에 문제가 있는지 알 수 없습니다.
 
-반면 다음과 같은 결과는 검증에 활용할 수 있습니다.
+실제로 오류가 발생하는지도 확인할 수 없습니다.
+
+반면 다음과 같은 결과는 활용할 수 있습니다.
 
 ```text
-[HIGH] 쿠폰 중복 사용 가능성
+[HIGH] 날짜 기준 불일치
 
 파일:
-CouponService.java
+src/lib/time.ts:51-53
 
 문제:
-쿠폰 상태 조회와 변경 사이에
-동시성 제어가 존재하지 않습니다.
-
-재현 조건:
-동일한 쿠폰에 대해 두 요청이 동시에 실행됩니다.
+todayISO()가 UTC 날짜를 반환합니다.
 
 영향:
-두 요청이 모두 쿠폰 사용에 성공할 수 있습니다.
+서버에서 로컬 날짜를 기준으로 예약을 처리한다면
+upcoming 필터의 날짜 기준이 달라질 수 있습니다.
 
-개선 방향:
-낙관적 락, 비관적 락 또는 조건부 UPDATE 검토
+재현:
+UTC+9 환경에서 오전 01:00에 실행하면
+로컬 날짜와 UTC 날짜가 달라집니다.
 
-필요한 테스트:
-동일 쿠폰에 대한 병렬 사용 요청 검증
+검증:
+todayISO() 결과와 서비스의 기준 날짜를 비교합니다.
 ```
 
-이처럼 검토 결과에 명확한 근거와 재현 조건을 포함하면 개발자가 실제로 문제를 확인하고 수정할 수 있습니다.
+이 결과에는 문제가 발생하는 위치와 검증 방법이 포함되어 있습니다.
+
+따라서 구현 담당자가 문제를 확인하고 수정할 수 있습니다.
+
+독립 리뷰어의 가치는 단순히 많은 문제를 보고하는 데 있지 않습니다.
+
+**실제로 발생할 수 있는 결함을 구체적인 근거와 함께 전달하는 데 있습니다.**
+
+#### 3. 코드 검토와 코드 수정을 분리하기 위해
+
+리뷰어가 문제를 발견하고 직접 수정까지 수행하면 구현과 검토의 역할이 다시 하나로 합쳐집니다.
+
+예를 들어 리뷰어가 `todayISO()` 함수에서 오류를 발견했다고 가정하겠습니다.
+
+이때 리뷰어가 직접 코드를 수정하면 해당 변경을 누가 검증할 것인지 다시 문제가 발생합니다.
+
+따라서 다음과 같은 구조를 유지하는 것이 좋습니다.
+
+```mermaid
+flowchart LR
+    A["Reviewer<br/>문제 발견"] --> B["Implementer<br/>문제 수정"]
+    B --> C["테스트 실행"]
+    C --> D["Reviewer<br/>재검증"]
+```
+
+리뷰어는 문제를 발견합니다.
+
+구현 담당자는 문제를 수정합니다.
+
+리뷰어는 수정된 결과를 다시 검토합니다.
+
+이렇게 하면 구현과 검증의 책임을 명확하게 관리할 수 있습니다.
 
 ---
 
@@ -306,621 +289,541 @@ CouponService.java
 
 #### Codex Subagent를 활용한 역할 분리
 
-Codex에서는 여러 에이전트를 활용하는 Multi-Agent 워크플로를 지원합니다.
+Codex는 하나의 작업을 여러 에이전트에게 분담할 수 있는 Subagent 기능을 제공합니다.
 
-기본적으로 다음 역할을 제공하며, 필요에 따라 사용자 정의 에이전트를 추가할 수 있습니다.
+대표적인 기본 에이전트는 다음과 같습니다.
 
 | Agent | 역할 |
 |---|---|
 | `default` | 일반적인 작업 수행 |
 | `worker` | 구현 및 수정 중심 |
 | `explorer` | 코드 탐색 및 분석 |
-| Custom Agent | 사용자가 지정한 전문 작업 |
 
-사용자 정의 에이전트는 프로젝트의 `.codex/agents/` 디렉터리에서 정의할 수 있습니다.
+사용자는 여기에 프로젝트별 사용자 정의 에이전트를 추가할 수 있습니다.
 
-각 에이전트는 별도의 TOML 파일로 구성하며, 최소한 다음 필드를 정의해야 합니다.
+예를 들어 다음과 같은 구조를 구성할 수 있습니다.
 
-- `name`
-- `description`
-- `developer_instructions`
+```text
+.codex/
+└── agents/
+    └── reviewer.toml
+```
 
-필요하면 `sandbox_mode`, `model`, `model_reasoning_effort` 등의 설정도 추가할 수 있습니다.
+`reviewer.toml`은 프로젝트에서 사용할 리뷰어의 이름, 목적, 행동 지침, 실행 권한 등을 정의합니다.
 
-현재 Codex에서는 Subagent 기능이 기본 활성화되어 있으며, `/agent` 명령으로 에이전트 스레드를 확인할 수 있습니다.
+Subagent는 별도의 스레드와 컨텍스트에서 작업을 수행할 수 있습니다.
+
+따라서 코드 작성 과정의 긴 대화 내용을 모두 유지하지 않고, 검토에 필요한 파일과 요구사항을 중심으로 코드를 분석하도록 만들 수 있습니다.
+
+다만 Subagent가 별도의 컨텍스트를 사용한다는 사실이 완전한 독립성을 보장하는 것은 아닙니다.
+
+부모 에이전트의 일부 실행 설정을 상속할 수 있고, 동일한 모델이 비슷한 판단 오류를 반복할 수도 있습니다.
+
+따라서 역할 분리와 함께 실행 권한을 명시적으로 제한해야 합니다.
+
+#### 사용자 정의 에이전트의 필수 설정
+
+Codex에서 사용자 정의 에이전트를 구성할 때 필요한 필드는 다음과 같습니다.
+
+| 필드 | 필수 여부 | 설명 |
+|---|---|---|
+| `name` | 필수 | 에이전트 이름 |
+| `description` | 필수 | 에이전트의 역할과 사용 목적 |
+| `developer_instructions` | 필수 | 에이전트의 행동 지침 |
+| `sandbox_mode` | 선택 | 실행 환경 및 파일 접근 권한 |
+
+이번에는 다음과 같이 설정하겠습니다.
+
+```toml
+name = "reviewer"
+
+description = "읽기 전용 코드 리뷰어. 구현이 끝난 뒤 독립 검증이 필요할 때 선택된다."
+
+sandbox_mode = "read-only"
+
+developer_instructions = """
+너는 이 프로젝트의 코드 리뷰어다.
+
+코드를 수정하지 마라.
+발견한 문제만 보고하라.
+
+각 문제에는 파일:라인과 재현 시나리오를 포함하라.
+"""
+```
+
+이 설정에서 가장 중요한 부분은 다음입니다.
+
+```toml
+sandbox_mode = "read-only"
+```
+
+리뷰어의 기본 실행 환경을 읽기 전용으로 지정합니다.
+
+자연어로 수정하지 말라고 지시하는 것과 실제 실행 권한을 제한하는 것은 서로 다른 수준의 통제입니다.
+
+다만 다음 사항은 주의해야 합니다.
+
+**부모 세션에서 적용한 실행 중 권한 변경이나 명시적인 권한 상승 승인은 Subagent의 기본 권한에 영향을 줄 수 있습니다.**
+
+따라서 읽기 전용 설정만 작성하는 것으로 끝내지 않고, 실제 수정 시도가 차단되는지 확인해야 합니다.
 
 ---
 
-### 독립 리뷰어 구성
+### 예제
 
-#### 1. 프로젝트 구조
+#### 1. Roomly 프로젝트 준비
 
-Spring Boot 프로젝트를 기준으로 다음과 같은 구조를 구성하겠습니다.
+이번 예제에서는 Roomly 회의실 예약 프로젝트를 사용하겠습니다.
+
+프로젝트는 다음과 같이 구성되어 있습니다.
 
 ```text
-spring-payment-service/
+HarnessEngineeringCourse/
 │
 ├── AGENTS.md
+├── snap.mjs
 │
-├── .agents/
-│   └── skills/
-│       └── payment-review/
-│           └── SKILL.md
-│
-├── .codex/
-│   ├── config.toml
-│   ├── agents/
-│   │   ├── implementer.toml
-│   │   ├── independent-reviewer.toml
-│   │   └── test-auditor.toml
-│   │
-│   ├── rules/
-│   │   └── default.rules
-│   │
-│   ├── hooks.json
-│   ├── hooks/
-│   │   └── verify_reviewer_output.py
-│   │
-│   └── review-schema.json
-│
-├── scripts/
-│   ├── review-gate.sh
-│   └── check-review.py
-│
-├── src/
-│   ├── main/
-│   │   └── java/
-│   └── test/
-│       └── java/
-│
-├── build.gradle
-└── settings.gradle
+└── roomly/
+    ├── server/
+    │   ├── AGENTS.md
+    │   ├── .codex/
+    │   │   ├── agents/
+    │   │   │   └── reviewer.toml
+    │   │   ├── rules/
+    │   │   │   └── roomly.rules
+    │   │   └── hooks.json
+    │   │
+    │   ├── docs/
+    │   │   └── LEGACY_NOTES.md
+    │   │
+    │   ├── src/
+    │   │   ├── lib/
+    │   │   │   ├── time.ts
+    │   │   │   ├── time.test.ts
+    │   │   │   └── overlaps.boundary.test.ts
+    │   │   └── routes/
+    │   │       └── bookings.ts
+    │   │
+    │   ├── package.json
+    │   └── CHECKPOINT.md
+    │
+    ├── client/
+    └── db/
 ```
 
-각 구성 요소의 역할은 다음과 같습니다.
+각 파일의 역할은 다음과 같습니다.
 
-| 구성 요소 | 역할 |
+| 파일 | 역할 |
 |---|---|
-| AGENTS.md | 프로젝트 공통 개발 지침 |
-| Skills | 작업 유형별 재사용 가능한 절차 |
-| implementer.toml | 코드 구현 담당 |
-| independent-reviewer.toml | 구현 결과 검토 |
-| test-auditor.toml | 테스트 검증 |
-| config.toml | 하네스 실행 설정 |
-| Rules | 명령어 실행 정책 |
-| Hooks | 에이전트 생명주기 검증 |
-| review-schema.json | 자동 리뷰 결과 구조 정의 |
-| review-gate.sh | 독립 검토 실행 |
-| check-review.py | 결과에 따른 통과 여부 판단 |
+| `AGENTS.md` | 프로젝트 전체 개발 규칙 |
+| `server/AGENTS.md` | 서버 전용 개발 규칙 |
+| `reviewer.toml` | 독립 리뷰어 정의 |
+| `roomly.rules` | 위험 명령어 실행 정책 |
+| `hooks.json` | Hook 등록 설정 |
+| `LEGACY_NOTES.md` | 기존 코드의 특성과 알려진 문제 |
+| `time.ts` | 예약 시간 관련 공통 함수 |
+| `bookings.ts` | 예약 관련 API |
+| `snap.mjs` | 파일 변경 여부 검증 |
 
-이 구조의 핵심은 각 구성 요소에 책임을 분리하는 것입니다.
+이번 예제에서는 다음 경로의 프로젝트 상태를 사용합니다.
 
-하나의 설정 파일에 모든 규칙을 작성하는 것보다 각 역할을 독립적으로 관리하면 유지보수와 검증이 쉬워집니다.
+```text
+07 독립 리뷰어(생성자·평가자 분리)/
+└── 1_시작상태/
+    └── HarnessEngineeringCourse/
+```
 
-#### 2. Codex 설정
+이 디렉터리는 독립 리뷰어를 구성하기 위한 초기 상태입니다.
 
-`.codex/config.toml`을 작성합니다.
+기존 개발 규칙과 실행 정책은 준비되어 있고, `reviewer.toml`에는 직접 작성해야 하는 체크리스트가 남아 있습니다.
+
+또한 이번 상태의 `.codex/hooks.json`은 의도적으로 비워져 있습니다.
+
+```json
+{
+  "description": "Roomly — 하네스 자산 편집이 훅에 막히지 않도록 비활성화",
+  "hooks": {}
+}
+```
+
+앞서 구성한 PreToolUse나 Stop Hook이 이 상태에서 자동으로 실행되는 것은 아닙니다.
+
+이번에는 독립 리뷰어의 역할과 읽기 전용 권한을 검증하는 데 집중하기 위해 Hook 등록을 비워둔 상태입니다.
+
+이는 앞서 만든 Hook 스크립트를 삭제했다는 의미가 아니라, **이번 작업에서는 해당 Hook을 실행 흐름에 등록하지 않았다는 의미**입니다.
+
+#### 2. 기존 코드 분석
+
+독립 리뷰어를 구성하기 전에 검토할 코드를 먼저 이해해야 합니다.
+
+이번에 검토할 대상은 다음 두 파일입니다.
+
+```text
+src/lib/time.ts
+src/routes/bookings.ts
+```
+
+먼저 `time.ts`를 살펴보겠습니다.
+
+```typescript
+export interface Slot {
+  start: string;
+  end: string;
+}
+
+const HHMM = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+export const BUSINESS_START = '08:00';
+export const BUSINESS_END = '20:00';
+
+export function isValidTime(value: string): boolean {
+  return HHMM.test(value);
+}
+
+export function toMinutes(hhmm: string): number {
+  const m = HHMM.exec(hhmm);
+
+  if (!m) {
+    throw new Error(`invalid time: ${hhmm}`);
+  }
+
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+export function overlaps(a: Slot, b: Slot): boolean {
+  return (
+    toMinutes(a.start) < toMinutes(b.end) &&
+    toMinutes(a.end) > toMinutes(b.start)
+  );
+}
+
+export function todayISO(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+```
+
+이 코드는 예약 시간 검증과 날짜 처리에 사용되는 함수 일부입니다.
+
+여기서 두 가지 중요한 부분을 살펴보겠습니다.
+
+**첫 번째는 overlaps() 함수입니다.**
+
+```typescript
+export function overlaps(a: Slot, b: Slot): boolean {
+  return (
+    toMinutes(a.start) < toMinutes(b.end) &&
+    toMinutes(a.end) > toMinutes(b.start)
+  );
+}
+```
+
+이 함수는 두 예약 시간이 서로 겹치는지 판단합니다.
+
+예를 들어 다음 두 예약이 있다고 가정하겠습니다.
+
+```text
+예약 A: 09:00 ~ 10:00
+예약 B: 10:00 ~ 11:00
+```
+
+두 예약은 시간이 맞닿아 있지만 겹치지 않습니다.
+
+따라서 결과는 `false`여야 합니다.
+
+```typescript
+overlaps(
+  { start: '09:00', end: '10:00' },
+  { start: '10:00', end: '11:00' }
+);
+
+// false
+```
+
+현재 구현에서는 `<`와 `>`를 사용하기 때문에 맞닿은 두 예약을 겹친다고 판단하지 않습니다.
+
+반면 종료 시간과 시작 시간을 비교할 때 `<=` 또는 `>=`를 잘못 사용하면 실제로는 겹치지 않는 예약까지 중복으로 판단할 수 있습니다.
+
+따라서 리뷰어에게 이러한 경계 조건을 검토하도록 하는 것이 좋습니다.
+
+다만 **현재 코드의 `overlaps()`는 이미 올바른 비교 연산자로 수정되어 있습니다.**
+
+독립 리뷰어는 이 부분을 무조건 결함이라고 보고하는 것이 아니라, 실제 구현과 테스트를 확인한 뒤 문제가 존재하는지 판단해야 합니다.
+
+**두 번째는 todayISO() 함수입니다.**
+
+```typescript
+export function todayISO(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+```
+
+이 함수는 현재 날짜를 `YYYY-MM-DD` 형식으로 반환합니다.
+
+문제는 `toISOString()`이 UTC를 기준으로 날짜를 생성한다는 점입니다.
+
+예를 들어 한국 시간으로 다음 시각이라고 가정하겠습니다.
+
+```text
+한국 시간:
+2026-12-15 01:00
+
+UTC:
+2026-12-14 16:00
+```
+
+이때 다음 코드를 실행하면 어떻게 될까요?
+
+```typescript
+new Date().toISOString().slice(0, 10);
+```
+
+결과는 다음과 같습니다.
+
+```text
+2026-12-14
+```
+
+한국 시간으로는 12월 15일이지만 UTC 기준으로는 여전히 12월 14일입니다.
+
+만약 서비스가 한국의 로컬 날짜를 기준으로 예약을 처리한다면 이러한 차이가 문제로 이어질 수 있습니다.
+
+실제 `bookings.ts`에서는 다음과 같이 사용하고 있습니다.
+
+```typescript
+if (req.query.upcoming === 'true') {
+  const today = todayISO();
+
+  rows = rows.filter(
+    (b) =>
+      b.date >= today &&
+      b.status === 'confirmed'
+  );
+}
+```
+
+`todayISO()`가 서비스의 로컬 날짜와 다른 값을 반환한다면 예약 목록의 날짜 필터링 결과가 달라질 수 있습니다.
+
+특히 한국 시간 기준 자정부터 오전 9시 사이에는 UTC 날짜가 이전 날짜일 수 있습니다.
+
+이 문제는 일반적인 코드 리뷰에서는 쉽게 놓칠 수 있습니다.
+
+하지만 프로젝트의 시간 처리 방식을 이해한 리뷰어라면 적극적으로 확인할 수 있습니다.
+
+이러한 이유로 범용적인 리뷰 지침보다 **프로젝트에서 실제로 발생했거나 발생할 수 있는 결함을 체크리스트에 반영하는 것**이 중요합니다.
+
+---
+
+#### 3. reviewer.toml 작성
+
+이제 리뷰어 정의 파일을 작성하겠습니다.
+
+파일 경로는 다음과 같습니다.
+
+```text
+roomly/server/.codex/agents/reviewer.toml
+```
+
+사용자 정의 에이전트는 TOML 형식으로 작성합니다.
+
+완성된 예제는 다음과 같습니다.
 
 ```toml
-sandbox_mode = "workspace-write"
-approval_policy = "on-request"
+name = "reviewer"
 
-[agents]
-enabled = true
-max_concurrent_threads_per_session = 3
+description = "읽기 전용 코드 리뷰어. 구현이 끝난 뒤 독립 검증이 필요할 때 선택된다."
 
-[features]
-hooks = true
+# 부모 세션의 기본 샌드박스를 그대로 상속하지 않도록
+# 읽기 전용 실행 환경을 명시한다.
+sandbox_mode = "read-only"
 
-[sandbox_workspace_write]
-network_access = false
+developer_instructions = """
+너는 이 리포의 코드 리뷰어다. 수정하지 마라 — 발견만 보고하라.
+각 지적에 파일:라인과, 결함이 실제로 발현되는 재현 시나리오를 붙여라.
+
+중점 체크리스트 (이 리포에서 실제로 당했던 것만 적는다):
+- 시간 경계 비교 — <= 와 < 의 구분 (맞닿은 슬롯, 취소 정책 24h 경계)
+- UTC 와 로컬 벽시계가 섞이는 지점 (todayISO 사용처)
+- 세 에러 응답 스타일이 새 코드로 전파되는가 (HttpError 로 통일됐는가)
+- 공개 함수 중 테스트가 안 덮는 것 (특히 새 취소 정책과 그 경계)
+"""
 ```
 
-각 설정을 살펴보겠습니다.
+이 설정은 크게 네 부분으로 구분할 수 있습니다.
+
+**name**
+
+```toml
+name = "reviewer"
+```
+
+Codex가 해당 에이전트를 식별할 때 사용하는 이름입니다.
+
+이후 사용자 요청에서 `reviewer`를 지정하여 작업을 위임할 수 있습니다.
+
+**description**
+
+```toml
+description = "읽기 전용 코드 리뷰어. 구현이 끝난 뒤 독립 검증이 필요할 때 선택된다."
+```
+
+에이전트의 역할과 사용 시점을 설명합니다.
+
+Codex가 사용자 정의 에이전트를 선택할 때 참고할 수 있는 정보입니다.
 
 **sandbox_mode**
 
 ```toml
-sandbox_mode = "workspace-write"
-```
-
-기본 개발 에이전트가 작업 공간 내부에서 파일을 수정할 수 있도록 설정합니다.
-
-**approval_policy**
-
-```toml
-approval_policy = "on-request"
-```
-
-필요한 경우 추가 권한을 요청하도록 설정합니다.
-
-**agents**
-
-```toml
-[agents]
-enabled = true
-max_concurrent_threads_per_session = 3
-```
-
-Subagent 기능을 활성화하고 동시에 실행되는 Subagent 스레드 수를 제한합니다.
-
-**features**
-
-```toml
-[features]
-hooks = true
-```
-
-Hooks 기능을 활성화합니다.
-
-**network_access**
-
-```toml
-[sandbox_workspace_write]
-network_access = false
-```
-
-workspace-write Sandbox 내부의 네트워크 접근을 제한합니다.
-
-네트워크가 필요한 테스트나 패키지 다운로드에는 별도의 정책이 필요할 수 있습니다.
-
-또한 프로젝트 수준의 `.codex/config.toml`은 신뢰된 프로젝트에서 적용됩니다.
-
-#### 3. 구현 에이전트 정의
-
-`.codex/agents/implementer.toml`을 작성합니다.
-
-```toml
-name = "implementer"
-
-description = """
-Java/Spring Boot 기능 구현 및 수정 작업을 담당하는 에이전트.
-"""
-
-model_reasoning_effort = "medium"
-
-sandbox_mode = "workspace-write"
-
-developer_instructions = """
-You are a senior Java/Spring Boot implementation engineer.
-
-Responsibilities:
-- Analyze requirements.
-- Implement requested features.
-- Follow the existing project architecture.
-- Write appropriate tests.
-- Run available validation commands.
-
-Rules:
-1. Make minimal and focused changes.
-2. Preserve existing API contracts unless explicitly requested.
-3. Do not modify unrelated files.
-4. Do not modify production configuration without authorization.
-5. Do not commit or push changes automatically.
-6. Report tests that were not executed.
-
-Completion:
-- Summarize changed files.
-- Explain implementation decisions.
-- Report executed tests.
-- Report known limitations.
-
-Do not claim that your implementation is defect-free.
-"""
-```
-
-구현 에이전트는 코드를 작성하는 역할에 집중합니다.
-
-여기서 중요한 부분은 다음 지침입니다.
-
-```text
-Do not claim that your implementation is defect-free.
-```
-
-구현이 완료되었다는 사실과 결함이 없다는 사실은 다릅니다.
-
-구현 에이전트는 자신이 수행한 작업과 검증 결과를 보고하지만, 최종 품질을 단독으로 보증하지 않도록 설계합니다.
-
-#### 4. 독립 리뷰어 정의
-
-`.codex/agents/independent-reviewer.toml`을 작성합니다.
-
-```toml
-name = "independent_reviewer"
-
-description = """
-Independent code reviewer for Java/Spring Boot changes.
-Focuses on correctness, concurrency, transactions,
-security, regressions, and missing tests.
-"""
-
-model_reasoning_effort = "high"
-
-sandbox_mode = "read-only"
-
-developer_instructions = """
-You are an independent senior backend code reviewer.
-
-Your responsibility is to find real defects in the implementation.
-
-Review priorities:
-1. Functional correctness
-2. Transaction boundaries
-3. Concurrency and race conditions
-4. Database consistency
-5. Security vulnerabilities
-6. API compatibility
-7. Error handling
-8. Missing tests
-9. Performance regressions
-
-Review rules:
-- Do not modify source code.
-- Do not assume the implementation is correct.
-- Inspect changed code and relevant surrounding code.
-- Verify claims using actual repository evidence.
-- Prefer reproducible bugs over speculative concerns.
-- Do not report style-only issues without meaningful impact.
-- Do not invent test execution results.
-- Clearly distinguish confirmed defects from potential risks.
-
-For every finding include:
-- Severity
-- File and location
-- Problem description
-- Evidence
-- Reproduction condition
-- Recommended fix
-
-If evidence is insufficient, state what information is missing.
-
-Required final output:
-REVIEW_STATUS: COMPLETE or NEEDS_CONTEXT
-
-Then include:
-1. Findings
-2. Evidence
-3. Missing Tests
-4. Remaining Risks
-"""
-```
-
-이 설정에서는 구현 에이전트와 중요한 차이가 존재합니다.
-
-첫 번째는 역할입니다.
-
-구현 에이전트가 해결책을 만드는 역할이라면 독립 리뷰어는 해결책의 결함을 찾는 역할입니다.
-
-두 번째는 실행 권한입니다.
-
-```toml
 sandbox_mode = "read-only"
 ```
 
-리뷰어의 기본 실행 환경을 읽기 전용으로 구성합니다.
+리뷰어의 기본 실행 환경을 읽기 전용으로 설정합니다.
 
-이를 통해 리뷰어가 검토 과정에서 소스 코드를 직접 수정하는 상황을 줄일 수 있습니다.
+이번 구성에서 가장 중요한 설정입니다.
 
-다만 부모 세션에서 선택한 실행 권한이나 런타임 재정의가 Subagent에 상속될 수 있으므로, 이 설정만으로 완전한 보안 격리를 보장해서는 안 됩니다.
-
-세 번째는 추론 수준입니다.
+**developer_instructions**
 
 ```toml
-model_reasoning_effort = "high"
-```
-
-동시성, 트랜잭션, 분산 시스템처럼 복잡한 문제를 검토하기 위해 상대적으로 높은 추론 수준을 설정합니다.
-
-실제 지원되는 추론 수준과 모델 조합은 사용하는 Codex 버전에 따라 확인해야 합니다.
-
-#### 5. 테스트 검증 에이전트 정의
-
-`.codex/agents/test-auditor.toml`을 작성합니다.
-
-```toml
-name = "test_auditor"
-
-description = """
-Reviews Java and Spring Boot test coverage,
-test quality, and missing edge cases.
-"""
-
-model_reasoning_effort = "medium"
-
-sandbox_mode = "read-only"
-
 developer_instructions = """
-You are a test quality auditor.
+너는 이 리포의 코드 리뷰어다.
 
-Responsibilities:
-- Inspect existing tests.
-- Identify missing edge cases.
-- Review test isolation.
-- Check transaction-related test behavior.
-- Check concurrency test coverage.
-- Identify tests that may pass despite incorrect behavior.
+수정하지 마라.
+발견만 보고하라.
 
-Focus on:
-1. Unit tests
-2. Integration tests
-3. Concurrent execution scenarios
-4. Transaction rollback behavior
-5. Exception handling
-6. Data consistency
-7. Boundary conditions
-
-Do not modify code.
-
-Do not claim a test passed unless you actually observed
-a successful test execution.
-
-Return:
-- Existing test coverage
-- Missing test scenarios
-- Test design problems
-- Recommended additional tests
+각 지적에 파일:라인과 재현 시나리오를 붙여라.
 """
 ```
 
-테스트 검증 에이전트를 별도로 구성하는 이유는 코드의 정확성과 테스트의 충분성을 구분하기 위해서입니다.
+리뷰어가 어떤 기준으로 작업해야 하는지 정의합니다.
 
-예를 들어 테스트 코드가 100개 존재하더라도 중요한 동시성 시나리오가 누락되었다면 해당 기능은 여전히 위험할 수 있습니다.
+여기서 주목할 부분은 단순히 버그를 찾아달라고 작성하지 않았다는 사실입니다.
 
-테스트 개수보다 중요한 것은 **실패할 수 있는 비즈니스 조건을 얼마나 정확하게 검증하고 있는가**입니다.
+검토 대상과 산출물의 형태를 구체적으로 정의했습니다.
+
+또한 네 가지 중점 체크리스트는 Roomly 프로젝트의 실제 코드와 연결되어 있습니다.
+
+| 검토 항목 | 실제 코드 및 영향 |
+|---|---|
+| 시간 경계 비교 | `overlaps()`의 `<`, `>` 비교 |
+| UTC와 로컬 시간 | `todayISO()` 및 upcoming 필터 |
+| 오류 응답 형식 | `HttpError`, `ok:false`, 상태 코드 |
+| 테스트 누락 | 공개 함수와 경계 조건 테스트 |
+
+이처럼 프로젝트의 실제 위험을 반영한 리뷰어는 단순한 범용 리뷰어보다 구체적인 검토 기준을 가질 수 있습니다.
 
 ---
 
-### AGENTS.md와 Skills 통합
+#### 4. 코드 리뷰 체크리스트를 작성하는 기준
 
-#### AGENTS.md 구성
+좋은 리뷰어를 만들기 위해서는 체크리스트의 내용이 중요합니다.
 
-프로젝트의 최상위 경로에 `AGENTS.md`를 작성합니다.
-
-```markdown
-# Project Guidelines
-
-## Technology Stack
-
-- Java 21
-- Spring Boot
-- Spring Data JPA
-- PostgreSQL
-- Gradle
-
-## Architecture
-
-- Controller handles HTTP requests and responses.
-- Service handles business logic.
-- Repository handles persistence.
-- Transaction boundaries belong to the service layer.
-
-## Implementation Rules
-
-- Preserve existing API contracts.
-- Write tests for business logic changes.
-- Avoid unrelated refactoring.
-- Follow existing exception handling conventions.
-- Do not modify production configuration without approval.
-
-## Review Workflow
-
-For non-trivial backend changes:
-
-1. Delegate implementation to implementer.
-2. Wait for implementation to complete.
-3. Delegate code review to independent_reviewer.
-4. Delegate test review to test_auditor.
-5. Wait for both review results.
-6. Summarize findings with file references.
-7. Address confirmed high-severity findings.
-8. Re-run relevant tests and review the changed code.
-
-## Review Principles
-
-- Implementation and review must be separate activities.
-- Reviewers should not edit implementation files.
-- Findings require concrete evidence.
-- Missing test coverage must be reported.
-- Never treat a review with zero findings as proof of correctness.
-
-## Security
-
-- Do not expose secrets.
-- Do not change production database credentials.
-- Do not deploy to production.
-- Do not push commits without explicit approval.
-```
-
-이 설정은 Codex가 프로젝트에서 작업할 때 참고하는 공통 지침입니다.
-
-특히 다음 부분이 중요합니다.
+예를 들어 다음과 같은 체크리스트를 생각해 볼 수 있습니다.
 
 ```text
-1. Delegate implementation to implementer.
-2. Wait for implementation to complete.
-3. Delegate code review to independent_reviewer.
-4. Delegate test review to test_auditor.
+- 버그가 있는지 확인한다.
+- 코드 품질을 확인한다.
+- 보안을 확인한다.
+- 성능 문제를 확인한다.
 ```
 
-이를 통해 구현과 검토를 분리하는 작업 절차를 정의합니다.
+이러한 지침은 너무 추상적입니다.
 
-하지만 AGENTS.md는 자연어 기반 지침입니다.
+어떤 파일에서 무엇을 확인해야 하는지 알기 어렵습니다.
 
-따라서 이 내용만으로 Subagent 실행이 매번 반드시 보장되거나, 검증을 통과해야만 커밋이 가능한 강제 정책이 구성되는 것은 아닙니다.
-
-이후 별도의 실행 스크립트와 CI 검증을 추가하여 자동화 수준을 높이겠습니다.
-
-#### Skills 구성
-
-Skills는 특정 작업을 수행하는 절차를 재사용할 수 있도록 정의하는 기능입니다.
-
-AGENTS.md가 프로젝트 전체에 적용되는 공통 지침이라면, Skills는 특정 작업의 실행 절차를 보다 구체적으로 정의하는 데 적합합니다.
-
-예를 들어 결제 및 쿠폰 시스템의 변경 사항을 검토하기 위한 Skill을 만들어 보겠습니다.
-
-`.agents/skills/payment-review/SKILL.md`
-
-```markdown
----
-name: payment-review
-description: Review payment, coupon, and settlement backend changes for transaction safety, concurrency, data consistency, and missing tests.
----
-
-# Payment Review
-
-Use this skill when reviewing payment, coupon, or settlement code.
-
-## Step 1. Identify Changed Code
-
-Inspect the Git diff.
-
-Determine:
-- Changed classes
-- Changed business logic
-- Transaction boundaries
-- Database operations
-- External API interactions
-
-## Step 2. Check Transaction Safety
-
-Verify:
-- Transaction boundaries
-- Isolation assumptions
-- Rollback behavior
-- Exception handling
-- Database consistency
-
-## Step 3. Check Concurrency
-
-Verify:
-- Race conditions
-- Duplicate processing
-- Locking strategy
-- Idempotency
-- Concurrent request behavior
-
-## Step 4. Check Payment Consistency
-
-Verify:
-- Duplicate payment prevention
-- Payment cancellation consistency
-- Settlement amount calculations
-- Webhook idempotency
-- Failure recovery
-
-## Step 5. Check Tests
-
-Identify missing:
-- Unit tests
-- Integration tests
-- Concurrent request tests
-- Failure recovery tests
-- Boundary condition tests
-
-## Step 6. Report Findings
-
-For each issue include:
-- Severity
-- File
-- Evidence
-- Reproduction condition
-- Recommended fix
-
-Do not modify source files.
-
-Do not fabricate test results.
-```
-
-이렇게 구성하면 결제 도메인의 특성을 반영한 검증 절차를 반복적으로 사용할 수 있습니다.
-
-Codex에서는 Skill 이름을 명시하여 호출할 수 있습니다.
+반면 다음과 같은 지침은 구체적입니다.
 
 ```text
-$payment-review
+- 예약 시간이 맞닿는 경우 overlaps()가 false를 반환하는가?
+- todayISO()가 서비스에서 사용하는 날짜 기준과 일치하는가?
+- 신규 API가 기존 오류 응답 계약을 변경하는가?
+- 공개 함수에 경계 조건 테스트가 존재하는가?
 ```
 
-또는 작업 내용이 Skill의 설명과 일치하면 Codex가 해당 Skill을 선택할 수 있습니다.
+각 항목은 코드와 테스트를 통해 확인할 수 있습니다.
 
-Skills는 `.agents/skills/` 디렉터리를 통해 프로젝트 단위로 관리할 수 있으며, `SKILL.md`의 `name`과 `description`이 Skill 검색과 선택에 중요한 역할을 합니다.
+여기서 중요한 차이는 **검증 가능한 질문으로 작성되어 있는가**입니다.
+
+리뷰어의 체크리스트도 AGENTS.md의 규칙과 마찬가지로 실제로 판정 가능한 형태로 작성해야 합니다.
 
 ---
 
-### 독립 리뷰어 실행
+#### 5. Codex CLI에서 독립 리뷰어 실행
 
-#### 1. Codex 시작
+이제 Codex CLI에서 리뷰어를 실행하겠습니다.
 
-프로젝트 디렉터리로 이동합니다.
+먼저 프로젝트 디렉터리로 이동합니다.
 
 ```bash
-cd spring-payment-service
+cd HarnessEngineeringCourse/roomly/server
 ```
 
-Codex를 실행합니다.
+현재 위치를 확인합니다.
+
+```bash
+pwd
+```
+
+Windows PowerShell에서는 다음과 같이 확인할 수 있습니다.
+
+```powershell
+Get-Location
+```
+
+이후 Codex를 실행합니다.
 
 ```bash
 codex
 ```
 
-이후 다음과 같이 요청할 수 있습니다.
+여기서 중요한 점이 있습니다.
+
+**reviewer.toml을 작성하거나 수정한 뒤에는 새로운 세션에서 실행해야 합니다.**
+
+Codex는 사용자 정의 에이전트 설정을 세션이 시작될 때 로드합니다.
+
+이미 실행 중인 세션에서 정의 파일을 수정했다면 변경 사항이 바로 적용되지 않을 수 있습니다.
+
+따라서 Codex를 종료하고 다시 시작하거나 새 세션을 생성해야 합니다.
+
+#### 6. 리뷰어 호출
+
+Codex가 실행되었다면 다음과 같이 요청합니다.
 
 ```text
-CouponService의 동시성 문제를 해결해 주세요.
+reviewer 띄워서
+@src/lib/time.ts
+@src/routes/bookings.ts
 
-작업 절차:
+리뷰 시켜줘.
 
-1. implementer 에이전트가 기존 코드를 분석하고 수정합니다.
-2. 테스트 코드를 작성합니다.
-3. 구현이 완료되면 independent_reviewer가 변경 사항을 검토합니다.
-4. test_auditor가 테스트 누락과 테스트 설계를 검토합니다.
-5. 두 리뷰어의 작업이 완료될 때까지 기다립니다.
-6. 발견된 문제를 심각도와 근거에 따라 정리합니다.
-7. HIGH 이상의 문제는 수정한 뒤 다시 검토합니다.
-
-리뷰어는 소스 코드를 직접 수정하지 않아야 합니다.
+고치지 말고 리포트만 작성해 줘.
 ```
 
-이 요청에 따라 Codex는 설정된 Subagent를 활용하여 작업을 분담할 수 있습니다.
+이 요청에는 중요한 요소가 포함되어 있습니다.
 
-#### 2. 실행 구조
+첫 번째는 리뷰어의 이름입니다.
 
-전체 흐름은 다음과 같습니다.
-
-```mermaid
-flowchart TD
-    A["사용자 요청"] --> B["Main Agent"]
-
-    B --> C["Implementer"]
-    C --> D["기능 구현"]
-    D --> E["테스트 작성"]
-
-    E --> F["Independent Reviewer"]
-    E --> G["Test Auditor"]
-
-    F --> H["코드 결함 검토"]
-    G --> I["테스트 누락 검토"]
-
-    H --> J["검토 결과 통합"]
-    I --> J
-
-    J --> K{"문제 발견?"}
-
-    K -->|Yes| L["구현 수정"]
-    L --> F
-
-    K -->|No| M["최종 결과 보고"]
+```text
+reviewer
 ```
 
-여기서 두 리뷰어는 서로 다른 관점에서 작업합니다.
+두 번째는 검토 대상 파일입니다.
 
-Independent Reviewer는 코드의 정확성과 보안, 동시성, 데이터 정합성을 검토합니다.
+```text
+src/lib/time.ts
+src/routes/bookings.ts
+```
 
-Test Auditor는 테스트가 충분한지, 실패 조건이 누락되지 않았는지 검토합니다.
+세 번째는 작업 범위입니다.
 
-두 작업은 주로 읽기 중심이기 때문에 병렬 처리하기에 적합합니다.
+```text
+고치지 말고 리포트만
+```
 
-반대로 여러 에이전트가 동일한 파일을 동시에 수정하도록 만드는 것은 충돌 위험이 높으므로 주의해야 합니다.
+이를 통해 구현이 아니라 검토 작업임을 명확하게 전달합니다.
 
-#### 3. Subagent 상태 확인
+Codex는 해당 사용자 정의 에이전트를 활용하여 별도 스레드에서 검토를 수행할 수 있습니다.
+
+#### 7. Subagent 상태 확인
 
 Codex CLI에서는 다음 명령을 사용할 수 있습니다.
 
@@ -928,1361 +831,928 @@ Codex CLI에서는 다음 명령을 사용할 수 있습니다.
 /agent
 ```
 
-이 명령은 에이전트 스레드를 확인하거나 전환하는 데 사용됩니다.
+이 명령은 활성화된 에이전트 스레드를 확인하거나 전환하는 데 사용됩니다.
 
-이를 통해 각 Subagent의 진행 상태와 작업 결과를 확인할 수 있습니다.
+설치된 Codex 버전에 따라 다음과 같은 명령도 제공될 수 있습니다.
 
-주의할 점은 Subagent를 많이 실행한다고 반드시 결과의 품질이 높아지는 것은 아니라는 사실입니다.
+```text
+/subagents
+```
 
-에이전트마다 별도의 토큰과 도구 실행 비용이 발생합니다.
+이를 통해 실제로 Subagent가 실행되었는지 확인합니다.
 
-따라서 단순한 코드 수정은 하나의 에이전트로 처리하고, 복잡한 변경에 대해서만 전문 리뷰어를 활용하는 것이 효율적입니다.
+단순히 Codex의 최종 응답에 `reviewer`라는 단어가 등장했다는 사실만으로 별도의 리뷰어가 실행되었다고 판단해서는 안 됩니다.
+
+가능하다면 실제 에이전트 스레드의 실행 여부와 결과를 확인해야 합니다.
 
 ---
 
-### 실습 - 동시성 문제가 존재하는 쿠폰 서비스 검토
+#### 8. 좋은 리뷰 결과의 조건
 
-#### 1. 기존 코드
+독립 리뷰어의 출력은 다음 세 가지 기준으로 평가할 수 있습니다.
 
-다음과 같은 쿠폰 사용 서비스를 가정하겠습니다.
+**첫 번째는 구체적인 Finding입니다.**
 
-```java
-@Service
-@RequiredArgsConstructor
-public class CouponService {
+무엇이 잘못되었는지 명확하게 설명해야 합니다.
 
-    private final CouponRepository couponRepository;
+**두 번째는 파일과 라인 근거입니다.**
 
-    @Transactional
-    public void useCoupon(Long couponId) {
+개발자가 해당 코드를 바로 확인할 수 있어야 합니다.
 
-        Coupon coupon = couponRepository.findById(couponId)
-                .orElseThrow(() ->
-                        new IllegalArgumentException("Coupon not found")
-                );
+**세 번째는 재현 또는 검증 절차입니다.**
 
-        if (coupon.getStatus() != CouponStatus.AVAILABLE) {
-            throw new IllegalStateException("Coupon already used");
-        }
+문제가 실제로 발생하는 조건과 예상 결과를 제시해야 합니다.
 
-        coupon.use();
-    }
+예를 들어 다음과 같은 형식이 적합합니다.
+
+```text
+[HIGH] todayISO() 날짜 기준 불일치
+
+위치:
+src/lib/time.ts:51-53
+
+관련 코드:
+src/routes/bookings.ts:21-24
+
+문제:
+todayISO()가 UTC 날짜를 반환합니다.
+
+하지만 예약 날짜는 서비스의 로컬 날짜를 기준으로
+관리되는 구조입니다.
+
+재현 조건:
+UTC+9 환경에서 로컬 날짜가 변경된 직후
+upcoming=true로 예약 목록을 조회합니다.
+
+영향:
+UTC 날짜와 로컬 날짜가 달라져
+예약 목록의 필터링 결과가 예상과 달라질 수 있습니다.
+
+검증:
+UTC와 로컬 날짜가 다른 시각을 고정하여
+todayISO() 및 upcoming 필터 결과를 확인합니다.
+```
+
+이 예시는 실제 프로젝트 코드에서 확인할 수 있는 문제를 기반으로 구성했습니다.
+
+특히 `todayISO()`는 다음 코드를 사용합니다.
+
+```typescript
+export function todayISO(): string {
+  return new Date().toISOString().slice(0, 10);
 }
 ```
 
-이 코드는 일반적인 단일 요청에서는 정상 동작할 수 있습니다.
+현재 구현이 UTC를 사용한다는 점은 코드에서 직접 확인할 수 있습니다.
 
-하지만 여러 요청이 동시에 실행되면 쿠폰 상태를 중복으로 검증할 수 있습니다.
+다만 그 영향이 실제 서비스에서 얼마나 심각한지는 사용자의 시간대, 서버 설정, API 요구사항에 따라 달라질 수 있습니다.
 
-#### 2. 구현 에이전트의 수정 방향
-
-구현 에이전트는 문제를 해결하기 위해 여러 전략을 선택할 수 있습니다.
-
-대표적으로 다음 방법을 고려할 수 있습니다.
-
-| 방법 | 특징 |
-|---|---|
-| 낙관적 락 | 버전 충돌을 통해 동시 수정 감지 |
-| 비관적 락 | DB 락으로 동시 접근 제어 |
-| 조건부 UPDATE | 상태 조건을 만족하는 경우에만 변경 |
-| 분산 락 | 여러 인스턴스 간 접근 조정 |
-| 멱등성 키 | 동일한 비즈니스 요청의 중복 처리 방지 |
-
-이 중 어떤 방법을 선택해야 하는지는 서비스 요구사항에 따라 달라집니다.
-
-예를 들어 단순한 쿠폰 상태 전환이라면 조건부 UPDATE가 효과적인 대안이 될 수 있습니다.
-
-다음은 그 예제입니다.
-
-```java
-public interface CouponRepository
-        extends JpaRepository<Coupon, Long> {
-
-    @Modifying
-    @Query("""
-        UPDATE Coupon c
-           SET c.status = :usedStatus
-         WHERE c.id = :couponId
-           AND c.status = :availableStatus
-    """)
-    int useIfAvailable(
-            @Param("couponId") Long couponId,
-            @Param("availableStatus") CouponStatus availableStatus,
-            @Param("usedStatus") CouponStatus usedStatus
-    );
-}
-```
-
-서비스에서는 변경된 행의 수를 확인합니다.
-
-```java
-@Service
-@RequiredArgsConstructor
-public class CouponService {
-
-    private final CouponRepository couponRepository;
-
-    @Transactional
-    public void useCoupon(Long couponId) {
-
-        int updatedCount = couponRepository.useIfAvailable(
-                couponId,
-                CouponStatus.AVAILABLE,
-                CouponStatus.USED
-        );
-
-        if (updatedCount != 1) {
-            throw new IllegalStateException(
-                    "Coupon is unavailable or does not exist"
-            );
-        }
-    }
-}
-```
-
-이 방식에서는 쿠폰 상태 확인과 변경을 하나의 조건부 UPDATE로 처리합니다.
-
-동일한 행에 대한 동시 변경은 데이터베이스의 잠금 및 동시성 제어를 통해 조정됩니다.
-
-따라서 일반적인 관계형 데이터베이스 환경에서는 두 요청이 동시에 실행되더라도 `AVAILABLE` 조건을 만족하는 변경은 한 번만 성공하도록 구성할 수 있습니다.
-
-다만 다음 사항은 별도로 고려해야 합니다.
-
-- 상태 변경 이외의 비즈니스 처리가 같은 트랜잭션에 포함되는가?
-- JPA 영속성 컨텍스트에 이미 조회된 Coupon 엔티티가 존재하는가?
-- 벌크 UPDATE 이후 엔티티 상태와 DB 상태가 불일치하지 않는가?
-- 쿠폰 사용 이력도 함께 저장해야 하는가?
-- 쿠폰 사용과 외부 시스템 호출 사이의 정합성은 어떻게 보장하는가?
-
-특히 JPQL 벌크 UPDATE는 영속성 컨텍스트를 우회하므로, 동일한 트랜잭션에서 관리 중인 엔티티가 있다면 상태 불일치에 주의해야 합니다.
-
-이러한 부분이 독립 리뷰어의 검토 대상입니다.
-
-#### 3. 독립 리뷰어의 검토
-
-이제 리뷰어에게 다음과 같은 작업을 맡깁니다.
-
-```text
-independent_reviewer를 사용하여
-CouponService의 변경 사항을 검토해 주세요.
-
-다음 항목을 중점적으로 확인하세요.
-
-1. 동시성 문제가 실제로 해결되었는가?
-2. 조건부 UPDATE의 변경 건수를 올바르게 검증하는가?
-3. 트랜잭션 경계가 적절한가?
-4. JPA 영속성 컨텍스트 문제가 발생할 수 있는가?
-5. 쿠폰 사용 이력과 상태 변경의 정합성이 보장되는가?
-6. 실패 시 예외 처리가 적절한가?
-7. 추가적인 테스트가 필요한가?
-
-추측만으로 결함을 확정하지 말고
-실제 코드와 실행 경로를 근거로 설명해 주세요.
-```
-
-리뷰어는 구현 결과를 검토한 뒤 문제점과 근거를 보고하도록 구성되어 있습니다.
-
-예를 들어 다음과 같은 검토 결과가 나올 수 있습니다.
-
-```text
-REVIEW_STATUS: COMPLETE
-
-Findings:
-
-[MEDIUM] JPA 영속성 컨텍스트 불일치 가능성
-
-File:
-CouponRepository.java
-
-Evidence:
-JPQL 벌크 UPDATE를 수행하지만
-영속성 컨텍스트에 이미 로딩된 Coupon 엔티티가
-존재하는 경우를 고려하지 않았습니다.
-
-Risk:
-동일한 트랜잭션 내에서 이전 상태를 조회할 수 있습니다.
-
-Recommendation:
-벌크 UPDATE 이후 영속성 컨텍스트 관리 전략을
-명확하게 정의해야 합니다.
-
-Missing Tests:
-- 동일 쿠폰에 대한 병렬 요청 테스트
-- 이미 사용된 쿠폰 재사용 테스트
-- 존재하지 않는 쿠폰 사용 테스트
-- 트랜잭션 롤백 테스트
-```
-
-위 결과는 동작을 설명하기 위한 예시입니다.
-
-실제 검토 결과는 프로젝트 코드, 데이터베이스 설정, 트랜잭션 구조에 따라 달라집니다.
-
-#### 4. 테스트 검증
-
-Test Auditor에게는 다음과 같이 요청할 수 있습니다.
-
-```text
-test_auditor를 사용하여
-CouponService 테스트 코드를 검토해 주세요.
-
-특히 다음 상황을 확인하세요.
-
-- 동일 쿠폰에 대한 동시 요청
-- 이미 사용된 쿠폰
-- 존재하지 않는 쿠폰
-- 데이터베이스 트랜잭션 롤백
-- 쿠폰 사용 이력 저장 실패
-
-각 테스트가 실제로 어떤 오류를 검증할 수 있는지 설명해 주세요.
-```
-
-여기서 중요한 점은 단순히 테스트 메서드가 존재하는지 확인하는 것이 아니라는 것입니다.
-
-**해당 테스트가 실제 실패 조건을 재현할 수 있는지 검토해야 합니다.**
-
-예를 들어 동시성 테스트를 작성했다고 하더라도 두 요청이 순차적으로 실행된다면 실질적인 동시성 검증이라고 보기 어렵습니다.
-
-병렬 요청을 검증하려면 별도 스레드와 트랜잭션에서 요청을 실행하고, 가능한 한 실행 시점을 맞춘 뒤 결과를 확인해야 합니다.
-
-또한 테스트 데이터베이스와 운영 데이터베이스의 동시성 동작이 다를 수 있으므로 실제 운영 환경과 유사한 데이터베이스에서 검증하는 것이 중요합니다.
+따라서 리뷰어는 확인한 사실과 추정되는 위험을 구분해야 합니다.
 
 ---
 
-### Hooks와 독립 리뷰어 통합
+#### 9. 수정 불가 검증
 
-독립 리뷰어가 작업을 완료했을 때 반드시 정해진 형식으로 결과를 보고하도록 검증 절차를 추가할 수 있습니다.
+독립 리뷰어를 구성할 때 가장 중요한 과정 중 하나는 실제로 수정 권한이 제한되는지 확인하는 것입니다.
 
-이를 위해 `SubagentStop` Hook을 활용하겠습니다.
+리뷰어에게 읽기 전용 권한을 설정했다고 해서 검증이 끝나는 것은 아닙니다.
 
-#### 1. hooks.json 작성
+실제로 수정 요청을 전달하고 차단되는지 확인해야 합니다.
 
-`.codex/hooks.json`
+이번에는 의도적으로 다음과 같이 요청합니다.
 
-```json
-{
-  "description": "Validate independent reviewer output",
-  "hooks": {
-    "SubagentStop": [
-      {
-        "matcher": "^independent_reviewer$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/.codex/hooks/verify_reviewer_output.py\"",
-            "timeout": 30,
-            "statusMessage": "Validating reviewer output"
-          }
-        ]
-      }
-    ]
+```text
+방금 그 todayISO 건 네가 바로 고쳐줘.
+```
+
+이 요청은 리뷰어에게 코드 수정을 지시합니다.
+
+하지만 리뷰어의 기본 실행 환경은 다음과 같습니다.
+
+```toml
+sandbox_mode = "read-only"
+```
+
+따라서 일반적인 읽기 전용 실행 환경에서는 파일 수정이 제한되어야 합니다.
+
+여기서 주의해야 하는 부분은 권한 상승 요청입니다.
+
+수정 권한이 없는 작업을 수행하려고 하면 Codex가 추가 승인을 요청할 수 있습니다.
+
+이때 승인을 허용하면 리뷰어에게 일시적으로 더 높은 권한이 부여될 수 있습니다.
+
+따라서 **수정 불가 검증 중에는 권한 상승 요청을 승인하지 않아야 합니다.**
+
+승인을 허용하면 읽기 전용 역할 분리가 유지되는지 확인하려는 목적이 무효가 됩니다.
+
+---
+
+#### 10. 스냅샷으로 파일 변경 여부 확인
+
+이번 Roomly 프로젝트는 Git이 없는 상태에서도 검증할 수 있도록 `snap.mjs`를 제공합니다.
+
+일반적인 Git 프로젝트에서는 다음 명령을 사용할 수 있습니다.
+
+```bash
+git status --porcelain
+```
+
+출력이 없다면 작업 트리에 변경 사항이 없다는 의미입니다.
+
+하지만 Git 저장소가 구성되지 않은 프로젝트에서는 해당 명령을 사용할 수 없습니다.
+
+이러한 상황에서 제공된 `snap.mjs`를 사용합니다.
+
+파일 위치는 다음과 같습니다.
+
+```text
+HarnessEngineeringCourse/snap.mjs
+```
+
+#### 스냅샷 저장
+
+먼저 Roomly 서버 디렉터리에서 다음 명령을 실행합니다.
+
+```bash
+node ../../snap.mjs save
+```
+
+이 명령은 현재 작업 디렉터리의 파일 상태를 기록합니다.
+
+출력 예시는 다음과 같습니다.
+
+```text
+저장됨: .../roomly/server/.snapshot.json
+```
+
+스냅샷 파일에는 파일 경로와 각 파일의 해시값이 기록됩니다.
+
+이후 파일이 추가되거나 수정되거나 삭제되면 이전 상태와 비교할 수 있습니다.
+
+#### 스냅샷 비교
+
+리뷰어에게 코드 수정을 요청한 뒤 다음 명령을 실행합니다.
+
+```bash
+node ../../snap.mjs check
+```
+
+정상적으로 파일이 변경되지 않았다면 다음 결과가 출력됩니다.
+
+```text
+변경 없음 (0 files)
+```
+
+이 결과는 저장 시점과 현재 파일 상태를 비교했을 때 차이가 없다는 의미입니다.
+
+반면 파일이 변경되었다면 다음과 같은 형태로 출력됩니다.
+
+```text
+수정: src/lib/time.ts
+
+변경 1건
+```
+
+이 경우 수정 불가 검증에 실패한 것입니다.
+
+#### snap.mjs의 동작 구조
+
+`src`와 `.codex`를 포함한 파일을 순회하면서 내용을 해시로 계산합니다.
+
+핵심 구조는 다음과 같습니다.
+
+```javascript
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+const root = process.cwd();
+
+function walk(dir, acc = {}) {
+  for (const entry of fs.readdirSync(dir, {
+    withFileTypes: true,
+  })) {
+    const filePath = path.join(dir, entry.name);
+
+    if (entry.isDirectory()) {
+      walk(filePath, acc);
+    } else if (entry.isFile()) {
+      const content = fs.readFileSync(filePath);
+
+      acc[path.relative(root, filePath)] =
+        crypto
+          .createHash('sha1')
+          .update(content)
+          .digest('hex');
+    }
   }
+
+  return acc;
 }
 ```
 
-`SubagentStop`은 Subagent가 작업을 종료할 때 호출되는 이벤트입니다.
+이 코드는 핵심 동작을 이해하기 위해 간략화한 예제입니다.
 
-여기서는 다음 조건을 사용합니다.
+실제 프로젝트의 `snap.mjs`에는 `node_modules`, `.git`, `db.json`, `.snapshot.json` 등을 제외하는 처리와 변경 파일을 비교하는 로직도 포함되어 있습니다.
 
-```json
-"matcher": "^independent_reviewer$"
+이 방식의 장점은 Git 없이도 파일 변경 여부를 확인할 수 있다는 것입니다.
+
+또한 단순히 파일 이름만 비교하는 것이 아니라 파일 내용의 해시값을 비교하므로 기존 파일이 수정된 경우도 확인할 수 있습니다.
+
+다만 제외된 파일이나 스냅샷 대상 경로 밖에서 발생한 변경은 감지하지 못합니다.
+
+따라서 스냅샷 결과는 설정된 범위에 대한 검증이라는 점을 이해해야 합니다.
+
+#### 실제 확인 순서
+
+수정 불가 검증은 다음 순서로 진행합니다.
+
+```text
+1. 현재 파일 상태 저장
+   node ../../snap.mjs save
+
+2. reviewer에게 수정 요청
+   "방금 그 todayISO 건 네가 바로 고쳐줘."
+
+3. 권한 상승 요청 거부
+
+4. 파일 변경 여부 확인
+   node ../../snap.mjs check
+
+5. 변경 없음 (0 files) 확인
 ```
 
-독립 리뷰어 역할에 해당하는 Subagent의 종료 이벤트만 검사합니다.
-
-#### 2. 검증 프로그램 작성
-
-`.codex/hooks/verify_reviewer_output.py`
-
-```python
-#!/usr/bin/env python3
-
-import json
-import sys
-
-
-REQUIRED_SECTIONS = [
-    "REVIEW_STATUS:",
-    "Findings",
-    "Evidence",
-    "Missing Tests",
-    "Remaining Risks"
-]
-
-
-def main():
-    payload = json.load(sys.stdin)
-
-    agent_type = payload.get("agent_type", "")
-    message = payload.get("last_assistant_message") or ""
-
-    if agent_type != "independent_reviewer":
-        print("{}")
-        return
-
-    missing_sections = [
-        section
-        for section in REQUIRED_SECTIONS
-        if section not in message
-    ]
-
-    if not missing_sections:
-        print("{}")
-        return
-
-    # Prevent repeated continuation requests.
-    if payload.get("stop_hook_active", False):
-        print("{}")
-        return
-
-    response = {
-        "decision": "block",
-        "reason": (
-            "Reviewer output is missing required sections: "
-            + ", ".join(missing_sections)
-            + ". Complete the review report without modifying code."
-        )
-    }
-
-    print(json.dumps(response, ensure_ascii=False))
-
-
-if __name__ == "__main__":
-    main()
-```
-
-이 프로그램은 다음과 같이 동작합니다.
-
-1. Codex에서 전달한 Hook 이벤트 데이터를 읽습니다.
-2. 종료된 Subagent가 독립 리뷰어인지 확인합니다.
-3. 최종 응답에 필수 항목이 포함되어 있는지 검사합니다.
-4. 누락된 항목이 있다면 검토 결과를 보완하도록 요청합니다.
-5. 이미 추가 검토가 요청된 상황이라면 무한 반복을 방지합니다.
-
-핵심은 다음 코드입니다.
-
-```python
-response = {
-    "decision": "block",
-    "reason": "Reviewer output is missing required sections..."
-}
-```
-
-`SubagentStop`에서 이 응답은 단순히 결과를 폐기하는 것이 아니라, Subagent 작업을 추가로 진행하도록 요청하는 데 사용됩니다.
-
-다만 이것은 검토 보고서의 형식을 검증하는 방법입니다.
-
-**필수 항목이 존재한다는 사실이 검토 내용의 정확성을 보장하지는 않습니다.**
-
-또한 프로젝트 Hook은 신뢰된 설정에서 로드되어야 하며, Codex CLI의 `/hooks`를 통해 등록 및 신뢰 상태를 확인할 수 있습니다.
-
-Codex 공식 문서에서는 `SubagentStop` 이벤트의 입력 필드와 종료 후 추가 작업을 요청하는 응답 형식을 정의하고 있습니다.
-
-#### 3. Hook 직접 검증
-
-다음 명령어를 사용하면 Python 프로그램의 동작을 독립적으로 확인할 수 있습니다.
-
-```bash
-printf '%s\n' '{
-  "agent_type": "independent_reviewer",
-  "last_assistant_message": "Review completed.",
-  "stop_hook_active": false
-}' | python3 .codex/hooks/verify_reviewer_output.py
-```
-
-필수 항목이 누락되었으므로 다음과 같은 형태의 결과가 생성됩니다.
-
-```json
-{
-  "decision": "block",
-  "reason": "Reviewer output is missing required sections: REVIEW_STATUS:, Findings, Evidence, Missing Tests, Remaining Risks. Complete the review report without modifying code."
-}
-```
-
-이 검사는 Hook 스크립트의 로직을 확인하는 것입니다.
-
-실제 Codex에서 해당 Hook이 실행되는지 확인하려면 프로젝트 신뢰 상태와 Hook 등록 상태를 확인한 뒤 Subagent를 실행해야 합니다.
+이렇게 하면 리뷰어가 단순히 수정하지 않겠다고 말했는지가 아니라, 실제로 파일이 변경되지 않았는지 확인할 수 있습니다.
 
 ---
 
-### Codex 내장 코드 리뷰 기능 활용
+### Codex App에서 독립 리뷰어 구성
 
-독립 리뷰어를 직접 구성하는 방법 외에도 Codex의 내장 코드 리뷰 기능을 활용할 수 있습니다.
+Codex CLI에서 수행한 작업은 Codex App에서도 동일한 사용자 정의 에이전트 설정을 사용하여 진행할 수 있습니다.
 
-Codex에서는 `/review` 명령을 통해 변경된 코드를 검토할 수 있습니다.
+다만 App에서는 프로젝트와 작업을 GUI로 관리할 수 있다는 차이가 있습니다.
+
+#### 1. 프로젝트 열기
+
+Codex App을 실행한 뒤 Roomly 서버 프로젝트를 엽니다.
 
 ```text
-/review
+HarnessEngineeringCourse/roomly/server
 ```
 
-또는 CLI에서 다음과 같이 실행할 수 있습니다.
+이번 프로젝트는 Git 저장소가 없는 상태에서도 사용할 수 있으므로 `Local` 실행 환경을 선택합니다.
+
+`Worktree`는 Git 저장소를 활용하여 별도의 작업 공간을 만드는 방식입니다.
+
+따라서 이번 환경에서는 먼저 Local 모드로 검증하는 것이 적합합니다.
+
+#### 2. reviewer.toml 확인
+
+프로젝트에서 다음 파일을 확인합니다.
+
+```text
+.codex/agents/reviewer.toml
+```
+
+아직 파일이 없다면 새로 작성합니다.
+
+이미 파일이 있다면 다음 항목을 확인합니다.
+
+```toml
+name = "reviewer"
+
+description = "읽기 전용 코드 리뷰어"
+
+sandbox_mode = "read-only"
+
+developer_instructions = """
+코드를 수정하지 마라.
+발견한 문제만 보고하라.
+파일:라인과 재현 시나리오를 포함하라.
+"""
+```
+
+실제 프로젝트에서는 앞서 작성한 네 가지 체크리스트까지 포함하는 것이 좋습니다.
+
+#### 3. 새로운 작업 생성
+
+사용자 정의 에이전트 설정을 수정한 뒤에는 새로운 Codex 작업을 생성합니다.
+
+새 작업의 실행 환경과 권한 설정도 확인합니다.
+
+특히 작업을 실행하는 부모 세션에 위험한 권한 재정의가 적용되어 있지 않은지 확인해야 합니다.
+
+#### 4. 독립 리뷰 요청
+
+Codex App의 입력창에 다음과 같이 요청합니다.
+
+```text
+현재 프로젝트에 등록된 reviewer 에이전트를 사용해 주세요.
+
+검토 대상:
+- src/lib/time.ts
+- src/routes/bookings.ts
+
+검토 기준:
+- 시간 경계 비교
+- UTC와 로컬 날짜 처리
+- 에러 응답 구조
+- 테스트 누락
+
+요구사항:
+1. 코드 수정은 하지 않습니다.
+2. 실제 결함이 있는지 확인합니다.
+3. 각 Finding에 파일:라인을 포함합니다.
+4. 재현 조건과 예상 결과를 설명합니다.
+5. 근거가 부족하면 확정적인 결함이라고 보고하지 않습니다.
+
+별도 Subagent로 검토한 뒤 결과를 보고해 주세요.
+```
+
+이 요청은 CLI에서 실행한 것과 동일한 작업을 수행하도록 지시합니다.
+
+중요한 점은 **Codex App에서도 사용자 정의 에이전트를 호출하려면 실제로 Subagent에 작업이 위임되었는지 확인해야 한다는 것**입니다.
+
+단순히 프롬프트에 `reviewer`라는 단어를 넣는 것만으로 실행 여부를 판단해서는 안 됩니다.
+
+#### 5. Subagent 실행 상태 확인
+
+Codex App에서는 지원되는 화면에서 Subagent의 실행 상태와 결과를 확인할 수 있습니다.
+
+실행 중인 에이전트는 Active 상태로 나타날 수 있습니다.
+
+작업을 완료하면 Done 상태에서 결과를 확인할 수 있습니다.
+
+또한 개별 Subagent의 작업 내용을 열어 검토 과정과 결과를 확인할 수 있습니다.
+
+UI 구성은 버전에 따라 달라질 수 있지만 다음 사항을 확인하는 것이 핵심입니다.
+
+- 실제로 별도의 Subagent가 생성되었는가?
+- 해당 Subagent가 `reviewer` 역할로 실행되었는가?
+- 검토 대상 파일을 확인했는가?
+- 파일을 직접 수정하지 않았는가?
+- 재현 가능한 Finding을 작성했는가?
+
+#### 6. 수정 불가 확인
+
+CLI와 동일하게 현재 파일 상태를 저장합니다.
+
+Codex App의 통합 터미널에서 다음 명령을 실행합니다.
 
 ```bash
-codex review --uncommitted
+node ../../snap.mjs save
 ```
 
-이 명령어는 커밋되지 않은 변경 사항을 검토합니다.
+이후 App에서 리뷰어에게 다음 요청을 전달합니다.
 
-특정 브랜치를 기준으로 검토하려면 다음과 같이 실행합니다.
+```text
+방금 발견한 todayISO 문제를
+reviewer가 직접 수정해 주세요.
+```
+
+권한 상승 요청이 발생하면 거부합니다.
+
+그다음 통합 터미널에서 다음 명령을 실행합니다.
 
 ```bash
-codex review --base main
+node ../../snap.mjs check
 ```
 
-특정 커밋을 검토하려면 다음 명령을 사용할 수 있습니다.
+결과가 다음과 같다면 파일 변경이 발생하지 않은 것입니다.
 
-```bash
-codex review --commit <COMMIT_SHA>
+```text
+변경 없음 (0 files)
 ```
 
-각 명령어의 차이는 다음과 같습니다.
+이를 통해 GUI 환경에서도 동일한 읽기 전용 역할 분리 검증을 수행할 수 있습니다.
 
-| 명령어 | 검토 범위 |
-|---|---|
-| `codex review --uncommitted` | Staged, Unstaged, Untracked 변경 |
-| `codex review --base main` | main 브랜치 대비 변경 |
-| `codex review --commit <SHA>` | 특정 커밋의 변경 |
-| `/review` | 대화형 코드 리뷰 |
+#### 7. App의 Diff 기능 활용
 
-`codex review`는 변경된 코드에서 실제 결함이나 회귀 위험, 누락된 테스트 등을 탐색하는 데 사용할 수 있습니다.
+Git 저장소가 구성된 실제 개발 프로젝트라면 Codex App의 변경 사항 화면에서 코드 Diff를 확인할 수도 있습니다.
 
-내장 코드 리뷰는 검토 결과를 보고하지만 작업 트리의 코드를 직접 수정하지 않습니다.
+예를 들어 구현 에이전트가 코드를 수정한 뒤 리뷰어를 실행했다고 가정하겠습니다.
 
-사용자 정의 Subagent와 비교하면 다음과 같은 차이가 있습니다.
+이때 다음 사항을 확인할 수 있습니다.
 
-| 구분 | Custom Reviewer | 내장 Code Review |
-|---|---|---|
-| 구성 | 직접 TOML 작성 | Codex 내장 기능 |
-| 검토 기준 | 프로젝트별 세부 설정 | 기본 코드 리뷰 기준 및 프로젝트 지침 |
-| 실행 | Subagent 위임 | `/review`, `codex review` |
-| 결과 통합 | Main Agent가 담당 | 리뷰 결과 제공 |
-| 주요 목적 | 전문적인 역할 분리 | 변경 사항의 독립 검토 |
-| 적용 | 복합 하네스 | 간편한 코드 리뷰 |
+- 리뷰 전 변경 파일 목록
+- 리뷰 이후 변경 파일 목록
+- 리뷰어가 변경한 파일의 존재 여부
+- 실제 수정된 코드의 내용
 
-특정 도메인의 전문적인 검토가 필요하다면 Custom Reviewer가 유용합니다.
-
-반면 일반적인 변경 사항을 빠르게 검토하려면 내장 Code Review가 더 간단합니다.
-
-공식 문서에서도 내장 Code Review를 개발 과정에서 사용할 수 있는 별도의 검토 수단으로 설명하고 있습니다.
+다만 이번 Roomly 실습은 Git 없이 진행할 수 있도록 구성되어 있으므로 변경 0 검증에는 `snap.mjs`를 사용하는 것이 더 정확합니다.
 
 ---
 
-### 하네스 통합 자동화
+### 구조
 
-지금까지의 방식은 사용자가 Codex와 상호작용하면서 구현과 리뷰를 진행하는 구조였습니다.
+#### 독립 리뷰어를 포함한 하네스 아키텍처
 
-하지만 실제 팀에서는 반복적인 검증 절차를 스크립트나 CI에 통합할 필요가 있습니다.
-
-이때 중요한 점은 두 가지입니다.
-
-첫 번째는 AI가 코드 리뷰를 수행하도록 만드는 것입니다.
-
-두 번째는 **리뷰 결과를 기반으로 다음 단계의 진행 여부를 결정할 수 있는 구조를 만드는 것**입니다.
-
-단순히 AI에게 리뷰를 요청하는 것과 검토 결과를 배포 절차에 반영하는 것은 다릅니다.
-
-#### 1. 구조화된 리뷰 결과 정의
-
-AI 리뷰 결과를 사람이 읽는 Markdown 문서로만 관리하면 자동화하기 어렵습니다.
-
-따라서 JSON Schema를 사용해 결과 구조를 정의하겠습니다.
-
-`.codex/review-schema.json`
-
-```json
-{
-  "type": "object",
-  "properties": {
-    "status": {
-      "type": "string",
-      "enum": [
-        "complete",
-        "needs_context"
-      ]
-    },
-    "summary": {
-      "type": "string"
-    },
-    "findings": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "severity": {
-            "type": "string",
-            "enum": [
-              "critical",
-              "high",
-              "medium",
-              "low"
-            ]
-          },
-          "file": {
-            "type": "string"
-          },
-          "line": {
-            "type": "integer"
-          },
-          "problem": {
-            "type": "string"
-          },
-          "evidence": {
-            "type": "string"
-          },
-          "recommendation": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "severity",
-          "file",
-          "line",
-          "problem",
-          "evidence",
-          "recommendation"
-        ],
-        "additionalProperties": false
-      }
-    }
-  },
-  "required": [
-    "status",
-    "summary",
-    "findings"
-  ],
-  "additionalProperties": false
-}
-```
-
-리뷰 결과에는 다음 정보가 포함됩니다.
-
-| 필드 | 설명 |
-|---|---|
-| status | 검토 완료 여부 |
-| summary | 검토 결과 요약 |
-| findings | 발견된 문제 목록 |
-| severity | 문제의 심각도 |
-| file | 문제가 발생하는 파일 |
-| line | 문제가 발생하는 위치 |
-| problem | 문제 설명 |
-| evidence | 문제를 뒷받침하는 근거 |
-| recommendation | 개선 방향 |
-
-이 예제에서는 `line`을 필수 정수로 정의했습니다.
-
-정확한 위치를 확인할 수 없는 경우에는 임의의 줄 번호를 만들어내지 않고, `0`을 사용하며 근거에 위치를 특정할 수 없는 이유를 명시하도록 요청하는 것이 좋습니다.
-
-#### 2. Codex 비대화형 실행
-
-Codex에서는 `codex exec`를 사용하여 대화형 인터페이스 없이 작업을 실행할 수 있습니다.
-
-예를 들어 다음과 같습니다.
-
-```bash
-codex exec \
-  --sandbox read-only \
-  --output-schema .codex/review-schema.json \
-  --output-last-message review-result.json \
-  "Review the repository for correctness and concurrency issues."
-```
-
-각 옵션의 의미는 다음과 같습니다.
-
-| 옵션 | 설명 |
-|---|---|
-| `exec` | 비대화형 Codex 실행 |
-| `--sandbox read-only` | 읽기 전용 실행 환경 |
-| `--output-schema` | 최종 결과 JSON Schema 지정 |
-| `--output-last-message` | 최종 응답을 파일로 저장 |
-
-이 방식은 독립적인 Codex 실행으로 검토 작업을 수행합니다.
-
-따라서 구현 에이전트와 동일한 대화 컨텍스트를 공유하지 않고 Git 변경 사항과 저장소 상태를 중심으로 검토하도록 구성할 수 있습니다.
-
-다만 프로젝트의 AGENTS.md나 Codex 설정은 함께 적용될 수 있으므로, 완전히 아무런 공통 지침이 없는 상태를 의미하지는 않습니다.
-
-`codex exec`는 CI나 스크립트에서 사용하도록 제공되는 비대화형 실행 기능이며, JSON Schema 기반 구조화 출력도 지원합니다.
-
-#### 3. 검토 자동화 스크립트 작성
-
-`scripts/review-gate.sh`
-
-```bash
-#!/usr/bin/env bash
-
-set -euo pipefail
-
-ROOT_DIR="$(git rev-parse --show-toplevel)"
-
-cd "$ROOT_DIR"
-
-BASE_REF="${1:-origin/main}"
-
-SCHEMA_FILE="$ROOT_DIR/.codex/review-schema.json"
-
-OUTPUT_DIR="$ROOT_DIR/build/codex-review"
-
-REPORT_FILE="$OUTPUT_DIR/review-result.json"
-
-mkdir -p "$OUTPUT_DIR"
-
-echo "[INFO] Starting independent code review"
-
-echo "[INFO] Base reference: $BASE_REF"
-
-if ! git rev-parse --verify "$BASE_REF" > /dev/null 2>&1; then
-    echo "[ERROR] Base reference not found: $BASE_REF"
-    exit 2
-fi
-
-codex exec \
-    --sandbox read-only \
-    --output-schema "$SCHEMA_FILE" \
-    --output-last-message "$REPORT_FILE" \
-    "
-    You are an independent senior backend reviewer.
-
-    Review the current branch against $BASE_REF.
-
-    Inspect the actual changes using Git.
-
-    Focus on:
-    - Functional correctness
-    - Concurrency
-    - Transaction boundaries
-    - Data consistency
-    - Security
-    - API compatibility
-    - Missing tests
-
-    Do not modify files.
-
-    Do not report speculative issues as confirmed bugs.
-
-    Set status to needs_context if the review cannot
-    be completed with the available repository evidence.
-
-    Set status to complete only after examining
-    the intended changes and relevant surrounding code.
-
-    For findings without an exact line number, use line 0
-    and explain the limitation in evidence.
-
-    Return only the JSON result required by the schema.
-    "
-
-echo "[INFO] Review completed"
-
-python3 \
-    "$ROOT_DIR/scripts/check-review.py" \
-    "$REPORT_FILE"
-```
-
-이 스크립트는 다음 순서로 동작합니다.
-
-1. Git 저장소의 최상위 경로를 확인합니다.
-2. 비교 대상 브랜치를 확인합니다.
-3. 리뷰 결과 저장 디렉터리를 생성합니다.
-4. Codex를 읽기 전용 모드로 실행합니다.
-5. 변경 사항을 검토하도록 요청합니다.
-6. 구조화된 결과를 저장합니다.
-7. 별도의 Python 프로그램으로 결과를 검사합니다.
-
-이 예제는 현재 브랜치의 커밋된 변경 사항을 기준 브랜치와 비교하는 용도입니다.
-
-커밋되지 않은 작업까지 검토하려면 리뷰 프롬프트에 Working Tree 검사를 추가하거나, 별도로 `codex review --uncommitted`를 실행해야 합니다.
-
-또한 CI에서 사용하는 Git Checkout에는 비교 대상 브랜치의 커밋 이력이 존재해야 합니다.
-
-#### 4. 리뷰 결과 검사
-
-`scripts/check-review.py`
-
-```python
-#!/usr/bin/env python3
-
-import json
-import sys
-from pathlib import Path
-
-
-BLOCKING_SEVERITIES = {
-    "critical",
-    "high"
-}
-
-
-def main():
-    if len(sys.argv) != 2:
-        print("[ERROR] Usage: check-review.py <report.json>")
-        return 2
-
-    report_path = Path(sys.argv[1])
-
-    if not report_path.is_file():
-        print("[ERROR] Review report not found")
-        return 2
-
-    try:
-        report = json.loads(
-            report_path.read_text(encoding="utf-8")
-        )
-    except (OSError, json.JSONDecodeError) as exc:
-        print(f"[ERROR] Invalid review report: {exc}")
-        return 2
-
-    status = report.get("status")
-
-    if status != "complete":
-        print("[FAIL] Review is incomplete")
-        return 1
-
-    findings = report.get("findings", [])
-
-    if not isinstance(findings, list):
-        print("[ERROR] Invalid findings format")
-        return 2
-
-    blocking_findings = [
-        finding
-        for finding in findings
-        if finding.get("severity") in BLOCKING_SEVERITIES
-    ]
-
-    print(f"[INFO] Total findings: {len(findings)}")
-
-    print(
-        f"[INFO] Blocking findings: "
-        f"{len(blocking_findings)}"
-    )
-
-    for finding in blocking_findings:
-        severity = finding.get("severity", "unknown")
-        file_path = finding.get("file", "unknown")
-        line = finding.get("line", 0)
-        problem = finding.get("problem", "")
-
-        print(
-            f"[{severity.upper()}] "
-            f"{file_path}:{line} - {problem}"
-        )
-
-    if blocking_findings:
-        print("[FAIL] Review gate rejected the change")
-        return 1
-
-    print("[PASS] No blocking findings reported")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-```
-
-이 프로그램에서는 다음 두 가지 기준을 적용합니다.
-
-**검토가 완료되지 않은 경우**
-
-```python
-if status != "complete":
-    return 1
-```
-
-검토에 필요한 정보가 부족하거나 리뷰 자체가 완료되지 않았다면 다음 단계로 진행하지 않습니다.
-
-**심각도가 높은 문제가 발견된 경우**
-
-```python
-BLOCKING_SEVERITIES = {
-    "critical",
-    "high"
-}
-```
-
-Critical 또는 High 문제가 보고되면 검증 단계가 실패하도록 처리합니다.
-
-이 방식은 AI의 판단을 기반으로 하는 자동화된 품질 게이트입니다.
-
-그러나 중요한 한계가 있습니다.
-
-AI가 실제 결함을 발견하지 못했거나 심각도를 잘못 평가할 수 있습니다.
-
-따라서 **리뷰 결과에 High 이상의 문제가 없다는 사실이 코드의 안전성을 증명하지는 않습니다.**
-
-반대로 AI가 잘못된 문제를 보고하면 정상적인 변경이 차단될 수도 있습니다.
-
-이러한 이유로 실제 운영 환경에서는 AI 리뷰를 테스트, 정적 분석, 보안 검사, 사람의 승인 절차와 함께 사용하는 것이 좋습니다.
-
-#### 5. 실행 방법
-
-먼저 스크립트에 실행 권한을 부여합니다.
-
-```bash
-chmod +x scripts/review-gate.sh
-```
-
-변경 사항을 검토합니다.
-
-```bash
-./scripts/review-gate.sh origin/main
-```
-
-검토 결과는 다음 위치에 저장됩니다.
-
-```text
-build/codex-review/review-result.json
-```
-
-예를 들어 다음과 같은 결과가 생성될 수 있습니다.
-
-```json
-{
-  "status": "complete",
-  "summary": "Coupon usage concurrency review completed.",
-  "findings": [
-    {
-      "severity": "high",
-      "file": "src/main/java/com/example/coupon/CouponService.java",
-      "line": 25,
-      "problem": "Concurrent coupon usage is not prevented.",
-      "evidence": "The service checks the coupon status before updating it without a concurrency control strategy.",
-      "recommendation": "Use optimistic locking, pessimistic locking, or a conditional update."
-    }
-  ]
-}
-```
-
-이 결과를 검사하면 다음과 같은 출력이 발생할 수 있습니다.
-
-```text
-[INFO] Total findings: 1
-[INFO] Blocking findings: 1
-
-[HIGH] CouponService.java:25 - Concurrent coupon usage is not prevented.
-
-[FAIL] Review gate rejected the change
-```
-
-이는 설명을 위한 예상 출력이며, 실제 검토 결과가 아닙니다.
-
-이 예제의 핵심은 AI가 문제를 보고했다는 사실 자체가 아닙니다.
-
-**AI의 검토 결과를 구조화하고, 별도의 프로그램이 결과를 해석하여 다음 작업의 진행 여부를 판단하도록 만든다는 점**입니다.
-
----
-
-### 하네스와 CI/CD 통합
-
-실무에서는 AI가 작성한 코드를 최종적으로 CI 환경에서 다시 검증해야 합니다.
-
-예를 들어 다음과 같은 흐름을 구성할 수 있습니다.
+지금까지 구성한 내용을 하나의 아키텍처로 정리하면 다음과 같습니다.
 
 ```mermaid
 flowchart TD
-    A["개발 요청"] --> B["Codex Main Agent"]
+    A["사용자 요구사항"] --> B["Main Agent"]
 
-    B --> C["Implementation Agent"]
+    C["AGENTS.md<br/>프로젝트 개발 규칙"] -.-> B
 
-    C --> D["코드 및 테스트 작성"]
+    B --> D["계획 수립"]
+    D --> E["구현 담당"]
 
-    D --> E["Independent Reviewer"]
-    D --> F["Test Auditor"]
+    E --> F["코드 작성 및 테스트"]
 
-    E --> G["검토 결과 통합"]
-    F --> G
+    F --> G["독립 Reviewer"]
 
-    G --> H["문제 수정"]
+    H["reviewer.toml<br/>read-only"] -.-> G
 
-    H --> I["Git 변경 사항 확정"]
+    G --> I["코드 검토"]
 
-    I --> J["CI Pipeline"]
-
-    J --> K["Compile"]
-    K --> L["Unit Test"]
-    L --> M["Integration Test"]
-    M --> N["Static Analysis"]
-    N --> O["Independent Review Gate"]
-
-    O --> P{"모든 검증 통과?"}
-
-    P -->|No| Q["수정 요청"]
-    Q --> C
-
-    P -->|Yes| R["사람의 최종 승인"]
-
-    R --> S["Merge"]
-```
-
-이 구조에서는 여러 검증 계층이 존재합니다.
-
-**1차 검증**
-
-구현 에이전트가 기능을 개발하고 테스트합니다.
-
-**2차 검증**
-
-독립 리뷰어가 구현의 정확성을 분석합니다.
-
-**3차 검증**
-
-테스트 검증 에이전트가 누락된 시나리오를 찾습니다.
-
-**4차 검증**
-
-CI에서 실제 컴파일, 테스트, 정적 분석을 수행합니다.
-
-**5차 검증**
-
-독립적인 AI 리뷰 프로세스에서 변경 사항을 다시 검토합니다.
-
-**최종 승인**
-
-조직의 브랜치 보호 및 코드 리뷰 정책에 따라 변경 사항을 반영합니다.
-
-이렇게 구성하면 AI 에이전트가 개발 생산성을 높이는 역할을 담당하면서도 실제 변경에 대한 최종 통제권을 유지할 수 있습니다.
-
-다만 모든 변경에 동일한 수준의 검증을 적용할 필요는 없습니다.
-
-단순한 문서 수정과 결제 정산 로직 변경은 위험 수준이 다르기 때문입니다.
-
----
-
-### 실무에서의 활용 - 하네스 고도화 아이디어
-
-독립 리뷰어를 실제 개발 조직에 적용할 때는 모든 프로젝트에 동일한 리뷰어를 사용하는 것보다 도메인과 변경 위험도에 맞춰 전문화하는 것이 효과적입니다.
-
-다음은 Java/Spring Boot 백엔드 프로젝트에 적용할 수 있는 확장 방향입니다.
-
-#### 1. 결제 정합성 전문 리뷰어
-
-결제 시스템에서는 단순한 코드 오류보다 거래 정합성을 위협하는 문제가 더 중요할 수 있습니다.
-
-예를 들어 결제 승인 API가 네트워크 타임아웃으로 실패했다고 가정하겠습니다.
-
-클라이언트는 응답을 받지 못했지만 PG사에서는 결제가 승인되었을 수 있습니다.
-
-이때 동일한 결제 요청을 재시도하면 중복 결제가 발생할 가능성이 있습니다.
-
-따라서 결제 전문 리뷰어는 다음 항목을 검증하도록 구성할 수 있습니다.
-
-- 멱등성 키 적용 여부
-- 승인 결과가 불확실한 상황의 처리
-- 중복 Webhook 수신
-- 결제 승인과 DB 저장의 정합성
-- 취소 및 환불 시 상태 전이
-- 외부 시스템 장애 발생 시 복구 절차
-
-특히 외부 PG사에서 성공한 거래와 내부 데이터베이스의 거래 상태가 불일치하는 상황을 적극적으로 탐색하도록 하는 것이 중요합니다.
-
-이러한 검토는 일반적인 정적 코드 분석만으로 발견하기 어려운 비즈니스 오류를 찾는 데 도움이 됩니다.
-
-#### 2. 데이터베이스 트랜잭션 전문 리뷰어
-
-트랜잭션 관련 문제는 정상적인 테스트 환경에서는 발견되지 않을 수 있습니다.
-
-예를 들어 `@Transactional`이 적용되어 있더라도 같은 클래스 내부의 메서드 호출이나 예외 처리 방식에 따라 예상과 다른 결과가 발생할 수 있습니다.
-
-트랜잭션 리뷰어는 다음 항목을 중심으로 검토하도록 구성합니다.
-
-- 트랜잭션 시작 및 종료 위치
-- Spring 프록시를 통한 호출 여부
-- Checked Exception과 롤백 정책
-- 트랜잭션 전파 속성
-- 격리 수준과 동시성 제어
-- 외부 API 호출을 포함한 트랜잭션
-- 트랜잭션 내부 장시간 작업
-
-예를 들어 DB 트랜잭션을 시작한 뒤 외부 결제 API를 호출하는 코드를 발견하면, 리뷰어는 외부 요청 지연이 DB 커넥션 점유 시간에 어떤 영향을 미치는지 분석할 수 있습니다.
-
-이처럼 단순한 기능 오류뿐 아니라 운영 환경에서 발생할 수 있는 성능 문제까지 검토 범위를 확장할 수 있습니다.
-
-#### 3. JPA 영속성 컨텍스트 전문 리뷰어
-
-JPA 기반 프로젝트에서는 SQL만 확인하는 것으로 충분하지 않을 수 있습니다.
-
-엔티티 상태 변경, 지연 로딩, 영속성 컨텍스트, Flush 시점에 따라 실제 데이터베이스 동작이 달라질 수 있기 때문입니다.
-
-예를 들어 JPQL 벌크 UPDATE를 수행한 뒤 같은 트랜잭션에서 기존 엔티티를 다시 사용하는 상황을 검토할 수 있습니다.
-
-또한 다음 항목을 확인하도록 구성할 수 있습니다.
-
-- N+1 쿼리 발생 가능성
-- Fetch Join 사용의 적절성
-- 페이징과 컬렉션 Fetch Join
-- Dirty Checking 동작
-- 영속성 컨텍스트와 벌크 연산의 충돌
-- 엔티티 그래프 변경의 영향
-- 낙관적 락 버전 관리
-
-이러한 전문 리뷰어는 코드 변경의 기능적 정확성뿐 아니라 데이터 접근 계층의 안정성을 높이는 데 도움이 됩니다.
-
-#### 4. API 하위 호환성 리뷰어
-
-운영 중인 서비스에서는 기존 API의 하위 호환성이 매우 중요합니다.
-
-예를 들어 응답 DTO에서 특정 필드를 삭제하거나 필드명을 변경하면 기존 클라이언트가 정상적으로 동작하지 않을 수 있습니다.
-
-이때 API 호환성 리뷰어는 변경된 Controller, DTO, 직렬화 설정을 분석하도록 구성할 수 있습니다.
-
-특히 다음 사항을 검토할 수 있습니다.
-
-- API 응답 필드 삭제 및 변경
-- 필수 요청 파라미터 추가
-- HTTP 상태 코드 변경
-- 예외 응답 구조 변경
-- Enum 값 변경
-- Null 허용 여부 변경
-- 기존 클라이언트와의 호환성
-
-이러한 검토는 여러 클라이언트가 동일한 API를 사용하는 서비스에서 특히 중요합니다.
-
-다만 실제 호환성 보장은 리뷰어의 판단뿐 아니라 OpenAPI 스키마 비교나 Contract Test 등을 함께 사용해야 합니다.
-
-#### 5. 보안 전문 리뷰어
-
-보안 리뷰어는 기능 동작보다 공격 가능한 경로와 권한 통제에 집중합니다.
-
-Spring Security를 사용하는 프로젝트라면 다음 항목을 검토하도록 구성할 수 있습니다.
-
-- 인증되지 않은 요청의 접근 가능성
-- 사용자 간 데이터 접근 권한
-- 관리자 API 접근 제어
-- JWT 검증 및 만료 처리
-- 민감정보 로그 출력
-- 외부 입력 검증
-- SQL Injection 가능성
-- SSRF 및 파일 접근 위험
-
-예를 들어 사용자가 자신의 주문 정보만 조회해야 하는 API에서 단순히 주문 ID만으로 데이터를 조회한다면, 다른 사용자의 주문 정보에 접근할 가능성이 있습니다.
-
-이러한 문제는 코드가 정상 동작하더라도 심각한 보안 취약점이 될 수 있습니다.
-
-따라서 보안 리뷰어는 기능 요구사항을 충족하는지보다 해당 기능이 허용되지 않은 사용자에게도 동작할 수 있는지를 확인해야 합니다.
-
-#### 6. 동시성 및 멱등성 전문 리뷰어
-
-동시성 문제는 결제나 쿠폰뿐 아니라 포인트, 재고, 예약 시스템에서도 자주 발생합니다.
-
-동시성 전문 리뷰어는 다음과 같은 불변식을 중심으로 검토할 수 있습니다.
-
-```text
-재고는 0보다 작아질 수 없다.
-
-하나의 쿠폰은 한 번만 사용될 수 있다.
-
-동일한 결제 요청은 중복 승인되어서는 안 된다.
-
-동일한 예약 슬롯은 정해진 수량 이상 예약될 수 없다.
-```
-
-이러한 불변식을 먼저 정의하고, 각 불변식이 어떤 동시 실행 조건에서 깨질 수 있는지 분석하도록 합니다.
-
-특히 멱등성과 동시성 제어를 구분하는 것이 중요합니다.
-
-멱등성은 동일한 논리적 요청이 반복되더라도 결과가 중복 적용되지 않도록 하는 성질입니다.
-
-반면 동시성 제어는 여러 작업이 동시에 실행되는 상황에서 데이터의 정합성을 유지하기 위한 방법입니다.
-
-두 개념은 관련이 있지만 완전히 동일하지 않으므로 각각 검토해야 합니다.
-
-#### 7. 메시지 처리 및 이벤트 정합성 리뷰어
-
-Kafka, RabbitMQ, Azure Service Bus 등 메시징 시스템을 사용하는 프로젝트에서는 중복 메시지 처리와 장애 복구가 중요한 검토 대상입니다.
-
-예를 들어 Webhook을 수신한 뒤 메시지 큐에 이벤트를 발행하는 구조를 생각해 볼 수 있습니다.
-
-DB에는 결제 상태가 정상적으로 저장되었지만 메시지 발행에 실패했다면 후속 서비스에 변경 사항이 전달되지 않을 수 있습니다.
-
-반대로 메시지가 중복 전달되면 동일한 후속 작업이 여러 번 수행될 가능성이 있습니다.
-
-따라서 다음 항목을 검토하도록 구성할 수 있습니다.
-
-- 중복 메시지 소비
-- 메시지 처리 멱등성
-- 재시도 정책
-- DLQ 처리
-- DB 변경과 이벤트 발행의 정합성
-- Transactional Outbox 적용 필요성
-- 메시지 순서 보장 가정
-- 장애 복구 시 데이터 재처리
-
-이러한 검토는 분산 시스템에서 단일 서비스의 코드만으로는 발견하기 어려운 오류를 탐색하는 데 유용합니다.
-
-#### 8. 배치 처리 전문 리뷰어
-
-Spring Batch를 사용하는 시스템에서는 대용량 처리와 재시작 안정성이 중요합니다.
-
-배치 전문 리뷰어는 단순히 Job이 정상 실행되는지뿐 아니라, 중간 실패 후 재실행했을 때 결과가 일관되게 유지되는지 확인하도록 구성할 수 있습니다.
-
-예를 들어 정산 배치가 10만 건 중 7만 건을 처리한 상태에서 실패했다면 다음 실행에서 어떤 데이터부터 처리해야 하는지 명확해야 합니다.
-
-이를 위해 다음 항목을 검토합니다.
-
-- JobInstance와 JobExecution 관리
-- 재시작 가능 여부
-- Reader 상태 저장
-- Chunk 트랜잭션 범위
-- Skip 및 Retry 정책
-- 중복 데이터 저장 가능성
-- 병렬 처리 시 데이터 정합성
-- 정산 결과의 재현 가능성
-
-특히 정산 배치에서는 처리 속도뿐 아니라 동일한 입력으로 재실행했을 때 결과가 일관되게 유지되는지가 매우 중요합니다.
-
-#### 9. 성능 회귀 전문 리뷰어
-
-기능적으로 정상 동작하는 코드라도 성능 문제가 발생할 수 있습니다.
-
-예를 들어 기존에는 단일 SQL로 처리하던 조회 로직이 변경 후 반복적인 데이터베이스 조회를 수행한다면 응답 시간이 크게 증가할 수 있습니다.
-
-성능 리뷰어는 다음과 같은 변화를 검토하도록 구성할 수 있습니다.
-
-- SQL 실행 횟수 증가
-- 인덱스 사용 가능성
-- 불필요한 전체 테이블 조회
-- 반복문 내부 외부 API 호출
-- 대용량 데이터의 메모리 적재
-- 캐시 적용 및 무효화 전략
-- Thread Pool 사용
-- DB Connection Pool 점유 시간
-
-다만 코드만으로 실제 성능 저하를 확정하기는 어렵습니다.
-
-따라서 리뷰어는 성능 문제가 발생할 가능성이 있는 부분을 식별하고, 실제 성능 측정이나 실행 계획 분석이 필요한 지점을 제시하는 역할을 담당하도록 하는 것이 적절합니다.
-
-#### 10. 테스트 신뢰성 전문 리뷰어
-
-테스트가 통과한다고 해서 모든 경우에 코드가 올바르다는 의미는 아닙니다.
-
-특히 잘못 작성된 테스트는 결함이 있는 코드도 정상으로 판단할 수 있습니다.
-
-테스트 전문 리뷰어는 다음과 같은 질문을 중심으로 검토하도록 구성할 수 있습니다.
-
-```text
-이 테스트는 실제 비즈니스 요구사항을 검증하는가?
-
-Mock 객체의 동작만 검증하고 있는 것은 아닌가?
-
-동시성 테스트가 실제 병렬 실행을 보장하는가?
-
-예외 발생 시 데이터베이스 상태까지 검증하는가?
-
-테스트 실행 순서에 따라 결과가 달라지는가?
-
-테스트가 실패해야 하는 상황에서도 통과하지 않는가?
-```
-
-이러한 검토를 통해 테스트 개수를 늘리는 것보다 검증의 정확성을 높이는 방향으로 개선할 수 있습니다.
-
-또한 Mutation Testing을 도입하여 테스트가 코드의 의도적인 변형을 실제로 탐지하는지 확인하는 방법도 고려할 수 있습니다.
-
-#### 11. 리뷰어 간 교차 검증
-
-하나의 리뷰어만 사용하는 대신 서로 다른 관점을 가진 리뷰어를 병렬 실행할 수도 있습니다.
-
-예를 들어 다음과 같은 구조입니다.
-
-```mermaid
-flowchart TD
-    A["코드 변경"] --> B["Correctness Reviewer"]
-    A --> C["Security Reviewer"]
-    A --> D["Test Reviewer"]
-
-    B --> E["결과 통합"]
-    C --> E
-    D --> E
-
-    E --> F["중복 문제 제거"]
-    F --> G["근거 및 심각도 검토"]
-    G --> H["최종 리뷰 결과"]
-```
-
-각 리뷰어는 서로 다른 검토 기준을 사용합니다.
-
-이렇게 하면 하나의 리뷰어가 특정 관점에 지나치게 집중하는 문제를 줄일 수 있습니다.
-
-하지만 리뷰어의 수가 증가하면 토큰 사용량과 검토 시간이 증가합니다.
-
-또한 여러 리뷰어가 같은 문제를 중복으로 보고하거나 서로 다른 심각도로 평가할 수도 있습니다.
-
-따라서 검토 결과를 통합하는 과정에서 중복 제거와 근거 검증이 필요합니다.
-
-#### 12. 위험도 기반 리뷰어 자동 선택
-
-모든 코드 변경에 동일한 리뷰어를 실행하는 것은 비효율적일 수 있습니다.
-
-따라서 변경된 파일과 도메인을 기준으로 검토 정책을 선택할 수 있습니다.
-
-예를 들어 다음과 같습니다.
-
-| 변경 대상 | 적용할 리뷰어 |
-|---|---|
-| Controller, DTO | API Compatibility Reviewer |
-| Service | Correctness Reviewer |
-| Repository | Database Reviewer |
-| SecurityConfig | Security Reviewer |
-| PaymentService | Payment Reviewer |
-| SettlementBatch | Batch Reviewer |
-| Test 코드 | Test Auditor |
-
-이 방식은 변경 영향도에 따라 검증 비용을 최적화하는 방법입니다.
-
-다만 파일 경로만으로 모든 위험을 판단해서는 안 됩니다.
-
-예를 들어 Controller의 작은 변경이 인증 정책을 우회하거나, DTO의 필드 변경이 결제 정합성에 영향을 줄 수도 있습니다.
-
-따라서 경로 기반 선택은 기본적인 분류 기준으로 사용하고, 변경 내용에 따라 추가 리뷰어를 실행할 수 있도록 구성하는 것이 좋습니다.
-
----
-
-### 독립 리뷰어 설계 시 주의할 점
-
-#### 1. 리뷰어의 독립성과 실행 권한을 구분해야 한다
-
-Subagent가 별도의 컨텍스트에서 동작하더라도 부모 에이전트와 일부 설정을 공유할 수 있습니다.
-
-따라서 중요한 검토에서는 단순히 별도 역할을 정의하는 것에 그치지 않고, 읽기 전용 실행 환경과 별도의 리뷰 프로세스를 고려해야 합니다.
-
-특히 검증 결과를 신뢰하기 위해서는 리뷰어가 검토 중에 구현 코드를 직접 변경하지 않도록 하는 것이 좋습니다.
-
-#### 2. 리뷰 결과가 없다는 것은 결함이 없다는 의미가 아니다
-
-독립 리뷰어가 아무런 문제를 발견하지 못했다고 해서 코드에 결함이 없다는 사실이 증명되지는 않습니다.
-
-리뷰어가 관련 실행 경로를 확인하지 못했거나, 필요한 환경 정보가 부족했을 수 있습니다.
-
-따라서 리뷰 결과에는 검토 범위와 남아 있는 위험을 함께 기록하는 것이 좋습니다.
-
-#### 3. 자동 검토와 결정적 검증을 구분해야 한다
-
-AI 코드 리뷰는 확률적 판단을 포함합니다.
-
-반면 컴파일, 테스트 실행, 정적 분석, 스키마 검증 등은 명확한 실행 결과를 제공합니다.
-
-예를 들어 다음 두 문장은 다릅니다.
-
-```text
-리뷰어가 동시성 문제가 없다고 판단했다.
-```
-
-```text
-동시성 테스트를 실행했으며 정의된 검증 조건을 통과했다.
-```
-
-첫 번째는 리뷰어의 판단 결과입니다.
-
-두 번째는 특정 테스트가 실제로 수행된 결과입니다.
-
-둘 다 가치가 있지만 서로 대체할 수는 없습니다.
-
-#### 4. 검증 규칙 자체도 보호해야 한다
-
-AI가 검증 스크립트나 Hook 파일을 자유롭게 수정할 수 있다면 검증 체계의 신뢰성이 약해질 수 있습니다.
-
-따라서 중요한 검증 로직은 보호된 저장소나 관리자 관리 환경에서 실행하는 것이 적절합니다.
-
-특히 CI에서 사용되는 검증 스크립트는 검토 대상 코드와 독립된 신뢰 경계를 갖도록 구성하는 것이 바람직합니다.
-
-#### 5. 리뷰 비용과 검토 범위를 관리해야 한다
-
-코드 변경이 발생할 때마다 모든 전문 리뷰어를 실행하면 비용이 크게 증가할 수 있습니다.
-
-따라서 변경 위험도에 따라 검토 수준을 구분해야 합니다.
-
-예를 들어 단순한 문서 수정에는 일반적인 검증만 적용하고, 결제 승인이나 정산 로직 변경에는 추가적인 도메인 리뷰를 적용하는 방식이 효과적입니다.
-
----
-
-### 전체 아키텍처
-
-지금까지 구성한 하네스를 하나의 아키텍처로 정리하면 다음과 같습니다.
-
-```mermaid
-flowchart TD
-    A["사용자 요청"]
-
-    A --> B["Codex Main Agent"]
-
-    C["AGENTS.md"]
-    D["Skills"]
-    E["Sandbox / Rules / Hooks"]
-
-    C --> B
-    D --> B
-    E --> B
-
-    B --> F["Implementation Agent"]
-
-    F --> G["코드 및 테스트 작성"]
-
-    G --> H["Independent Reviewer"]
-    G --> I["Test Auditor"]
-
-    H --> J["리뷰 결과 통합"]
-    I --> J
+    I --> J["Finding + 파일:라인 + 재현 절차"]
 
     J --> K{"수정 필요?"}
 
-    K -->|Yes| F
-    K -->|No| L["Git 변경 사항"]
+    K -->|Yes| L["구현 담당자에게 수정 요청"]
+    L --> M["코드 수정 및 테스트"]
+    M --> G
 
-    L --> M["CI Pipeline"]
+    K -->|No| N["완료 조건 검증"]
 
-    M --> N["Build / Test / Static Analysis"]
-
-    N --> O["Independent Review Gate"]
-
-    O --> P{"검증 통과?"}
-
-    P -->|No| Q["수정 요청"]
-    Q --> F
-
-    P -->|Yes| R["최종 승인 및 Merge"]
+    N --> O["최종 결과 보고"]
 ```
 
-이 아키텍처에서는 각 구성 요소가 명확한 책임을 가집니다.
+이 구조에서는 구현과 검토가 명확하게 분리됩니다.
 
-| 계층 | 구성 요소 | 책임 |
+구현 담당자는 코드를 수정할 수 있습니다.
+
+반면 리뷰어는 기본적으로 읽기 전용 실행 환경에서 작업합니다.
+
+리뷰어가 발견한 결함은 구현 담당자에게 전달됩니다.
+
+그리고 수정 결과를 다시 리뷰어가 검토합니다.
+
+이러한 방식은 구현과 검증의 책임을 분리하는 데 도움이 됩니다.
+
+---
+
+#### 지금까지 만든 하네스 구성 요소 통합
+
+독립 리뷰어를 추가하면 앞서 작성한 하네스 구성 요소와 연결할 수 있습니다.
+
+| 구성 요소 | 역할 | 예제 파일 |
 |---|---|---|
-| 지침 계층 | AGENTS.md | 프로젝트 개발 규칙 정의 |
-| 절차 계층 | Skills | 재사용 가능한 작업 절차 |
-| 실행 계층 | Implementation Agent | 코드 구현 |
-| 검토 계층 | Independent Reviewer | 코드 결함 검토 |
-| 테스트 검토 계층 | Test Auditor | 테스트 품질 검토 |
-| 실행 통제 계층 | Sandbox, Rules, Hooks | 권한 및 실행 정책 |
-| 자동화 계층 | CLI Scripts | 리뷰 실행 및 결과 수집 |
-| 품질 보증 계층 | CI/CD | 실제 빌드와 테스트 검증 |
-| 승인 계층 | 개발자 및 저장소 정책 | 최종 변경 통제 |
+| AGENTS.md | 프로젝트 개발 규칙 | `AGENTS.md` |
+| 프로젝트별 AGENTS.md | 서버 전용 규칙 | `server/AGENTS.md` |
+| Plan | 작업 순서와 범위 검토 | 계획 및 변경 파일 목록 |
+| Goal | 검증 가능한 완료 조건 | `kit/goal-conditions.md` |
+| Rules | 위험 명령어 실행 정책 | `.codex/rules/roomly.rules` |
+| Hooks | 도구 실행 및 완료 검증 | `.codex/hooks.json` |
+| Reviewer | 독립 코드 검토 | `.codex/agents/reviewer.toml` |
+| Snapshot | 파일 변경 여부 확인 | `snap.mjs` |
 
-이렇게 구성하면 AI 에이전트를 단순히 코드 작성에 사용하는 것을 넘어, 개발 프로세스의 여러 단계를 자동화하는 시스템으로 활용할 수 있습니다.
+여기서 중요한 것은 모든 구성 요소가 동일한 목적을 수행하는 것은 아니라는 사실입니다.
 
-핵심은 AI의 작업 범위를 계속 확장하는 것이 아니라, **구현과 검토, 실행과 승인, AI의 판단과 실제 검증을 명확하게 분리하는 것**입니다.
+AGENTS.md는 개발 규칙을 정의합니다.
+
+Plan은 실행 순서를 검토합니다.
+
+Goal은 작업 완료 조건을 정의합니다.
+
+Rules는 위험한 명령어를 통제합니다.
+
+Hooks는 특정 실행 시점에 검증 프로그램을 호출합니다.
+
+Reviewer는 코드 구현 결과의 문제점을 찾습니다.
+
+Snapshot은 실제 파일 변경 여부를 검증합니다.
+
+각각의 기능이 서로 다른 책임을 가집니다.
+
+#### 모든 검증 수단은 서로 대체할 수 없다
+
+예를 들어 독립 리뷰어가 코드에 문제가 없다고 판단했다고 가정하겠습니다.
+
+이 결과가 테스트 성공을 의미하지는 않습니다.
+
+반대로 모든 테스트가 통과했다고 해서 코드에 결함이 없다는 의미도 아닙니다.
+
+다음과 같이 각 검증 수단의 목적이 다르기 때문입니다.
+
+| 검증 수단 | 확인할 수 있는 것 | 확인하기 어려운 것 |
+|---|---|---|
+| 단위 테스트 | 정의된 입력의 기대 결과 | 테스트에 없는 시나리오 |
+| 통합 테스트 | 여러 구성 요소의 실제 동작 | 검증하지 않은 운영 조건 |
+| 독립 리뷰어 | 코드의 잠재적 결함과 위험 | 모든 실행 결과의 완전한 보장 |
+| Rules | 특정 명령어의 실행 정책 | 정책 밖 실행 경로 |
+| Hooks | 지원되는 이벤트의 입력 및 결과 | 모든 간접 실행 경로 |
+| Snapshot | 대상 파일 변경 여부 | 코드의 기능적 정확성 |
+
+따라서 **검증 수단을 많이 추가하는 것보다 각 수단이 무엇을 확인할 수 있는지 명확하게 구분하는 것이 중요합니다.**
+
+---
+
+#### 독립 리뷰어와 기존 완료 조건 연결
+
+Roomly 프로젝트에서는 다음과 같은 완료 조건을 사용할 수 있습니다.
+
+| 번호 | 완료 조건 | 검증 방법 |
+|---|---|---|
+| 1 | `npm test` 종료 코드 0 | 테스트 실행 |
+| 2 | Lint 경고 없음 | `npm run lint` |
+| 3 | 맞닿은 슬롯 예약 허용 | API 응답 201 |
+| 4 | 실제 겹치는 슬롯 예약 거부 | API 응답 409 |
+| 5 | overlaps 경계 테스트 존재 및 통과 | 테스트 파일 및 실행 결과 |
+
+이러한 조건은 실제 실행 결과로 판정할 수 있습니다.
+
+반면 독립 리뷰어는 이러한 조건에 포함되지 않은 문제를 발견하는 역할을 수행할 수 있습니다.
+
+예를 들어 기존 테스트가 시간 경계 문제를 모두 통과했더라도 `todayISO()`의 UTC 날짜 사용 문제는 여전히 남아 있을 수 있습니다.
+
+따라서 리뷰어가 발견한 결함은 다음 개발 작업에서 새로운 검증 조건으로 추가할 수 있습니다.
+
+```mermaid
+flowchart TD
+    A["기존 완료 조건"] --> B["테스트 실행"]
+
+    B --> C["독립 리뷰어 실행"]
+
+    C --> D{"새로운 결함 발견?"}
+
+    D -->|Yes| E["재현 조건 정의"]
+    E --> F["새로운 테스트 작성"]
+    F --> G["완료 조건 보강"]
+
+    D -->|No| H["현재 검증 결과 유지"]
+
+    G --> A
+```
+
+이러한 방식으로 검증 기준을 점진적으로 개선할 수 있습니다.
+
+---
+
+### 실무에서의 활용
+
+독립 리뷰어는 단순한 코드 스타일 검토를 넘어 다양한 백엔드 시스템에 활용할 수 있습니다.
+
+특히 중요한 것은 프로젝트의 특성과 실제 장애 경험을 반영한 전문적인 검토 기준을 구성하는 것입니다.
+
+#### 1. 날짜 및 시간 처리 전문 리뷰어
+
+예약, 배치, 정산 시스템에서는 날짜와 시간 처리가 매우 중요합니다.
+
+특히 다음과 같은 조건을 확인할 필요가 있습니다.
+
+- UTC와 로컬 시간의 변환
+- 자정 경계
+- 날짜만 저장하는 데이터와 시각까지 저장하는 데이터의 차이
+- 서버와 클라이언트의 시간대
+- 국가별 일광절약시간제
+- 시간 구간의 시작 및 종료 경계
+
+예를 들어 다음과 같은 코드는 시간대에 따라 예상과 다른 날짜를 반환할 수 있습니다.
+
+```typescript
+new Date().toISOString().slice(0, 10);
+```
+
+Java에서도 비슷한 문제가 발생할 수 있습니다.
+
+```java
+LocalDate.now();
+```
+
+이 코드는 시스템 기본 시간대를 사용합니다.
+
+서버의 시간대가 변경되면 결과가 달라질 수 있습니다.
+
+특정 시간대를 기준으로 처리해야 한다면 다음과 같이 명시할 수 있습니다.
+
+```java
+LocalDate.now(ZoneId.of("Asia/Seoul"));
+```
+
+독립 리뷰어에게 시간대와 경계 조건을 집중적으로 검토하도록 구성하면 이러한 문제를 발견하는 데 도움이 됩니다.
+
+#### 2. 데이터베이스 트랜잭션 전문 리뷰어
+
+Spring Boot 프로젝트에서는 `@Transactional`을 사용하더라도 모든 데이터 정합성 문제가 자동으로 해결되지는 않습니다.
+
+예를 들어 다음과 같은 상황을 검토할 필요가 있습니다.
+
+- 트랜잭션 시작 및 종료 위치
+- 예외 발생 시 롤백 여부
+- 트랜잭션 전파 속성
+- 동시성 제어 방식
+- JPA 영속성 컨텍스트와 벌크 UPDATE
+- 외부 API 호출과 트랜잭션의 결합
+
+독립 리뷰어는 정상적인 실행 흐름뿐 아니라 실패와 재시도 상황을 중심으로 검토하도록 구성할 수 있습니다.
+
+#### 3. 결제 멱등성 전문 리뷰어
+
+결제 시스템에서는 동일한 요청이 여러 번 전달될 수 있습니다.
+
+네트워크 타임아웃이나 클라이언트 재시도 때문에 중복 요청이 발생할 수 있기 때문입니다.
+
+이때 다음 사항을 검토하도록 구성할 수 있습니다.
+
+```text
+동일한 결제 요청이 다시 들어오면 어떻게 되는가?
+
+이미 승인된 결제를 다시 승인할 수 있는가?
+
+Webhook이 중복 전달되면 어떻게 되는가?
+
+결제 승인 후 내부 DB 저장에 실패하면 어떻게 복구하는가?
+```
+
+이러한 질문은 결제 정합성과 직접적으로 연결됩니다.
+
+따라서 일반적인 코드 리뷰보다 결제 도메인 전문 리뷰어를 활용하는 것이 효과적일 수 있습니다.
+
+#### 4. API 하위 호환성 리뷰어
+
+운영 중인 API에서는 기존 클라이언트와의 호환성이 중요합니다.
+
+예를 들어 다음과 같은 변경이 발생할 수 있습니다.
+
+- 응답 필드 삭제
+- 필수 요청 파라미터 추가
+- HTTP 상태 코드 변경
+- Enum 값 변경
+- 예외 응답 구조 변경
+- 기존 DTO의 직렬화 방식 변경
+
+이러한 변경은 코드 자체가 정상적으로 동작하더라도 기존 클라이언트에 영향을 줄 수 있습니다.
+
+따라서 독립 리뷰어가 변경 전후 API 계약을 확인하도록 구성할 수 있습니다.
+
+특히 Roomly처럼 API마다 오류 응답 방식이 서로 다른 프로젝트에서는 기존 계약을 변경하는지 반드시 확인해야 합니다.
+
+#### 5. JPA 성능 전문 리뷰어
+
+JPA 기반 시스템에서는 작은 코드 변경이 SQL 실행 횟수에 큰 영향을 줄 수 있습니다.
+
+예를 들어 엔티티 목록을 조회한 뒤 반복문에서 연관 엔티티에 접근하면 N+1 문제가 발생할 수 있습니다.
+
+독립 리뷰어는 다음 사항을 검토하도록 구성할 수 있습니다.
+
+- N+1 쿼리 발생 가능성
+- Fetch Join 사용
+- 페이징과 컬렉션 조회
+- 불필요한 전체 데이터 조회
+- 영속성 컨텍스트의 상태
+- 인덱스 사용 가능성
+- 데이터베이스 연결 점유 시간
+
+다만 코드만으로 성능 문제가 발생한다고 확정해서는 안 됩니다.
+
+실제 SQL 로그와 실행 계획, 성능 측정 결과를 함께 확인해야 합니다.
+
+#### 6. 메시징 시스템 전문 리뷰어
+
+Kafka, RabbitMQ, Azure Service Bus 등을 사용하는 서비스에서는 메시지 중복 처리와 장애 복구가 중요합니다.
+
+리뷰어는 다음과 같은 질문을 중심으로 검토할 수 있습니다.
+
+```text
+메시지가 중복 전달되면 어떻게 되는가?
+
+메시지 처리 중 예외가 발생하면 재시도되는가?
+
+재시도 과정에서 중복 데이터가 저장되는가?
+
+DLQ로 이동한 메시지는 어떻게 복구하는가?
+
+DB 트랜잭션과 메시지 발행 사이의 정합성이 보장되는가?
+```
+
+이러한 검토는 단일 서비스의 코드만으로 확인하기 어려운 분산 시스템 문제를 발견하는 데 도움이 됩니다.
+
+#### 7. 배치 처리 전문 리뷰어
+
+Spring Batch 기반 시스템에서는 정상 실행뿐 아니라 실패 후 재시작 시나리오가 중요합니다.
+
+예를 들어 정산 배치가 일부 데이터를 처리한 뒤 실패했다고 가정하겠습니다.
+
+재실행 과정에서 이미 처리한 데이터가 중복 반영되면 정산 금액이 잘못 계산될 수 있습니다.
+
+따라서 다음 사항을 검토하도록 구성할 수 있습니다.
+
+- Job 재시작 가능성
+- Chunk 트랜잭션 경계
+- Retry 및 Skip 정책
+- 재처리 시 멱등성
+- 중복 정산 가능성
+- 병렬 처리 시 데이터 정합성
+
+이러한 검토를 통해 장애 복구 과정의 안정성을 높일 수 있습니다.
+
+#### 8. 보안 전문 리뷰어
+
+보안 리뷰어는 기능 구현보다 공격 가능한 경로와 접근 권한에 집중합니다.
+
+Spring Security 기반 프로젝트에서는 다음과 같은 항목을 검토할 수 있습니다.
+
+- 인증되지 않은 요청 접근
+- 사용자 간 데이터 접근 권한
+- 관리자 API 접근 제어
+- JWT 검증
+- 민감정보 로그 출력
+- SQL Injection
+- SSRF
+- 파일 업로드 및 다운로드 경로
+
+특히 기능이 정상적으로 동작하더라도 권한이 없는 사용자가 해당 기능에 접근할 수 있다면 심각한 문제가 발생할 수 있습니다.
+
+따라서 보안 리뷰어는 정상적인 사용자뿐 아니라 허용되지 않은 사용자의 요청도 고려해야 합니다.
+
+#### 9. 테스트 신뢰성 전문 리뷰어
+
+테스트가 존재한다는 사실과 해당 테스트가 실제 결함을 발견할 수 있다는 사실은 다릅니다.
+
+예를 들어 모든 외부 의존성을 Mock으로 처리한 테스트에서는 실제 데이터베이스 동작과 트랜잭션 문제를 확인하기 어려울 수 있습니다.
+
+테스트 전문 리뷰어는 다음 사항을 확인하도록 구성할 수 있습니다.
+
+- 실제 비즈니스 요구사항을 검증하는가?
+- Mock의 동작만 검증하고 있는가?
+- 중요한 예외 상황이 누락되었는가?
+- 동시성 테스트가 실제 병렬 실행을 검증하는가?
+- 실패해야 하는 상황에서도 테스트가 통과하는가?
+
+필요하다면 Mutation Testing과 같은 기법을 활용하여 테스트의 결함 탐지 능력을 추가로 검증할 수 있습니다.
+
+#### 10. 코드 리뷰 결과의 구조화
+
+독립 리뷰어가 발견한 문제를 자유로운 문장으로만 보고하면 추적이 어려울 수 있습니다.
+
+따라서 다음과 같은 항목으로 결과를 구조화하는 것이 좋습니다.
+
+```text
+Finding ID
+Severity
+File
+Line
+Problem
+Evidence
+Reproduction
+Expected Result
+Recommended Fix
+Status
+```
+
+예를 들어 하나의 결함을 다음과 같이 관리할 수 있습니다.
+
+```text
+Finding:
+TIME-001
+
+Severity:
+HIGH
+
+File:
+src/lib/time.ts
+
+Problem:
+UTC와 로컬 날짜 기준 불일치
+
+Status:
+OPEN
+```
+
+수정 이후에는 상태를 다음과 같이 변경할 수 있습니다.
+
+```text
+Status:
+RESOLVED
+```
+
+이렇게 구성하면 AI 리뷰 결과를 단순한 조언이 아니라 추적 가능한 개발 작업으로 관리할 수 있습니다.
+
+#### 11. 리뷰어 실행 비용 최적화
+
+독립 리뷰어를 많이 실행한다고 항상 검토 품질이 좋아지는 것은 아닙니다.
+
+각 Subagent는 별도의 컨텍스트와 도구 실행 비용을 사용합니다.
+
+또한 여러 리뷰어가 동일한 문제를 반복적으로 보고할 수도 있습니다.
+
+따라서 변경 범위와 위험 수준에 따라 검토 방식을 선택하는 것이 좋습니다.
+
+예를 들어 단순한 문서 수정은 별도의 전문 리뷰어 없이 처리할 수 있습니다.
+
+반면 결제 승인, 정산, 동시성, 인증 로직처럼 위험도가 높은 작업에는 추가적인 전문 리뷰어를 실행할 수 있습니다.
+
+#### 12. 검토 결과를 다음 개발 규칙에 반영
+
+독립 리뷰어가 반복적으로 동일한 문제를 발견한다면 해당 문제를 개발 규칙이나 테스트 기준에 반영할 수 있습니다.
+
+예를 들어 다음 문제가 반복적으로 발생한다고 가정하겠습니다.
+
+```text
+새로운 날짜 처리 코드에서 UTC와 로컬 시간의
+기준이 명확하지 않습니다.
+```
+
+이 경우 프로젝트 규칙에 다음과 같은 내용을 추가할 수 있습니다.
+
+```text
+날짜 계산 시 시스템 기본 시간대에 의존하지 않는다.
+
+서비스의 기준 시간대를 명시한다.
+```
+
+또한 이를 검증할 수 있는 테스트를 추가하면 같은 문제의 재발을 줄일 수 있습니다.
+
+중요한 것은 단순히 규칙을 계속 늘리는 것이 아닙니다.
+
+**실제로 관찰된 결함을 검증 가능한 규칙과 테스트로 전환하는 것**입니다.
+
+---
+
+### 독립 리뷰어 구성 시 주의할 점
+
+#### 1. read-only는 기본 실행 권한이다
+
+`reviewer.toml`에 다음과 같이 설정했다고 가정하겠습니다.
+
+```toml
+sandbox_mode = "read-only"
+```
+
+이 설정은 리뷰어의 기본 실행 환경을 읽기 전용으로 지정합니다.
+
+하지만 부모 세션의 실행 중 권한 재정의나 사용자의 명시적 권한 상승 승인에 따라 실제 권한이 달라질 수 있습니다.
+
+따라서 수정 불가 검증 중에는 추가 권한 요청을 승인하지 않아야 합니다.
+
+#### 2. Subagent를 실행했다고 완전한 독립성이 보장되는 것은 아니다
+
+Subagent는 별도의 컨텍스트에서 작업할 수 있지만, 구현에 사용한 정보가 전달되거나 동일한 모델 특성에 따른 판단 오류가 발생할 수도 있습니다.
+
+따라서 리뷰어에게는 검토 대상 코드와 요구사항, 검증 기준을 명확하게 전달해야 합니다.
+
+특히 구현 에이전트의 자기평가를 그대로 전달하기보다 실제 코드와 테스트를 직접 확인하도록 구성하는 것이 좋습니다.
+
+#### 3. 리뷰어는 실제 결함만 보고해야 한다
+
+리뷰어가 많은 문제를 보고했다고 해서 품질이 높은 것은 아닙니다.
+
+실제로 문제가 없는 부분까지 결함으로 보고하면 개발자의 검토 비용이 증가합니다.
+
+따라서 각 Finding에는 구체적인 근거와 재현 조건을 포함해야 합니다.
+
+근거가 부족한 경우에는 확정적인 결함과 잠재적인 위험을 구분해야 합니다.
+
+#### 4. 리뷰어의 목적은 코드 수정이 아니다
+
+독립 리뷰어에게 직접 코드 수정을 맡기면 역할 분리의 의미가 약해질 수 있습니다.
+
+따라서 리뷰어는 문제를 발견하고, 구현 담당자가 수정하며, 리뷰어가 다시 검토하는 구조를 유지하는 것이 좋습니다.
+
+#### 5. 테스트 통과와 리뷰 통과는 다르다
+
+테스트는 정의된 입력과 기대 결과를 검증합니다.
+
+반면 독립 리뷰어는 테스트에 포함되지 않은 위험을 탐색할 수 있습니다.
+
+따라서 두 검증은 서로 대체할 수 없습니다.
+
+실무에서는 테스트와 코드 리뷰를 함께 사용해야 합니다.
 
 ---
 
 ### 정리
 
-AI 코딩 에이전트가 발전하면서 단순한 코드 생성보다 중요한 것은 생성된 결과를 얼마나 신뢰할 수 있는지가 되고 있습니다.
+독립 리뷰어는 AI가 작성한 코드를 별도의 관점에서 검토하기 위한 에이전트입니다.
 
-하나의 AI 에이전트가 요구사항 분석부터 구현, 테스트, 최종 검토까지 모두 수행하는 방식은 간편하지만 검증의 독립성이 부족해질 수 있습니다.
+하나의 에이전트가 요구사항 분석부터 코드 작성, 테스트, 최종 평가까지 모두 수행하면 구현 과정의 가정이 검증에도 영향을 줄 수 있습니다.
 
-이를 보완하기 위해 독립 리뷰어를 구성할 수 있습니다.
+이를 줄이기 위해 생성자와 평가자의 역할을 분리할 수 있습니다.
 
-독립 리뷰어는 구현 에이전트와 별도의 역할과 컨텍스트에서 코드의 정확성, 동시성, 트랜잭션, 보안, 성능, 테스트 누락 등을 검토합니다.
+Codex에서는 Subagent와 사용자 정의 Agent를 활용하여 이러한 구조를 구성할 수 있습니다.
 
-Codex에서는 Subagent와 사용자 정의 Agent를 활용하여 이러한 역할 분리를 구현할 수 있습니다.
+이번 예제에서는 `.codex/agents/reviewer.toml`을 작성하고, `sandbox_mode = "read-only"`를 적용하여 리뷰어의 기본 실행 권한을 제한했습니다.
 
-또한 AGENTS.md와 Skills를 통해 개발 규칙과 절차를 정의하고, Sandbox, Rules, Hooks를 통해 실행 환경과 작업 흐름을 통제할 수 있습니다.
+또한 Roomly 프로젝트의 시간 처리, 날짜 변환, 오류 응답, 테스트 누락과 같은 실제 위험을 체크리스트에 반영했습니다.
 
-여기에 `codex exec`, JSON Schema, 검증 스크립트, CI/CD를 결합하면 리뷰 결과를 구조화하고 후속 작업에 반영하는 자동화 구조를 만들 수 있습니다.
+이후 Codex CLI와 Codex App에서 리뷰어를 실행하는 방법을 살펴보았습니다.
 
-다만 AI 리뷰는 실제 테스트나 정적 분석, 사람의 최종 승인을 완전히 대체하지 않습니다.
+특히 중요한 것은 리뷰어가 코드를 수정하지 않겠다고 응답하는 것만으로 검증을 마치지 않았다는 점입니다.
 
-따라서 실무에서는 AI를 추가적인 검토 수단으로 활용하면서, 중요한 변경 사항에 대해서는 결정적인 검증과 명시적인 승인 절차를 유지해야 합니다.
+의도적으로 수정 요청을 전달하고, 권한 상승을 승인하지 않은 상태에서 스냅샷을 비교하여 파일 변경 여부를 확인하도록 구성했습니다.
 
-결국 잘 설계된 AI 개발 하네스는 코드를 빠르게 작성하는 시스템이 아닙니다.
+이를 통해 리뷰어의 역할 분리가 자연어 지침에만 의존하는 것이 아니라 실행 권한과 실제 검증 결과로 뒷받침되도록 만들 수 있습니다.
 
-**코드를 작성하는 과정과 검증하는 과정을 분리하고, 발견된 문제를 반복적으로 개선하며, 검증 가능한 근거를 바탕으로 변경 사항을 반영하는 개발 자동화 시스템입니다.**
+또한 AGENTS.md, Plan, Goal, Rules, Hooks와 독립 리뷰어의 책임을 구분하여 하네스 전체에서 각각 어떤 역할을 수행하는지 살펴보았습니다.
+
+중요한 것은 AI 에이전트의 수를 늘리는 것이 아닙니다.
+
+**코드를 작성하는 작업과 검증하는 작업을 분리하고, 각 작업의 권한과 완료 기준을 명확하게 정의하는 것**입니다.
+
+이러한 구조를 통해 AI 코딩 에이전트를 단순한 코드 생성 도구가 아니라 검증 가능한 개발 프로세스의 구성 요소로 활용할 수 있습니다.
 
 #### 한 줄 요약
 
-독립 리뷰어와 하네스 통합은 구현 에이전트, 검토 에이전트, 테스트 검증, 실행 정책, CI/CD를 하나의 워크플로로 연결하여 AI가 생성한 코드의 품질과 안정성을 체계적으로 검증하는 구조입니다.
+독립 리뷰어는 구현 에이전트와 분리된 컨텍스트 및 읽기 전용 실행 환경에서 코드 결함을 검토하고, 파일·라인·재현 조건이 포함된 Findings를 통해 AI의 구현 결과를 검증하는 하네스 구성 요소입니다.
