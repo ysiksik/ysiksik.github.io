@@ -2850,3 +2850,2957 @@ ClassifierCompositeItemProcessor는 Item의 조건에 따라 실행할 Processor
 
 **CompositeItemProcessor는 여러 ItemProcessor를 delegates에 등록한 순서대로 실행하고, 이전 Processor의 반환값을 다음 Processor에 전달하는 Spring Batch의 체이닝 구현체로, 데이터 가공 로직을 단계별로 분리하여 재사용할 수 있으며 null 필터링, 타입 호환성, 실행 순서, 멱등성 및 재시작 안정성을 함께 고려해야 합니다.**
 
+## ClassifierCompositeItemProcessor
+
+
+### Spring Batch ClassifierCompositeItemProcessor의 개념과 내부 동작 및 조건별 ItemProcessor 라우팅 구현
+
+Spring Batch는 ItemReader가 읽어온 데이터를 가공하거나 변환하기 위한 `ItemProcessor` 인터페이스를 제공합니다.
+
+ItemProcessor는 데이터를 전달받아 필요한 처리를 수행하고, 그 결과를 ItemWriter에 전달하는 역할을 담당합니다.
+
+일반적인 ItemProcessor는 다음과 같은 형태로 구현합니다.
+
+```java
+public class CustomItemProcessor
+        implements ItemProcessor<String, String> {
+
+    @Override
+    public String process(String item) {
+
+        return item.toUpperCase();
+    }
+}
+```
+
+이 구현체는 문자열을 전달받아 대문자로 변환합니다.
+
+예를 들어 다음과 같이 동작합니다.
+
+```text
+입력: item1
+
+처리: toUpperCase()
+
+출력: ITEM1
+```
+
+그런데 실제 서비스에서는 모든 데이터에 동일한 처리를 수행하는 것이 아니라, **데이터의 종류나 상태에 따라 서로 다른 비즈니스 로직을 실행해야 하는 경우**가 있습니다.
+
+예를 들어 다음과 같은 데이터가 있다고 가정하겠습니다.
+
+| ID | 데이터 유형 | 필요한 처리 |
+|---:|---|---|
+| 1 | 주문 | 주문 처리 |
+| 2 | 결제 | 결제 처리 |
+| 3 | 환불 | 환불 처리 |
+
+각 데이터는 서로 다른 비즈니스 로직을 실행해야 합니다.
+
+주문 데이터는 주문 처리 로직으로 전달하고, 결제 데이터는 결제 처리 로직으로 전달해야 합니다.
+
+환불 데이터는 환불 처리 로직으로 전달해야 합니다.
+
+가장 단순한 방법은 하나의 ItemProcessor에서 조건문을 사용하는 것입니다.
+
+```java
+@Override
+public ProcessInfo process(ProcessInfo item) {
+
+    if (item.id() == 1) {
+
+        // 주문 처리
+
+    } else if (item.id() == 2) {
+
+        // 결제 처리
+
+    } else if (item.id() == 3) {
+
+        // 환불 처리
+    }
+
+    return item;
+}
+```
+
+이 방식도 동작할 수 있습니다.
+
+하지만 처리해야 할 데이터 종류가 증가하면 조건문도 계속 늘어납니다.
+
+또한 하나의 ItemProcessor에서 여러 비즈니스 로직을 관리하기 때문에 클래스의 책임이 많아지고 유지보수가 어려워질 수 있습니다.
+
+이러한 문제를 해결하기 위해 Spring Batch는 `ClassifierCompositeItemProcessor`를 제공합니다.
+
+ClassifierCompositeItemProcessor는 **Classifier를 이용하여 데이터의 특성에 맞는 ItemProcessor를 선택하고, 선택된 ItemProcessor에 실제 데이터 처리를 위임하는 구현체**입니다.
+
+전체 구조는 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["ItemReader"] --> B["ClassifierCompositeItemProcessor"]
+
+    B --> C["Classifier"]
+
+    C --> D{"데이터 분류"}
+
+    D -->|"ID = 1"| E["ItemProcessor 1"]
+    D -->|"ID = 2"| F["ItemProcessor 2"]
+    D -->|"ID = 3"| G["ItemProcessor 3"]
+
+    E --> H["ItemWriter"]
+    F --> H
+    G --> H
+```
+
+이처럼 ClassifierCompositeItemProcessor는 여러 ItemProcessor를 준비해 두고, Item의 조건에 따라 적절한 구현체를 선택하여 실행합니다.
+
+---
+
+### 개념
+
+#### ClassifierCompositeItemProcessor란?
+
+`ClassifierCompositeItemProcessor<I, O>`는 여러 ItemProcessor 중에서 입력 데이터에 적합한 구현체 하나를 선택하여 실행하는 Spring Batch의 ItemProcessor입니다.
+
+이때 어떤 ItemProcessor를 선택할지 결정하는 객체가 `Classifier`입니다.
+
+Classifier는 분류자라는 의미를 가지고 있습니다.
+
+즉, 전달받은 객체를 분석하여 적절한 처리 대상을 결정하는 역할을 합니다.
+
+예를 들어 다음과 같이 세 개의 ItemProcessor가 있다고 가정하겠습니다.
+
+```text
+ItemProcessor 1
+
+ItemProcessor 2
+
+ItemProcessor 3
+```
+
+그리고 전달받은 데이터에 다음과 같은 ID가 존재합니다.
+
+```text
+ProcessInfo(id=1)
+
+ProcessInfo(id=2)
+
+ProcessInfo(id=3)
+```
+
+Classifier는 ID를 확인하여 적절한 ItemProcessor를 반환하도록 구현할 수 있습니다.
+
+```text
+ID = 1 → ItemProcessor 1
+
+ID = 2 → ItemProcessor 2
+
+ID = 3 → ItemProcessor 3
+```
+
+여기서 중요한 점은 **Classifier가 데이터 자체를 처리하는 것이 아니라, 데이터를 처리할 ItemProcessor를 선택한다는 사실**입니다.
+
+데이터의 실제 가공이나 변환은 Classifier가 반환한 ItemProcessor에서 수행합니다.
+
+#### 주요 특징
+
+| 특징 | 설명 |
+|---|---|
+| 구현체 | ClassifierCompositeItemProcessor |
+| 주요 인터페이스 | ItemProcessor |
+| 핵심 구성 요소 | Classifier |
+| 설계 방식 | Routing 패턴 |
+| 주요 기능 | 조건별 ItemProcessor 선택 |
+| 분류 기준 | ID, 상태, 유형, 금액 등 |
+| 처리 단위 | Item 하나 |
+| 실행 대상 | 선택된 ItemProcessor |
+| Builder | ClassifierCompositeItemProcessorBuilder |
+| 주요 API | classifier() |
+| 최종 결과 | 선택된 ItemProcessor의 반환값 |
+| 필터링 | 선택된 Processor가 null을 반환하면 해당 Item 제외 |
+
+ClassifierCompositeItemProcessor의 가장 중요한 특징은 **여러 Processor를 모두 실행하지 않는다는 것**입니다.
+
+Classifier가 선택한 Processor 하나만 실행합니다.
+
+이 부분이 앞서 살펴본 CompositeItemProcessor와 가장 큰 차이입니다.
+
+---
+
+### CompositeItemProcessor와 ClassifierCompositeItemProcessor의 차이
+
+두 구현체는 이름이 비슷하지만 동작 방식은 다릅니다.
+
+#### CompositeItemProcessor
+
+CompositeItemProcessor는 여러 ItemProcessor를 연결하고 순서대로 실행합니다.
+
+```mermaid
+flowchart LR
+    A["Item"] --> B["Processor 1"]
+    B --> C["Processor 2"]
+    C --> D["Processor 3"]
+    D --> E["ItemWriter"]
+```
+
+첫 번째 Processor의 반환값을 두 번째 Processor에 전달합니다.
+
+두 번째 Processor의 반환값은 세 번째 Processor에 전달합니다.
+
+따라서 여러 단계의 데이터 변환이 필요할 때 사용합니다.
+
+예를 들어 다음과 같은 처리입니다.
+
+```text
+원본 데이터
+    │
+    ▼
+문자열 정규화
+    │
+    ▼
+데이터 검증
+    │
+    ▼
+DTO 변환
+    │
+    ▼
+ItemWriter
+```
+
+#### ClassifierCompositeItemProcessor
+
+ClassifierCompositeItemProcessor는 데이터의 조건에 따라 하나의 Processor를 선택합니다.
+
+```mermaid
+flowchart TD
+    A["Item"] --> B["Classifier"]
+
+    B --> C{"조건 확인"}
+
+    C -->|"조건 1"| D["Processor 1"]
+    C -->|"조건 2"| E["Processor 2"]
+    C -->|"조건 3"| F["Processor 3"]
+
+    D --> G["ItemWriter"]
+    E --> G
+    F --> G
+```
+
+예를 들어 다음과 같은 처리입니다.
+
+```text
+주문 데이터
+    │
+    ▼
+OrderItemProcessor
+```
+
+```text
+결제 데이터
+    │
+    ▼
+PaymentItemProcessor
+```
+
+```text
+환불 데이터
+    │
+    ▼
+RefundItemProcessor
+```
+
+두 구현체를 비교하면 다음과 같습니다.
+
+| 구분 | CompositeItemProcessor | ClassifierCompositeItemProcessor |
+|---|---|---|
+| 핵심 패턴 | Chaining | Routing |
+| 주요 목적 | 여러 처리 단계를 연결 | 조건별 처리 로직 선택 |
+| 실행 방식 | Processor를 순서대로 실행 | 선택된 Processor 실행 |
+| 설정 | delegates() | classifier() |
+| 처리 기준 | 등록된 순서 | Classifier의 분류 결과 |
+| 이전 결과 전달 | 다음 Processor에 전달 | 기본적으로 없음 |
+| 대표 사례 | 정규화 → 검증 → 변환 | 주문·결제·환불 분기 |
+
+따라서 여러 단계의 데이터 가공이 필요하다면 CompositeItemProcessor가 적합합니다.
+
+반면 데이터의 종류에 따라 서로 다른 비즈니스 로직을 실행해야 한다면 ClassifierCompositeItemProcessor가 적합합니다.
+
+---
+
+### 왜 ClassifierCompositeItemProcessor를 사용하는가?
+
+#### 1. 조건문이 복잡해지는 문제를 해결하기 위해
+
+다음과 같은 ItemProcessor가 있다고 가정하겠습니다.
+
+```java
+@Override
+public ProcessInfo process(ProcessInfo item) {
+
+    if (item.id() == 1) {
+
+        processOrder(item);
+
+    } else if (item.id() == 2) {
+
+        processPayment(item);
+
+    } else if (item.id() == 3) {
+
+        processRefund(item);
+
+    } else if (item.id() == 4) {
+
+        processCancel(item);
+
+    } else if (item.id() == 5) {
+
+        processSettlement(item);
+
+    }
+
+    return item;
+}
+```
+
+처음에는 단순한 조건문이지만, 비즈니스 유형이 증가할수록 코드가 복잡해집니다.
+
+이때 ClassifierCompositeItemProcessor를 사용하면 조건을 판단하는 책임과 실제 데이터를 처리하는 책임을 분리할 수 있습니다.
+
+```text
+Classifier
+    │
+    ├── OrderItemProcessor
+    │
+    ├── PaymentItemProcessor
+    │
+    ├── RefundItemProcessor
+    │
+    ├── CancelItemProcessor
+    │
+    └── SettlementItemProcessor
+```
+
+Classifier는 어떤 Processor를 사용할지 결정합니다.
+
+각 Processor는 자신에게 주어진 비즈니스 로직만 수행합니다.
+
+이러한 구조는 복잡한 조건문을 줄이고 개별 처리 로직을 독립적으로 관리하는 데 도움이 됩니다.
+
+#### 2. 비즈니스 로직을 독립적으로 관리하기 위해
+
+예를 들어 결제 처리 로직을 변경해야 한다고 가정하겠습니다.
+
+모든 처리 로직이 하나의 ItemProcessor에 있다면 결제와 관계없는 주문, 환불 로직까지 함께 검토해야 할 수 있습니다.
+
+반면 Processor를 분리하면 결제 관련 코드만 수정할 수 있습니다.
+
+```text
+PaymentItemProcessor
+```
+
+이렇게 하면 각 Processor를 독립적으로 테스트하거나 재사용하기도 수월해집니다.
+
+#### 3. 처리 유형을 확장하기 위해
+
+새로운 처리 유형이 추가되었다고 가정하겠습니다.
+
+예를 들어 기존에는 주문, 결제, 환불만 처리했지만 정산 처리가 추가되었습니다.
+
+이 경우 새로운 Processor를 구현합니다.
+
+```java
+public class SettlementItemProcessor
+        implements ItemProcessor<ProcessInfo, ProcessInfo> {
+
+    @Override
+    public ProcessInfo process(ProcessInfo item) {
+
+        // 정산 처리 로직
+
+        return item;
+    }
+}
+```
+
+그리고 Classifier에 새로운 분류 규칙을 추가합니다.
+
+기존 Processor의 내부 로직을 변경하지 않고 새로운 처리 유형을 확장할 수 있습니다.
+
+---
+
+### Classifier 인터페이스
+
+ClassifierCompositeItemProcessor를 이해하려면 먼저 Classifier 인터페이스를 알아야 합니다.
+
+Classifier는 Spring에서 제공하는 분류 인터페이스입니다.
+
+핵심 구조는 다음과 같습니다.
+
+```java
+public interface Classifier<C, T> {
+
+    T classify(C classifiable);
+}
+```
+
+여기서 두 개의 제네릭 타입을 사용합니다.
+
+| 타입 | 의미 |
+|---|---|
+| C | 분류할 입력 객체 |
+| T | 분류 결과로 반환할 객체 |
+
+예를 들어 다음과 같이 선언할 수 있습니다.
+
+```java
+Classifier<ProcessInfo, ItemProcessor<?, ? extends ProcessInfo>>
+```
+
+이 선언의 의미는 다음과 같습니다.
+
+**C = ProcessInfo**
+
+분류할 대상 데이터입니다.
+
+**T = ItemProcessor**
+
+분류 결과로 선택할 ItemProcessor입니다.
+
+즉, ProcessInfo 객체를 전달받아 적절한 ItemProcessor를 반환합니다.
+
+여기서 주의할 점은 C가 Classifier 객체를 의미하는 것이 아니라는 사실입니다.
+
+C는 `classify()` 메서드에 전달되는 **분류 대상 입력 타입**입니다.
+
+T는 **분류 결과로 반환되는 타입**입니다.
+
+#### classify() 메서드
+
+Classifier에서 가장 중요한 메서드는 다음과 같습니다.
+
+```java
+T classify(C classifiable);
+```
+
+예를 들어 다음과 같은 데이터가 전달되었다고 가정하겠습니다.
+
+```text
+ProcessInfo(id=1)
+```
+
+Classifier는 다음과 같이 동작하도록 구현할 수 있습니다.
+
+```java
+@Override
+public ItemProcessor<?, ? extends ProcessInfo> classify(
+        ProcessInfo item
+) {
+
+    return processorMap.get(item.id());
+}
+```
+
+ProcessInfo의 ID가 1이라면 Map에서 1에 해당하는 Processor를 가져옵니다.
+
+```text
+processorMap.get(1)
+
+→ CustomItemProcessor1
+```
+
+ID가 2라면 다음과 같습니다.
+
+```text
+processorMap.get(2)
+
+→ CustomItemProcessor2
+```
+
+ID가 3이라면 다음과 같습니다.
+
+```text
+processorMap.get(3)
+
+→ CustomItemProcessor3
+```
+
+이처럼 Classifier의 역할은 **입력 데이터를 기준으로 적절한 처리 객체를 선택하는 것**입니다.
+
+---
+
+### ClassifierCompositeItemProcessor의 클래스 구조
+
+ClassifierCompositeItemProcessor는 ItemProcessor 인터페이스를 구현합니다.
+
+그리고 내부적으로 Classifier를 참조합니다.
+
+전체적인 구조는 다음과 같습니다.
+
+```mermaid
+classDiagram
+    class ItemProcessor {
+        <<interface>>
+        +process(I item) O
+    }
+
+    class Classifier {
+        <<interface>>
+        +classify(C item) T
+    }
+
+    class ClassifierCompositeItemProcessor {
+        -Classifier classifier
+        +setClassifier(Classifier)
+        +process(I item) O
+    }
+
+    class ProcessorClassifier {
+        -Map processorMap
+        +classify(ProcessInfo)
+    }
+
+    class CustomItemProcessor1 {
+        +process(ProcessInfo)
+    }
+
+    class CustomItemProcessor2 {
+        +process(ProcessInfo)
+    }
+
+    class CustomItemProcessor3 {
+        +process(ProcessInfo)
+    }
+
+    ItemProcessor <|.. ClassifierCompositeItemProcessor
+
+    Classifier <|.. ProcessorClassifier
+
+    ClassifierCompositeItemProcessor --> Classifier
+
+    ProcessorClassifier --> CustomItemProcessor1
+    ProcessorClassifier --> CustomItemProcessor2
+    ProcessorClassifier --> CustomItemProcessor3
+```
+
+이 구조에서 각 클래스는 서로 다른 역할을 담당합니다.
+
+| 클래스 | 역할 |
+|---|---|
+| ClassifierCompositeItemProcessor | 분류와 실제 Processor 실행을 연결 |
+| Classifier | 분류 규칙을 정의하는 인터페이스 |
+| ProcessorClassifier | 분류 규칙의 실제 구현체 |
+| CustomItemProcessor1 | 첫 번째 처리 로직 |
+| CustomItemProcessor2 | 두 번째 처리 로직 |
+| CustomItemProcessor3 | 세 번째 처리 로직 |
+
+ClassifierCompositeItemProcessor가 직접 조건문을 실행하여 비즈니스 데이터를 가공하는 구조는 아닙니다.
+
+분류 판단은 Classifier에 위임합니다.
+
+그리고 Classifier가 선택한 ItemProcessor에 실제 데이터 처리를 위임합니다.
+
+---
+
+### ClassifierCompositeItemProcessorBuilder
+
+Spring Batch는 ClassifierCompositeItemProcessor를 생성하기 위한 Builder를 제공합니다.
+
+클래스 이름은 다음과 같습니다.
+
+```java
+ClassifierCompositeItemProcessorBuilder<I, O>
+```
+
+대표적인 사용 방법은 다음과 같습니다.
+
+```java
+@Bean
+public ClassifierCompositeItemProcessor<ProcessInfo, ProcessInfo>
+classifierCompositeItemProcessor(
+        ProcessorClassifier processorClassifier
+) {
+
+    return new ClassifierCompositeItemProcessorBuilder<
+            ProcessInfo,
+            ProcessInfo
+            >()
+            .classifier(processorClassifier)
+            .build();
+}
+```
+
+여기서 핵심 API는 `classifier()`입니다.
+
+#### classifier()
+
+```java
+.classifier(processorClassifier)
+```
+
+이 메서드는 ItemProcessor를 선택하기 위한 Classifier를 설정합니다.
+
+ClassifierCompositeItemProcessorBuilder는 여러 Processor를 직접 등록하는 `delegates()` 방식이 아니라, 적절한 Processor를 반환하는 Classifier를 설정합니다.
+
+따라서 각 Processor를 어떤 기준으로 선택할지는 Classifier의 구현에 따라 결정됩니다.
+
+---
+
+### ClassifierCompositeItemProcessor의 내부 처리 과정
+
+이제 실제 내부 동작을 살펴보겠습니다.
+
+Spring Batch는 ItemReader가 반환한 Item을 ItemProcessor에 전달합니다.
+
+```java
+processor.process(item);
+```
+
+현재 Step에 설정된 ItemProcessor는 ClassifierCompositeItemProcessor입니다.
+
+따라서 다음 메서드가 실행됩니다.
+
+```java
+ClassifierCompositeItemProcessor.process(item);
+```
+
+이 메서드는 내부에 설정된 Classifier를 호출합니다.
+
+```java
+classifier.classify(item);
+```
+
+Classifier가 적절한 ItemProcessor를 반환하면 해당 Processor의 process()를 호출합니다.
+
+전체 동작을 단순화하면 다음과 같습니다.
+
+```java
+// 핵심 실행 흐름을 설명하기 위한 의사 코드
+
+@Override
+@SuppressWarnings("unchecked")
+public O process(I item) throws Exception {
+
+    ItemProcessor<I, O> selectedProcessor =
+            (ItemProcessor<I, O>) classifier.classify(item);
+
+    return selectedProcessor.process(item);
+}
+```
+
+핵심은 두 단계입니다.
+
+첫 번째는 Processor 선택입니다.
+
+```java
+classifier.classify(item);
+```
+
+두 번째는 선택된 Processor 실행입니다.
+
+```java
+selectedProcessor.process(item);
+```
+
+즉, ClassifierCompositeItemProcessor는 직접 데이터를 변환하지 않습니다.
+
+분류 결과로 선택된 ItemProcessor의 process()를 실행합니다.
+
+#### 전체 호출 순서
+
+```mermaid
+sequenceDiagram
+    participant Step as Spring Batch Step
+    participant Composite as ClassifierCompositeItemProcessor
+    participant Classifier as ProcessorClassifier
+    participant Map as Processor Map
+    participant Processor as Selected ItemProcessor
+
+    Step->>Composite: process(ProcessInfo)
+
+    Composite->>Classifier: classify(ProcessInfo)
+
+    Classifier->>Classifier: getId()
+
+    Classifier->>Map: get(id)
+
+    Map-->>Classifier: ItemProcessor
+
+    Classifier-->>Composite: 선택된 ItemProcessor
+
+    Composite->>Processor: process(ProcessInfo)
+
+    Processor-->>Composite: 처리 결과
+
+    Composite-->>Step: 최종 Item
+```
+
+이 구조를 이해하면 ClassifierCompositeItemProcessor의 전체 동작을 쉽게 파악할 수 있습니다.
+
+---
+
+### Map을 이용한 Processor 라우팅
+
+이번에는 실제로 Map을 활용하여 Processor를 선택하는 구조를 구현하겠습니다.
+
+Map의 Key는 Integer입니다.
+
+Map의 Value는 ItemProcessor입니다.
+
+```java
+Map<Integer, ItemProcessor<ProcessInfo, ProcessInfo>> processorMap;
+```
+
+이 Map에는 다음과 같은 데이터가 저장됩니다.
+
+| Key | Value |
+|---:|---|
+| 1 | CustomItemProcessor1 |
+| 2 | CustomItemProcessor2 |
+| 3 | CustomItemProcessor3 |
+
+예를 들어 다음과 같이 구성할 수 있습니다.
+
+```java
+Map<Integer, ItemProcessor<ProcessInfo, ProcessInfo>> processorMap =
+        Map.of(
+                1, processor1,
+                2, processor2,
+                3, processor3
+        );
+```
+
+그리고 다음 데이터를 전달받았다고 가정하겠습니다.
+
+```text
+ProcessInfo(id=2)
+```
+
+Classifier는 다음과 같이 Processor를 조회합니다.
+
+```java
+processorMap.get(2);
+```
+
+결과는 다음과 같습니다.
+
+```text
+CustomItemProcessor2
+```
+
+따라서 두 번째 Processor가 선택됩니다.
+
+이후 ClassifierCompositeItemProcessor는 해당 Processor의 process()를 실행합니다.
+
+```text
+ProcessInfo(id=2)
+        │
+        ▼
+ProcessorClassifier
+        │
+        ▼
+processorMap.get(2)
+        │
+        ▼
+CustomItemProcessor2
+        │
+        ▼
+process(ProcessInfo)
+```
+
+Map을 활용하면 복잡한 if-else 조건문 없이 Processor를 선택할 수 있습니다.
+
+특히 분류 조건이 단순한 코드, 상태값, 유형값인 경우 활용하기 좋습니다.
+
+---
+
+### 예제
+
+이번에는 실제 Spring Batch Job을 구현하겠습니다.
+
+예제에서는 ProcessInfo라는 클래스를 생성하고, ID에 따라 세 개의 ItemProcessor 중 하나를 선택하도록 구성합니다.
+
+#### 구현 요구사항
+
+전체 처리 요구사항은 다음과 같습니다.
+
+1. ItemReader에서 ProcessInfo 객체 3개를 생성합니다.
+2. 각 ProcessInfo는 1, 2, 3의 ID를 가집니다.
+3. 서로 다른 처리 로직을 가진 ItemProcessor 3개를 구현합니다.
+4. ProcessorClassifier를 구현합니다.
+5. ID와 ItemProcessor를 연결하는 Map을 생성합니다.
+6. ClassifierCompositeItemProcessor를 생성합니다.
+7. Classifier를 ClassifierCompositeItemProcessor에 설정합니다.
+8. Chunk Size는 3으로 설정합니다.
+9. ID에 맞는 Processor가 실제로 선택되는지 확인합니다.
+10. 최종 결과를 ItemWriter에서 출력합니다.
+
+전체 구조는 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["ItemReader"] --> B["ProcessInfo 3건"]
+
+    B --> C["ClassifierCompositeItemProcessor"]
+
+    C --> D["ProcessorClassifier"]
+
+    D --> E{"ProcessInfo.id"}
+
+    E -->|"1"| F["CustomItemProcessor1"]
+    E -->|"2"| G["CustomItemProcessor2"]
+    E -->|"3"| H["CustomItemProcessor3"]
+
+    F --> I["ItemWriter"]
+    G --> I
+    H --> I
+```
+
+---
+
+#### 1. 프로젝트 구조
+
+프로젝트는 다음과 같이 구성하겠습니다.
+
+```text
+src
+ └── main
+     ├── java
+     │   └── com/example/batch
+     │       ├── BatchApplication.java
+     │       │
+     │       ├── config
+     │       │   └── ClassifierProcessorBatchConfig.java
+     │       │
+     │       ├── domain
+     │       │   └── ProcessInfo.java
+     │       │
+     │       ├── classifier
+     │       │   └── ProcessorClassifier.java
+     │       │
+     │       └── processor
+     │           ├── CustomItemProcessor1.java
+     │           ├── CustomItemProcessor2.java
+     │           └── CustomItemProcessor3.java
+     │
+     └── resources
+         └── application.yml
+```
+
+각 Processor는 독립적인 클래스로 작성하겠습니다.
+
+Classifier 역시 별도의 클래스로 작성하여 라우팅 로직을 분리하겠습니다.
+
+---
+
+#### 2. Gradle 설정
+
+Spring Boot 4.2와 Spring Batch 6.1을 기준으로 의존성을 설정하겠습니다.
+
+```gradle
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '4.2.0'
+    id 'io.spring.dependency-management' version '1.1.7'
+}
+
+group = 'com.example'
+version = '0.0.1-SNAPSHOT'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-batch-jdbc'
+
+    runtimeOnly 'com.h2database:h2'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+```
+
+이번 예제에서는 데이터베이스에 실제 비즈니스 데이터를 저장하지 않습니다.
+
+ItemWriter에서는 로그만 출력합니다.
+
+H2는 Spring Batch의 JobRepository가 실행 메타데이터를 저장하는 용도로 사용하겠습니다.
+
+---
+
+#### 3. ProcessInfo 클래스 생성
+
+먼저 ItemReader가 반환할 ProcessInfo 클래스를 생성하겠습니다.
+
+```java
+package com.example.batch.domain;
+
+public record ProcessInfo(
+        int id,
+        String message,
+        String processedBy
+) {
+}
+```
+
+이번 예제에서는 Java Record를 사용하겠습니다.
+
+각 필드는 다음과 같은 역할을 담당합니다.
+
+| 필드 | 역할 |
+|---|---|
+| id | Processor를 선택하기 위한 분류 기준 |
+| message | 실제 처리할 데이터 |
+| processedBy | 어떤 Processor가 처리했는지 기록 |
+
+예를 들어 다음과 같은 객체를 생성할 수 있습니다.
+
+```java
+ProcessInfo item = new ProcessInfo(
+        1,
+        "item1",
+        null
+);
+```
+
+이 객체의 ID는 1입니다.
+
+따라서 Classifier는 첫 번째 ItemProcessor를 선택해야 합니다.
+
+처리 전에는 processedBy가 null입니다.
+
+ItemProcessor가 실행되면 어떤 Processor가 처리했는지 기록하도록 하겠습니다.
+
+---
+
+#### 4. 첫 번째 ItemProcessor 구현
+
+첫 번째 Processor는 ID가 1인 데이터를 처리합니다.
+
+`CustomItemProcessor1.java`
+
+```java
+package com.example.batch.processor;
+
+import com.example.batch.domain.ProcessInfo;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import org.springframework.batch.infrastructure.item.ItemProcessor;
+
+import org.springframework.stereotype.Component;
+
+@Component
+public class CustomItemProcessor1
+        implements ItemProcessor<ProcessInfo, ProcessInfo> {
+
+    private static final Logger log =
+            LoggerFactory.getLogger(CustomItemProcessor1.class);
+
+    @Override
+    public ProcessInfo process(ProcessInfo item) {
+
+        log.info(
+                "CustomItemProcessor1 실행 - ID: {}",
+                item.id()
+        );
+
+        return new ProcessInfo(
+                item.id(),
+                item.message() + "-FIRST",
+                "PROCESSOR_1"
+        );
+    }
+}
+```
+
+이 Processor는 전달받은 Item의 message 뒤에 `-FIRST`를 추가합니다.
+
+또한 processedBy에 PROCESSOR_1을 설정합니다.
+
+예를 들어 다음과 같습니다.
+
+**입력**
+
+```text
+ProcessInfo(
+    id=1,
+    message=item1,
+    processedBy=null
+)
+```
+
+**출력**
+
+```text
+ProcessInfo(
+    id=1,
+    message=item1-FIRST,
+    processedBy=PROCESSOR_1
+)
+```
+
+---
+
+#### 5. 두 번째 ItemProcessor 구현
+
+두 번째 Processor는 ID가 2인 데이터를 처리합니다.
+
+`CustomItemProcessor2.java`
+
+```java
+package com.example.batch.processor;
+
+import com.example.batch.domain.ProcessInfo;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import org.springframework.batch.infrastructure.item.ItemProcessor;
+
+import org.springframework.stereotype.Component;
+
+@Component
+public class CustomItemProcessor2
+        implements ItemProcessor<ProcessInfo, ProcessInfo> {
+
+    private static final Logger log =
+            LoggerFactory.getLogger(CustomItemProcessor2.class);
+
+    @Override
+    public ProcessInfo process(ProcessInfo item) {
+
+        log.info(
+                "CustomItemProcessor2 실행 - ID: {}",
+                item.id()
+        );
+
+        return new ProcessInfo(
+                item.id(),
+                item.message() + "-SECOND",
+                "PROCESSOR_2"
+        );
+    }
+}
+```
+
+이 Processor는 message 뒤에 `-SECOND`를 추가합니다.
+
+**입력**
+
+```text
+ProcessInfo(
+    id=2,
+    message=item2,
+    processedBy=null
+)
+```
+
+**출력**
+
+```text
+ProcessInfo(
+    id=2,
+    message=item2-SECOND,
+    processedBy=PROCESSOR_2
+)
+```
+
+---
+
+#### 6. 세 번째 ItemProcessor 구현
+
+세 번째 Processor는 ID가 3인 데이터를 처리합니다.
+
+`CustomItemProcessor3.java`
+
+```java
+package com.example.batch.processor;
+
+import com.example.batch.domain.ProcessInfo;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import org.springframework.batch.infrastructure.item.ItemProcessor;
+
+import org.springframework.stereotype.Component;
+
+@Component
+public class CustomItemProcessor3
+        implements ItemProcessor<ProcessInfo, ProcessInfo> {
+
+    private static final Logger log =
+            LoggerFactory.getLogger(CustomItemProcessor3.class);
+
+    @Override
+    public ProcessInfo process(ProcessInfo item) {
+
+        log.info(
+                "CustomItemProcessor3 실행 - ID: {}",
+                item.id()
+        );
+
+        return new ProcessInfo(
+                item.id(),
+                item.message() + "-THIRD",
+                "PROCESSOR_3"
+        );
+    }
+}
+```
+
+이 Processor는 message 뒤에 `-THIRD`를 추가합니다.
+
+**입력**
+
+```text
+ProcessInfo(
+    id=3,
+    message=item3,
+    processedBy=null
+)
+```
+
+**출력**
+
+```text
+ProcessInfo(
+    id=3,
+    message=item3-THIRD,
+    processedBy=PROCESSOR_3
+)
+```
+
+이제 세 개의 ItemProcessor를 준비했습니다.
+
+다음으로 어떤 Processor를 실행할지 결정하는 Classifier를 구현하겠습니다.
+
+---
+
+### ProcessorClassifier 구현
+
+이번 예제의 핵심 클래스입니다.
+
+ProcessorClassifier는 `Classifier` 인터페이스를 구현합니다.
+
+입력 타입은 ProcessInfo입니다.
+
+반환 타입은 ItemProcessor입니다.
+
+`ProcessorClassifier.java`
+
+```java
+package com.example.batch.classifier;
+
+import java.util.Map;
+
+import com.example.batch.domain.ProcessInfo;
+
+import org.springframework.batch.infrastructure.item.ItemProcessor;
+
+import org.springframework.classify.Classifier;
+
+public class ProcessorClassifier
+        implements Classifier<
+                ProcessInfo,
+                ItemProcessor<?, ? extends ProcessInfo>
+                > {
+
+    private final Map<
+            Integer,
+            ItemProcessor<ProcessInfo, ProcessInfo>
+            > processorMap;
+
+    public ProcessorClassifier(
+            Map<Integer, ItemProcessor<ProcessInfo, ProcessInfo>> processorMap
+    ) {
+
+        this.processorMap = Map.copyOf(processorMap);
+    }
+
+    @Override
+    public ItemProcessor<?, ? extends ProcessInfo> classify(
+            ProcessInfo item
+    ) {
+
+        ItemProcessor<ProcessInfo, ProcessInfo> processor =
+                processorMap.get(item.id());
+
+        if (processor == null) {
+
+            throw new IllegalArgumentException(
+                    "지원하지 않는 Processor ID: " + item.id()
+            );
+        }
+
+        return processor;
+    }
+}
+```
+
+이 코드에서 중요한 부분을 하나씩 살펴보겠습니다.
+
+#### 1. Classifier 인터페이스 구현
+
+```java
+implements Classifier<
+        ProcessInfo,
+        ItemProcessor<?, ? extends ProcessInfo>
+        >
+```
+
+ProcessInfo를 전달받고 적절한 ItemProcessor를 반환합니다.
+
+`Classifier<C, T>`의 관점에서 보면 다음과 같습니다.
+
+```text
+C = ProcessInfo
+
+T = ItemProcessor
+```
+
+#### 2. Processor Map 선언
+
+```java
+private final Map<
+        Integer,
+        ItemProcessor<ProcessInfo, ProcessInfo>
+        > processorMap;
+```
+
+Integer를 Key로 사용합니다.
+
+ItemProcessor를 Value로 사용합니다.
+
+이 Map에는 세 개의 Processor가 저장됩니다.
+
+```text
+1 → CustomItemProcessor1
+
+2 → CustomItemProcessor2
+
+3 → CustomItemProcessor3
+```
+
+#### 3. Classifier의 분류 로직
+
+```java
+ItemProcessor<ProcessInfo, ProcessInfo> processor =
+        processorMap.get(item.id());
+```
+
+ProcessInfo의 ID를 조회합니다.
+
+그리고 ID를 Key로 사용하여 Processor를 가져옵니다.
+
+예를 들어 ID가 2라면 다음과 같이 실행됩니다.
+
+```java
+processorMap.get(2);
+```
+
+결과는 CustomItemProcessor2입니다.
+
+따라서 두 번째 Processor가 반환됩니다.
+
+#### 4. 지원하지 않는 ID 처리
+
+```java
+if (processor == null) {
+
+    throw new IllegalArgumentException(
+            "지원하지 않는 Processor ID: " + item.id()
+    );
+}
+```
+
+Map에 존재하지 않는 ID가 전달되면 예외를 발생시킵니다.
+
+이 부분은 실제 운영에서 중요합니다.
+
+Classifier가 null을 반환하면 ClassifierCompositeItemProcessor가 실행할 Processor를 찾지 못할 수 있습니다.
+
+따라서 **지원하지 않는 분류값을 무조건 null로 반환하기보다 명확한 오류 정책을 정의하는 것이 좋습니다.**
+
+---
+
+### Classifier Bean 생성
+
+이제 ProcessorClassifier를 Spring Bean으로 생성하겠습니다.
+
+세 개의 ItemProcessor를 주입받고, ID와 Processor를 연결하는 Map을 구성합니다.
+
+```java
+@Bean
+public ProcessorClassifier processorClassifier(
+        CustomItemProcessor1 processor1,
+        CustomItemProcessor2 processor2,
+        CustomItemProcessor3 processor3
+) {
+
+    Map<Integer, ItemProcessor<ProcessInfo, ProcessInfo>> processorMap =
+            Map.of(
+                    1, processor1,
+                    2, processor2,
+                    3, processor3
+            );
+
+    return new ProcessorClassifier(processorMap);
+}
+```
+
+Map의 구성은 다음과 같습니다.
+
+| Key | Processor |
+|---:|---|
+| 1 | CustomItemProcessor1 |
+| 2 | CustomItemProcessor2 |
+| 3 | CustomItemProcessor3 |
+
+따라서 다음과 같은 라우팅이 가능합니다.
+
+```text
+ProcessInfo(id=1)
+        │
+        ▼
+CustomItemProcessor1
+```
+
+```text
+ProcessInfo(id=2)
+        │
+        ▼
+CustomItemProcessor2
+```
+
+```text
+ProcessInfo(id=3)
+        │
+        ▼
+CustomItemProcessor3
+```
+
+이제 ProcessorClassifier를 ClassifierCompositeItemProcessor에 연결하겠습니다.
+
+---
+
+### ClassifierCompositeItemProcessor 생성
+
+다음과 같이 Builder를 이용하여 생성합니다.
+
+```java
+@Bean
+public ClassifierCompositeItemProcessor<ProcessInfo, ProcessInfo>
+classifierCompositeItemProcessor(
+        ProcessorClassifier processorClassifier
+) {
+
+    return new ClassifierCompositeItemProcessorBuilder<
+            ProcessInfo,
+            ProcessInfo
+            >()
+            .classifier(processorClassifier)
+            .build();
+}
+```
+
+여기서 핵심은 다음 설정입니다.
+
+```java
+.classifier(processorClassifier)
+```
+
+이제 ClassifierCompositeItemProcessor는 ProcessorClassifier를 이용하여 실제 실행할 ItemProcessor를 선택할 수 있습니다.
+
+전체적으로 다음과 같은 구조가 됩니다.
+
+```mermaid
+flowchart TD
+    A["ClassifierCompositeItemProcessor"] --> B["ProcessorClassifier"]
+
+    B --> C["processorMap"]
+
+    C --> D["1 → CustomItemProcessor1"]
+    C --> E["2 → CustomItemProcessor2"]
+    C --> F["3 → CustomItemProcessor3"]
+```
+
+ClassifierCompositeItemProcessor는 실제 Processor 목록을 직접 순회하는 것이 아닙니다.
+
+Classifier가 반환하는 Processor를 실행합니다.
+
+---
+
+### ItemReader 구현
+
+이번에는 ProcessInfo 객체 세 개를 반환하는 ItemReader를 생성하겠습니다.
+
+처리 대상은 다음과 같습니다.
+
+```text
+ProcessInfo(id=1)
+
+ProcessInfo(id=2)
+
+ProcessInfo(id=3)
+```
+
+ItemReader는 호출될 때마다 ID를 증가시켜 ProcessInfo 객체를 반환하도록 구현하겠습니다.
+
+```java
+@Bean
+@StepScope
+public ItemReader<ProcessInfo> processInfoReader() {
+
+    return new ItemReader<>() {
+
+        private int index = 0;
+
+        @Override
+        public ProcessInfo read() {
+
+            if (index >= 3) {
+                return null;
+            }
+
+            int id = ++index;
+
+            return new ProcessInfo(
+                    id,
+                    "item" + id,
+                    null
+            );
+        }
+    };
+}
+```
+
+이 Reader는 다음과 같이 동작합니다.
+
+| read() 호출 | 반환값 |
+|---:|---|
+| 1 | ProcessInfo(id=1) |
+| 2 | ProcessInfo(id=2) |
+| 3 | ProcessInfo(id=3) |
+| 4 | null |
+
+index가 3 이상이 되면 null을 반환합니다.
+
+Spring Batch의 ItemReader에서 null은 더 이상 읽을 데이터가 없다는 의미입니다.
+
+따라서 세 개의 Item을 반환한 후 읽기 작업이 종료됩니다.
+
+여기서 `@StepScope`를 사용한 이유는 Step 실행마다 Reader의 상태를 새롭게 생성하기 위해서입니다.
+
+다만 이 Reader는 ItemStream을 구현하지 않으므로 읽기 위치를 ExecutionContext에 저장하지 않습니다.
+
+따라서 장애 후 정확한 재시작 위치가 필요한 환경에서는 재시작 가능한 Reader 구현체를 사용해야 합니다.
+
+---
+
+### ItemWriter 구현
+
+이번에는 ItemWriter가 전달받은 결과를 로그로 출력하도록 구성하겠습니다.
+
+```java
+@Bean
+public ItemWriter<ProcessInfo> processInfoWriter() {
+
+    return chunk -> {
+
+        for (ProcessInfo item : chunk) {
+
+            System.out.printf(
+                    "ID=%d, MESSAGE=%s, PROCESSED_BY=%s%n",
+                    item.id(),
+                    item.message(),
+                    item.processedBy()
+            );
+        }
+    };
+}
+```
+
+ItemWriter는 ClassifierCompositeItemProcessor가 처리한 최종 결과를 전달받습니다.
+
+각 Item에는 어떤 Processor가 실행되었는지 기록되어 있습니다.
+
+따라서 실제로 올바른 라우팅이 이루어졌는지 확인할 수 있습니다.
+
+---
+
+### Job과 Step 전체 구성
+
+이제 Reader, Processor, Writer를 하나의 Step으로 연결하겠습니다.
+
+이번에는 Chunk Size를 3으로 설정하겠습니다.
+
+전체 데이터가 3건이므로 하나의 Chunk에 세 개의 Item이 포함됩니다.
+
+`ClassifierProcessorBatchConfig.java`
+
+```java
+package com.example.batch.config;
+
+import java.util.Map;
+
+import com.example.batch.classifier.ProcessorClassifier;
+import com.example.batch.domain.ProcessInfo;
+
+import com.example.batch.processor.CustomItemProcessor1;
+import com.example.batch.processor.CustomItemProcessor2;
+import com.example.batch.processor.CustomItemProcessor3;
+
+import org.springframework.batch.core.configuration.annotation.StepScope;
+
+import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.builder.JobBuilder;
+
+import org.springframework.batch.core.repository.JobRepository;
+
+import org.springframework.batch.core.step.Step;
+import org.springframework.batch.core.step.builder.StepBuilder;
+
+import org.springframework.batch.infrastructure.item.ItemProcessor;
+import org.springframework.batch.infrastructure.item.ItemReader;
+import org.springframework.batch.infrastructure.item.ItemWriter;
+
+import org.springframework.batch.infrastructure.item.support.ClassifierCompositeItemProcessor;
+
+import org.springframework.batch.infrastructure.item.support.builder.ClassifierCompositeItemProcessorBuilder;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import org.springframework.transaction.PlatformTransactionManager;
+
+@Configuration
+public class ClassifierProcessorBatchConfig {
+
+    @Bean
+    public Job classifierJob(
+            JobRepository jobRepository,
+            Step classifierStep
+    ) {
+
+        return new JobBuilder(
+                "classifierJob",
+                jobRepository
+        )
+                .start(classifierStep)
+                .build();
+    }
+
+    @Bean
+    public Step classifierStep(
+            JobRepository jobRepository,
+            PlatformTransactionManager transactionManager,
+            ItemReader<ProcessInfo> processInfoReader,
+            ClassifierCompositeItemProcessor<ProcessInfo, ProcessInfo> processor,
+            ItemWriter<ProcessInfo> processInfoWriter
+    ) {
+
+        return new StepBuilder(
+                "classifierStep",
+                jobRepository
+        )
+                .<ProcessInfo, ProcessInfo>chunk(3)
+                .transactionManager(transactionManager)
+                .reader(processInfoReader)
+                .processor(processor)
+                .writer(processInfoWriter)
+                .build();
+    }
+
+    @Bean
+    @StepScope
+    public ItemReader<ProcessInfo> processInfoReader() {
+
+        return new ItemReader<>() {
+
+            private int index = 0;
+
+            @Override
+            public ProcessInfo read() {
+
+                if (index >= 3) {
+                    return null;
+                }
+
+                int id = ++index;
+
+                return new ProcessInfo(
+                        id,
+                        "item" + id,
+                        null
+                );
+            }
+        };
+    }
+
+    @Bean
+    public ProcessorClassifier processorClassifier(
+            CustomItemProcessor1 processor1,
+            CustomItemProcessor2 processor2,
+            CustomItemProcessor3 processor3
+    ) {
+
+        Map<Integer, ItemProcessor<ProcessInfo, ProcessInfo>> processorMap =
+                Map.of(
+                        1, processor1,
+                        2, processor2,
+                        3, processor3
+                );
+
+        return new ProcessorClassifier(processorMap);
+    }
+
+    @Bean
+    public ClassifierCompositeItemProcessor<ProcessInfo, ProcessInfo>
+    classifierCompositeItemProcessor(
+            ProcessorClassifier processorClassifier
+    ) {
+
+        return new ClassifierCompositeItemProcessorBuilder<
+                ProcessInfo,
+                ProcessInfo
+                >()
+                .classifier(processorClassifier)
+                .build();
+    }
+
+    @Bean
+    public ItemWriter<ProcessInfo> processInfoWriter() {
+
+        return chunk -> {
+
+            for (ProcessInfo item : chunk) {
+
+                System.out.printf(
+                        "ID=%d, MESSAGE=%s, PROCESSED_BY=%s%n",
+                        item.id(),
+                        item.message(),
+                        item.processedBy()
+                );
+            }
+        };
+    }
+}
+```
+
+이 코드에서 중요한 부분은 다음과 같습니다.
+
+#### Step의 입력과 출력 타입
+
+```java
+.<ProcessInfo, ProcessInfo>chunk(3)
+```
+
+입력 타입과 출력 타입 모두 ProcessInfo입니다.
+
+Chunk Size는 3입니다.
+
+#### Processor 설정
+
+```java
+.processor(processor)
+```
+
+여기에 설정하는 객체는 ClassifierCompositeItemProcessor입니다.
+
+Spring Batch는 각 Item을 이 Processor에 전달합니다.
+
+그리고 ClassifierCompositeItemProcessor는 내부 Classifier를 이용해 실제 Processor를 선택합니다.
+
+---
+
+### Spring Boot 설정
+
+`application.yml` 파일을 작성하겠습니다.
+
+```yaml
+spring:
+  application:
+    name: spring-batch-classifier-processor
+
+  datasource:
+    url: jdbc:h2:mem:batchdb
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+
+  batch:
+    jdbc:
+      initialize-schema: always
+
+    job:
+      enabled: true
+
+logging:
+  level:
+    com.example.batch: INFO
+```
+
+이번 예제에서 H2는 Spring Batch의 실행 메타데이터를 저장하는 용도로 사용합니다.
+
+실제 Item 데이터는 ItemReader에서 생성합니다.
+
+따라서 별도의 비즈니스 테이블은 필요하지 않습니다.
+
+---
+
+### Spring Boot 실행 클래스
+
+`BatchApplication.java`
+
+```java
+package com.example.batch;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BatchApplication {
+
+    public static void main(String[] args) {
+
+        SpringApplication.run(
+                BatchApplication.class,
+                args
+        );
+    }
+}
+```
+
+이제 애플리케이션을 실행하겠습니다.
+
+```bash
+./gradlew bootRun
+```
+
+이 명령은 Spring Boot 애플리케이션을 실행합니다.
+
+등록된 Spring Batch Job이 실행되면서 ProcessInfo 객체를 읽고, 조건에 따라 적절한 ItemProcessor를 선택합니다.
+
+---
+
+### 실행 결과
+
+이번 예제에서는 총 3개의 ProcessInfo 객체가 생성됩니다.
+
+```text
+ProcessInfo(id=1)
+
+ProcessInfo(id=2)
+
+ProcessInfo(id=3)
+```
+
+각 Item은 ClassifierCompositeItemProcessor에 전달됩니다.
+
+#### 첫 번째 Item
+
+첫 번째 Item의 ID는 1입니다.
+
+```text
+ProcessInfo(id=1)
+```
+
+Classifier는 다음과 같이 실행됩니다.
+
+```java
+processorMap.get(1);
+```
+
+결과는 CustomItemProcessor1입니다.
+
+따라서 첫 번째 Processor가 실행됩니다.
+
+```text
+CustomItemProcessor1 실행 - ID: 1
+```
+
+최종 결과는 다음과 같습니다.
+
+```text
+ProcessInfo(
+    id=1,
+    message=item1-FIRST,
+    processedBy=PROCESSOR_1
+)
+```
+
+#### 두 번째 Item
+
+두 번째 Item의 ID는 2입니다.
+
+```text
+ProcessInfo(id=2)
+```
+
+Classifier는 다음과 같이 실행됩니다.
+
+```java
+processorMap.get(2);
+```
+
+결과는 CustomItemProcessor2입니다.
+
+따라서 두 번째 Processor가 실행됩니다.
+
+```text
+CustomItemProcessor2 실행 - ID: 2
+```
+
+최종 결과는 다음과 같습니다.
+
+```text
+ProcessInfo(
+    id=2,
+    message=item2-SECOND,
+    processedBy=PROCESSOR_2
+)
+```
+
+#### 세 번째 Item
+
+세 번째 Item의 ID는 3입니다.
+
+```text
+ProcessInfo(id=3)
+```
+
+Classifier는 다음과 같이 실행됩니다.
+
+```java
+processorMap.get(3);
+```
+
+결과는 CustomItemProcessor3입니다.
+
+따라서 세 번째 Processor가 실행됩니다.
+
+```text
+CustomItemProcessor3 실행 - ID: 3
+```
+
+최종 결과는 다음과 같습니다.
+
+```text
+ProcessInfo(
+    id=3,
+    message=item3-THIRD,
+    processedBy=PROCESSOR_3
+)
+```
+
+#### 최종 Writer 결과
+
+ItemWriter에서는 다음과 같은 결과가 출력됩니다.
+
+```text
+ID=1, MESSAGE=item1-FIRST, PROCESSED_BY=PROCESSOR_1
+
+ID=2, MESSAGE=item2-SECOND, PROCESSED_BY=PROCESSOR_2
+
+ID=3, MESSAGE=item3-THIRD, PROCESSED_BY=PROCESSOR_3
+```
+
+세 개의 데이터가 각각 다른 ItemProcessor에서 처리된 것을 확인할 수 있습니다.
+
+결과를 표로 정리하면 다음과 같습니다.
+
+| 입력 ID | 선택된 Processor | 최종 Message |
+|---:|---|---|
+| 1 | CustomItemProcessor1 | item1-FIRST |
+| 2 | CustomItemProcessor2 | item2-SECOND |
+| 3 | CustomItemProcessor3 | item3-THIRD |
+
+여기서 중요한 점은 세 개의 Processor가 모두 각 Item을 처리한 것이 아니라는 사실입니다.
+
+ID가 1인 Item은 첫 번째 Processor만 실행합니다.
+
+ID가 2인 Item은 두 번째 Processor만 실행합니다.
+
+ID가 3인 Item은 세 번째 Processor만 실행합니다.
+
+---
+
+### Chunk와 ItemProcessor의 실행 관계
+
+이번 예제에서는 Chunk Size를 3으로 설정했습니다.
+
+```java
+.<ProcessInfo, ProcessInfo>chunk(3)
+```
+
+따라서 Spring Batch는 세 개의 Item을 하나의 Chunk로 구성합니다.
+
+하지만 ClassifierCompositeItemProcessor는 Chunk 전체를 한 번에 전달받는 것은 아닙니다.
+
+각 Item에 대해 `process()`가 호출됩니다.
+
+전체 구조는 다음과 같습니다.
+
+```mermaid
+sequenceDiagram
+    participant Reader as ItemReader
+    participant Step as Spring Batch Step
+    participant Composite as ClassifierCompositeItemProcessor
+    participant Classifier as ProcessorClassifier
+    participant Writer as ItemWriter
+
+    Reader-->>Step: ProcessInfo(1)
+
+    Step->>Composite: process(ProcessInfo(1))
+    Composite->>Classifier: classify(ProcessInfo(1))
+    Classifier-->>Composite: Processor 1
+    Composite->>Composite: Processor 1 실행
+    Composite-->>Step: 처리 결과 1
+
+    Reader-->>Step: ProcessInfo(2)
+
+    Step->>Composite: process(ProcessInfo(2))
+    Composite->>Classifier: classify(ProcessInfo(2))
+    Classifier-->>Composite: Processor 2
+    Composite->>Composite: Processor 2 실행
+    Composite-->>Step: 처리 결과 2
+
+    Reader-->>Step: ProcessInfo(3)
+
+    Step->>Composite: process(ProcessInfo(3))
+    Composite->>Classifier: classify(ProcessInfo(3))
+    Classifier-->>Composite: Processor 3
+    Composite->>Composite: Processor 3 실행
+    Composite-->>Step: 처리 결과 3
+
+    Step->>Writer: write(Chunk 3건)
+```
+
+이를 호출 횟수로 정리하면 다음과 같습니다.
+
+| 구성 요소 | 호출 횟수 |
+|---|---:|
+| 정상 데이터를 반환하는 read() | 3회 |
+| 종료를 알리는 read() | 1회 |
+| ClassifierCompositeItemProcessor.process() | 3회 |
+| ProcessorClassifier.classify() | 3회 |
+| CustomItemProcessor1.process() | 1회 |
+| CustomItemProcessor2.process() | 1회 |
+| CustomItemProcessor3.process() | 1회 |
+| ItemWriter.write() | 1회 |
+
+이처럼 **Classifier는 Item마다 호출되며, 각 Item에 적합한 Processor 하나를 선택합니다.**
+
+---
+
+### ClassifierCompositeItemProcessor 단위 테스트
+
+이번에는 실제 Job을 실행하지 않고 ClassifierCompositeItemProcessor의 분류 동작을 검증하겠습니다.
+
+핵심은 다음과 같습니다.
+
+1. ID가 1이면 첫 번째 Processor가 선택되는가?
+2. ID가 2이면 두 번째 Processor가 선택되는가?
+3. ID가 3이면 세 번째 Processor가 선택되는가?
+4. 선택되지 않은 Processor는 실행되지 않는가?
+5. 지원하지 않는 ID가 전달되면 예외가 발생하는가?
+
+#### 분류 결과 검증
+
+```java
+package com.example.batch;
+
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import com.example.batch.classifier.ProcessorClassifier;
+import com.example.batch.domain.ProcessInfo;
+
+import org.junit.jupiter.api.Test;
+
+import org.springframework.batch.infrastructure.item.ItemProcessor;
+
+import org.springframework.batch.infrastructure.item.support.ClassifierCompositeItemProcessor;
+
+import org.springframework.batch.infrastructure.item.support.builder.ClassifierCompositeItemProcessorBuilder;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class ClassifierCompositeItemProcessorTest {
+
+    @Test
+    void ID에_따라_서로_다른_Processor가_선택된다()
+            throws Exception {
+
+        AtomicInteger firstCount = new AtomicInteger();
+        AtomicInteger secondCount = new AtomicInteger();
+        AtomicInteger thirdCount = new AtomicInteger();
+
+        ItemProcessor<ProcessInfo, ProcessInfo> processor1 =
+                item -> {
+
+                    firstCount.incrementAndGet();
+
+                    return new ProcessInfo(
+                            item.id(),
+                            item.message() + "-FIRST",
+                            "PROCESSOR_1"
+                    );
+                };
+
+        ItemProcessor<ProcessInfo, ProcessInfo> processor2 =
+                item -> {
+
+                    secondCount.incrementAndGet();
+
+                    return new ProcessInfo(
+                            item.id(),
+                            item.message() + "-SECOND",
+                            "PROCESSOR_2"
+                    );
+                };
+
+        ItemProcessor<ProcessInfo, ProcessInfo> processor3 =
+                item -> {
+
+                    thirdCount.incrementAndGet();
+
+                    return new ProcessInfo(
+                            item.id(),
+                            item.message() + "-THIRD",
+                            "PROCESSOR_3"
+                    );
+                };
+
+        ProcessorClassifier classifier =
+                new ProcessorClassifier(
+                        Map.of(
+                                1, processor1,
+                                2, processor2,
+                                3, processor3
+                        )
+                );
+
+        ClassifierCompositeItemProcessor<ProcessInfo, ProcessInfo> composite =
+                new ClassifierCompositeItemProcessorBuilder<
+                        ProcessInfo,
+                        ProcessInfo
+                        >()
+                        .classifier(classifier)
+                        .build();
+
+        ProcessInfo result1 =
+                composite.process(
+                        new ProcessInfo(1, "item1", null)
+                );
+
+        ProcessInfo result2 =
+                composite.process(
+                        new ProcessInfo(2, "item2", null)
+                );
+
+        ProcessInfo result3 =
+                composite.process(
+                        new ProcessInfo(3, "item3", null)
+                );
+
+        assertEquals(
+                "PROCESSOR_1",
+                result1.processedBy()
+        );
+
+        assertEquals(
+                "PROCESSOR_2",
+                result2.processedBy()
+        );
+
+        assertEquals(
+                "PROCESSOR_3",
+                result3.processedBy()
+        );
+
+        assertEquals(1, firstCount.get());
+        assertEquals(1, secondCount.get());
+        assertEquals(1, thirdCount.get());
+    }
+}
+```
+
+이 테스트는 세 개의 Item을 각각 다른 ID로 전달합니다.
+
+각 ItemProcessor는 자신의 호출 횟수를 기록합니다.
+
+최종적으로 모든 Processor가 정확히 한 번씩 실행되었는지 검증합니다.
+
+이렇게 하면 분류 규칙이 의도대로 동작하는지 확인할 수 있습니다.
+
+---
+
+### 지원하지 않는 분류값에 대한 테스트
+
+Classifier에서 중요한 부분 중 하나는 지원하지 않는 값에 대한 처리입니다.
+
+예를 들어 다음과 같은 데이터가 전달되었다고 가정하겠습니다.
+
+```text
+ProcessInfo(id=99)
+```
+
+하지만 Processor Map에는 1, 2, 3만 존재합니다.
+
+따라서 99에 해당하는 Processor가 없습니다.
+
+이번 예제에서는 이 상황에서 IllegalArgumentException을 발생시키도록 구현했습니다.
+
+```java
+if (processor == null) {
+
+    throw new IllegalArgumentException(
+            "지원하지 않는 Processor ID: " + item.id()
+    );
+}
+```
+
+이를 테스트할 수 있습니다.
+
+```java
+@Test
+void 지원하지_않는_ID는_예외를_발생시킨다()
+        throws Exception {
+
+    ItemProcessor<ProcessInfo, ProcessInfo> processor =
+            item -> item;
+
+    ProcessorClassifier classifier =
+            new ProcessorClassifier(
+                    Map.of(
+                            1, processor
+                    )
+            );
+
+    ClassifierCompositeItemProcessor<ProcessInfo, ProcessInfo> composite =
+            new ClassifierCompositeItemProcessorBuilder<
+                    ProcessInfo,
+                    ProcessInfo
+                    >()
+                    .classifier(classifier)
+                    .build();
+
+    assertThrows(
+            IllegalArgumentException.class,
+            () -> composite.process(
+                    new ProcessInfo(
+                            99,
+                            "unknown",
+                            null
+                    )
+            )
+    );
+}
+```
+
+필요한 import는 다음과 같습니다.
+
+```java
+import static org.junit.jupiter.api.Assertions.assertThrows;
+```
+
+이러한 테스트는 새로운 데이터 유형이 추가되었는데 Classifier의 라우팅 설정이 누락된 경우를 발견하는 데 도움이 됩니다.
+
+---
+
+### 실무에서의 활용
+
+ClassifierCompositeItemProcessor는 단순히 ID에 따라 다른 Processor를 실행하는 기능을 넘어, 다양한 비즈니스 요구사항에 활용할 수 있습니다.
+
+#### 1. 주문·결제·환불 유형에 따라 다른 Processor 실행
+
+전자상거래 시스템에서는 주문, 결제, 환불 데이터에 서로 다른 비즈니스 로직이 적용됩니다.
+
+예를 들어 다음과 같은 데이터가 있다고 가정하겠습니다.
+
+| 이벤트 유형 | 처리 내용 |
+|---|---|
+| ORDER | 주문 상태 변경 |
+| PAYMENT | 결제 정보 처리 |
+| REFUND | 환불 처리 |
+
+이 경우 각각의 Processor를 생성할 수 있습니다.
+
+```text
+OrderItemProcessor
+
+PaymentItemProcessor
+
+RefundItemProcessor
+```
+
+Classifier는 이벤트 유형에 따라 Processor를 선택합니다.
+
+```mermaid
+flowchart TD
+    A["BusinessEvent"] --> B["EventClassifier"]
+
+    B --> C{"EventType"}
+
+    C -->|"ORDER"| D["OrderItemProcessor"]
+    C -->|"PAYMENT"| E["PaymentItemProcessor"]
+    C -->|"REFUND"| F["RefundItemProcessor"]
+
+    D --> G["ItemWriter"]
+    E --> G
+    F --> G
+```
+
+이러한 방식은 하나의 데이터 소스에서 서로 다른 유형의 이벤트를 읽어 처리하는 배치에 유용합니다.
+
+---
+
+#### 2. 문자열보다 Enum을 이용해 분류 기준을 정의하자
+
+단순한 예제에서는 ID가 1, 2, 3인 값을 사용했습니다.
+
+하지만 실제 운영에서는 숫자만으로 비즈니스 의미를 파악하기 어려울 수 있습니다.
+
+예를 들어 다음 코드가 있다고 가정하겠습니다.
+
+```java
+processorMap.get(2);
+```
+
+숫자 2가 무엇을 의미하는지 코드만 보고 이해하기 어렵습니다.
+
+따라서 Enum을 이용하여 분류 기준을 명확하게 표현할 수 있습니다.
+
+```java
+public enum EventType {
+
+    ORDER,
+    PAYMENT,
+    REFUND
+}
+```
+
+이후 Map의 Key를 EventType으로 변경할 수 있습니다.
+
+```java
+Map<EventType, ItemProcessor<BusinessEvent, ProcessedEvent>>
+```
+
+이를 통해 다음과 같이 설정할 수 있습니다.
+
+```java
+Map.of(
+        EventType.ORDER, orderProcessor,
+        EventType.PAYMENT, paymentProcessor,
+        EventType.REFUND, refundProcessor
+);
+```
+
+이 방식은 코드의 의미를 명확하게 표현하고 잘못된 분류값을 줄이는 데 도움이 됩니다.
+
+---
+
+#### 3. Switch 표현식으로 Classifier를 구현할 수도 있다
+
+Map을 사용하지 않고 Switch 표현식으로 Processor를 선택할 수도 있습니다.
+
+예를 들어 다음과 같은 구조입니다.
+
+```java
+Classifier<BusinessEvent, ItemProcessor<?, ? extends ProcessedEvent>>
+        classifier = event -> switch (event.type()) {
+
+            case ORDER -> orderProcessor;
+
+            case PAYMENT -> paymentProcessor;
+
+            case REFUND -> refundProcessor;
+        };
+```
+
+이 방식은 분류 기준이 명확한 Enum일 때 활용하기 좋습니다.
+
+Map 방식과 Switch 방식을 비교하면 다음과 같습니다.
+
+| 구분 | Map 방식 | Switch 방식 |
+|---|---|---|
+| 분류 기준 | Key | 조건 분기 |
+| 확장 | Map에 항목 추가 | Case 추가 |
+| 코드 가독성 | 단순한 Key 매핑에 유리 | 명확한 분기 표현에 유리 |
+| 동적 구성 | 상대적으로 유리 | 상대적으로 제한적 |
+| 주요 활용 | 코드별 Processor 매핑 | Enum 기반 처리 분기 |
+
+정적인 Enum 기반 분류라면 Switch 표현식이 간결할 수 있습니다.
+
+반면 설정에 따라 Processor를 동적으로 구성해야 한다면 Map 방식이 유용할 수 있습니다.
+
+---
+
+#### 4. 지원하지 않는 분류값에 대한 명확한 정책이 필요하다
+
+실무에서는 예상하지 못한 데이터 유형이 전달될 수 있습니다.
+
+예를 들어 새로운 결제 유형이 추가되었지만 배치에는 해당 Processor가 구현되지 않았다고 가정하겠습니다.
+
+```text
+EventType = NEW_PAYMENT
+```
+
+이 경우 어떻게 처리할지 결정해야 합니다.
+
+대표적인 방법은 다음과 같습니다.
+
+| 정책 | 설명 |
+|---|---|
+| 예외 발생 | 지원하지 않는 유형을 오류로 처리 |
+| 기본 Processor | 기본 처리 로직 실행 |
+| 별도 검증 | Processor 실행 전에 지원 여부 확인 |
+| 필터링 Processor | 정상적인 제외 대상이면 null 반환 |
+
+중요한 점은 Classifier가 반환하는 null과 ItemProcessor가 반환하는 null의 의미를 구분하는 것입니다.
+
+Classifier는 실행할 Processor를 반환해야 합니다.
+
+반면 ItemProcessor는 처리 결과로 null을 반환하여 Item을 필터링할 수 있습니다.
+
+따라서 **데이터를 필터링하려는 목적이라면 Classifier에서 null을 반환하기보다, 필터링을 수행하는 ItemProcessor를 선택하는 방식이 명확합니다.**
+
+---
+
+#### 5. Classifier와 ItemProcessor의 책임을 분리하자
+
+Classifier는 데이터를 분류하는 역할에 집중하는 것이 좋습니다.
+
+예를 들어 다음과 같은 코드는 권장하기 어렵습니다.
+
+```java
+@Override
+public ItemProcessor<?, ? extends ProcessInfo> classify(
+        ProcessInfo item
+) {
+
+    // 데이터베이스 조회
+
+    // 결제 처리
+
+    // 외부 API 호출
+
+    // Processor 선택
+
+    return processor;
+}
+```
+
+Classifier가 실제 비즈니스 로직까지 수행하면 책임이 많아집니다.
+
+또한 데이터 분류 과정에서 외부 I/O가 발생하면 성능 문제가 발생할 수 있습니다.
+
+따라서 다음과 같이 역할을 분리하는 것이 좋습니다.
+
+```text
+Classifier
+    │
+    ▼
+Processor 선택
+    │
+    ▼
+ItemProcessor
+    │
+    ▼
+비즈니스 데이터 처리
+```
+
+Classifier는 가능한 한 빠르고 단순하게 실행되도록 설계하는 것이 유리합니다.
+
+---
+
+#### 6. Processor의 상태를 공유하지 않도록 주의하자
+
+ClassifierCompositeItemProcessor는 여러 Processor를 참조합니다.
+
+각 Processor가 Spring Singleton Bean이라면 여러 Item 처리에서 동일한 객체가 사용될 수 있습니다.
+
+예를 들어 다음과 같은 Processor가 있다고 가정하겠습니다.
+
+```java
+@Component
+public class PaymentItemProcessor
+        implements ItemProcessor<ProcessInfo, ProcessInfo> {
+
+    private int count = 0;
+
+    @Override
+    public ProcessInfo process(ProcessInfo item) {
+
+        count++;
+
+        return item;
+    }
+}
+```
+
+이 Processor는 내부적으로 count 상태를 변경합니다.
+
+하지만 병렬 처리 환경에서는 여러 스레드가 동일한 객체를 사용할 수 있습니다.
+
+따라서 동시성 문제가 발생할 수 있습니다.
+
+또한 Retry 과정에서 동일한 Item이 다시 처리되면 count가 추가로 증가할 수 있습니다.
+
+가능하면 Processor는 입력 데이터에 따라 결과를 반환하는 무상태 구조로 설계하는 것이 좋습니다.
+
+---
+
+#### 7. Retry와 재시작 시 라우팅 결과가 달라지지 않도록 하자
+
+Spring Batch는 장애가 발생하면 Retry나 Job 재시작을 수행할 수 있습니다.
+
+이때 같은 Item이 다시 처리될 수 있습니다.
+
+예를 들어 첫 번째 실행에서는 다음과 같이 분류되었다고 가정하겠습니다.
+
+```text
+PaymentEvent
+    │
+    ▼
+PaymentItemProcessor
+```
+
+그런데 두 번째 실행에서는 외부 상태가 변경되어 다른 Processor가 선택된다면 문제가 발생할 수 있습니다.
+
+```text
+PaymentEvent
+    │
+    ▼
+RefundItemProcessor
+```
+
+동일한 Item에 대해 서로 다른 비즈니스 로직이 실행될 수 있기 때문입니다.
+
+따라서 중요한 배치에서는 가능한 한 **Item에 포함된 안정적인 분류 정보**를 기준으로 Processor를 선택하는 것이 좋습니다.
+
+외부 데이터베이스의 변경 가능한 상태를 기준으로 분류해야 한다면 재시작 시점의 일관성을 별도로 설계해야 합니다.
+
+---
+
+#### 8. ItemProcessor의 null 반환은 필터링을 의미한다
+
+Classifier가 선택한 Processor는 일반적인 ItemProcessor와 동일하게 동작합니다.
+
+따라서 처리 결과로 null을 반환할 수 있습니다.
+
+예를 들어 다음과 같은 Processor가 있다고 가정하겠습니다.
+
+```java
+public class CancelledOrderProcessor
+        implements ItemProcessor<ProcessInfo, ProcessInfo> {
+
+    @Override
+    public ProcessInfo process(ProcessInfo item) {
+
+        return null;
+    }
+}
+```
+
+Classifier가 이 Processor를 선택하면 해당 Item은 필터링됩니다.
+
+따라서 ItemWriter에는 전달되지 않습니다.
+
+```text
+Item
+    │
+    ▼
+Classifier
+    │
+    ▼
+CancelledOrderProcessor
+    │
+    ▼
+null
+    │
+    ▼
+ItemWriter 전달 제외
+```
+
+여기서 중요한 점은 **Classifier가 null을 반환하는 것과 선택된 Processor가 null을 반환하는 것은 다르다는 사실**입니다.
+
+선택된 Processor의 null 반환은 정상적인 필터링 결과로 처리될 수 있습니다.
+
+---
+
+#### 9. 하나의 Writer가 여러 Processor의 결과를 처리할 수 있어야 한다
+
+이번 예제에서는 세 개의 Processor가 모두 ProcessInfo 타입을 반환합니다.
+
+따라서 하나의 ItemWriter에서 모든 결과를 처리할 수 있습니다.
+
+하지만 실제 비즈니스에서는 다음과 같이 서로 다른 결과 타입이 존재할 수 있습니다.
+
+```text
+OrderItemProcessor → OrderResult
+
+PaymentItemProcessor → PaymentResult
+
+RefundItemProcessor → RefundResult
+```
+
+이 경우 ItemWriter가 어떤 타입을 처리해야 할지 고민해야 합니다.
+
+대표적인 방법은 공통 인터페이스 또는 공통 출력 DTO를 사용하는 것입니다.
+
+예를 들어 다음과 같이 정의할 수 있습니다.
+
+```java
+public interface ProcessedEvent {
+}
+```
+
+그리고 각 결과 타입이 해당 인터페이스를 구현하도록 구성할 수 있습니다.
+
+```java
+public record OrderResult(
+        Long orderId
+) implements ProcessedEvent {
+}
+```
+
+```java
+public record PaymentResult(
+        Long paymentId
+) implements ProcessedEvent {
+}
+```
+
+```java
+public record RefundResult(
+        Long refundId
+) implements ProcessedEvent {
+}
+```
+
+이 경우 ClassifierCompositeItemProcessor의 출력 타입을 ProcessedEvent로 구성할 수 있습니다.
+
+```text
+ClassifierCompositeItemProcessor<BusinessEvent, ProcessedEvent>
+```
+
+다만 실제 선택된 Processor의 입력 타입이 전달되는 BusinessEvent와 호환되어야 합니다.
+
+또한 Writer가 각 결과 타입을 어떻게 저장할지 명확하게 정의해야 합니다.
+
+---
+
+#### 10. 조건별 처리와 다단계 처리를 함께 구성할 수 있다
+
+ClassifierCompositeItemProcessor와 CompositeItemProcessor는 서로 다른 역할을 합니다.
+
+하지만 두 구현체를 조합할 수도 있습니다.
+
+예를 들어 주문 처리에는 다음 단계가 필요하다고 가정하겠습니다.
+
+```text
+주문 검증
+    │
+    ▼
+주문 금액 계산
+    │
+    ▼
+주문 상태 변경
+```
+
+반면 결제 처리에는 다음 단계가 필요하다고 가정하겠습니다.
+
+```text
+결제 정보 검증
+    │
+    ▼
+결제 승인 결과 반영
+    │
+    ▼
+결제 상태 변경
+```
+
+이 경우 ClassifierCompositeItemProcessor에서 각 비즈니스 유형에 맞는 CompositeItemProcessor를 선택하도록 구성할 수 있습니다.
+
+```mermaid
+flowchart TD
+    A["BusinessEvent"] --> B["ClassifierCompositeItemProcessor"]
+
+    B --> C{"EventType"}
+
+    C -->|"ORDER"| D["OrderCompositeItemProcessor"]
+    C -->|"PAYMENT"| E["PaymentCompositeItemProcessor"]
+
+    D --> F["주문 검증"]
+    F --> G["금액 계산"]
+    G --> H["주문 상태 변경"]
+
+    E --> I["결제 검증"]
+    I --> J["승인 결과 반영"]
+    J --> K["결제 상태 변경"]
+
+    H --> L["ItemWriter"]
+    K --> L
+```
+
+이러한 구조에서는 두 가지 패턴을 함께 활용합니다.
+
+첫 번째는 Routing입니다.
+
+데이터 유형에 따라 처리 파이프라인을 선택합니다.
+
+두 번째는 Chaining입니다.
+
+선택된 파이프라인 내부에서 여러 처리 단계를 순차적으로 실행합니다.
+
+복잡한 배치 시스템에서는 이러한 조합이 유용할 수 있습니다.
+
+---
+
+#### 11. 처리 유형별 모니터링 지표를 수집하자
+
+ClassifierCompositeItemProcessor는 서로 다른 Processor에 Item을 분배합니다.
+
+따라서 운영 환경에서는 어떤 Processor가 얼마나 많은 데이터를 처리했는지 확인하는 것이 좋습니다.
+
+예를 들어 다음과 같은 지표를 생각할 수 있습니다.
+
+| Processor | 처리 건수 | 실패 건수 |
+|---|---:|---:|
+| OrderItemProcessor | 10,000 | 5 |
+| PaymentItemProcessor | 8,000 | 2 |
+| RefundItemProcessor | 1,000 | 1 |
+
+이러한 지표는 특정 처리 유형에서 오류가 집중되는지 확인하는 데 도움이 됩니다.
+
+다만 Processor 내부에서 호출 횟수를 단순히 증가시키는 방식은 Retry와 재처리로 인해 실제 최종 처리 건수와 차이가 발생할 수 있습니다.
+
+따라서 정확한 처리 통계가 필요하다면 Step의 실행 결과와 처리 이력, 커밋 여부 등을 함께 고려해야 합니다.
+
+---
+
+#### 12. Classifier 자체도 테스트해야 한다
+
+ClassifierCompositeItemProcessor를 사용하는 경우에는 두 가지 수준으로 테스트하는 것이 좋습니다.
+
+첫 번째는 Classifier의 분류 규칙입니다.
+
+예를 들어 다음과 같습니다.
+
+```text
+ID = 1 → Processor 1
+
+ID = 2 → Processor 2
+
+ID = 3 → Processor 3
+```
+
+두 번째는 선택된 Processor가 실제로 올바른 처리를 수행하는지입니다.
+
+예를 들어 다음과 같습니다.
+
+```text
+Processor 1 → 주문 처리
+
+Processor 2 → 결제 처리
+
+Processor 3 → 환불 처리
+```
+
+이러한 테스트를 분리하면 오류가 Classifier의 라우팅 규칙에서 발생했는지, 실제 Processor의 비즈니스 로직에서 발생했는지 쉽게 구분할 수 있습니다.
+
+특히 새로운 처리 유형이 추가되면 분류 규칙을 검증하는 테스트도 함께 추가하는 것이 좋습니다.
+
+---
+
+### ClassifierCompositeItemProcessor와 ClassifierCompositeItemWriter의 차이
+
+Spring Batch는 ItemProcessor뿐 아니라 ItemWriter에도 Classifier를 활용하는 구현체를 제공합니다.
+
+대표적으로 `ClassifierCompositeItemWriter`가 있습니다.
+
+두 구현체는 조건에 따라 처리 대상을 선택한다는 공통점이 있습니다.
+
+하지만 선택하는 대상이 다릅니다.
+
+#### ClassifierCompositeItemProcessor
+
+ItemProcessor를 선택합니다.
+
+```text
+Item
+    │
+    ▼
+Classifier
+    │
+    ▼
+선택된 ItemProcessor
+    │
+    ▼
+ItemWriter
+```
+
+#### ClassifierCompositeItemWriter
+
+ItemWriter를 선택합니다.
+
+```text
+Item
+    │
+    ▼
+Classifier
+    │
+    ▼
+선택된 ItemWriter
+```
+
+두 구현체를 비교하면 다음과 같습니다.
+
+| 구분 | ClassifierCompositeItemProcessor | ClassifierCompositeItemWriter |
+|---|---|---|
+| 선택 대상 | ItemProcessor | ItemWriter |
+| 주요 목적 | 조건별 데이터 가공 | 조건별 데이터 저장 |
+| 실행 단계 | Processor | Writer |
+| 대표 활용 | 주문·결제·환불 로직 분기 | 데이터 유형별 저장소 분기 |
+| 분류 기준 | Item의 속성 | Item의 속성 |
+
+예를 들어 주문 데이터는 주문 Processor에서 가공하고, 결제 데이터는 결제 Processor에서 가공하는 경우 ClassifierCompositeItemProcessor를 사용할 수 있습니다.
+
+반면 특정 데이터는 데이터베이스에 저장하고, 다른 데이터는 파일에 기록해야 한다면 ClassifierCompositeItemWriter를 고려할 수 있습니다.
+
+---
+
+### Spring Batch 버전별 주요 차이
+
+Spring Batch 5.x와 6.x에서는 주요 클래스의 패키지가 다릅니다.
+
+| 항목 | Spring Batch 5.x | Spring Batch 6.x |
+|---|---|---|
+| ItemProcessor | `org.springframework.batch.item` | `org.springframework.batch.infrastructure.item` |
+| ClassifierCompositeItemProcessor | `org.springframework.batch.item.support` | `org.springframework.batch.infrastructure.item.support` |
+| ClassifierCompositeItemProcessorBuilder | `org.springframework.batch.item.support.builder` | `org.springframework.batch.infrastructure.item.support.builder` |
+| Classifier | `org.springframework.classify` | `org.springframework.classify` |
+| classifier() | 지원 | 지원 |
+| Map 기반 분류 | 직접 구현 가능 | 직접 구현 가능 |
+| Chunk 기반 처리 | 지원 | 지원 |
+
+Spring Batch 6.x에서는 다음 import를 사용합니다.
+
+```java
+import org.springframework.batch.infrastructure.item.ItemProcessor;
+
+import org.springframework.batch.infrastructure.item.support.ClassifierCompositeItemProcessor;
+
+import org.springframework.batch.infrastructure.item.support.builder.ClassifierCompositeItemProcessorBuilder;
+
+import org.springframework.classify.Classifier;
+```
+
+Spring Batch 5.x에서는 다음 import를 사용합니다.
+
+```java
+import org.springframework.batch.item.ItemProcessor;
+
+import org.springframework.batch.item.support.ClassifierCompositeItemProcessor;
+
+import org.springframework.batch.item.support.builder.ClassifierCompositeItemProcessorBuilder;
+
+import org.springframework.classify.Classifier;
+```
+
+Spring Batch 6.x에서는 Chunk 기반 Step을 다음과 같이 구성할 수 있습니다.
+
+```java
+return new StepBuilder(
+        "classifierStep",
+        jobRepository
+)
+        .<ProcessInfo, ProcessInfo>chunk(100)
+        .transactionManager(transactionManager)
+        .reader(reader)
+        .processor(classifierCompositeItemProcessor)
+        .writer(writer)
+        .build();
+```
+
+Spring Batch 6.0부터 기존의 `chunk(int, transactionManager)` 방식은 Deprecated 처리되었습니다.
+
+따라서 Spring Batch 6.x에서는 `chunk(int)`와 `transactionManager()`를 분리하여 설정하는 방식을 사용하는 것이 좋습니다.
+
+---
+
+### 전체 구조
+
+지금까지 살펴본 ClassifierCompositeItemProcessor의 전체 처리 구조를 정리하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Job"] --> B["Step"]
+
+    B --> C["ItemReader"]
+
+    C --> D["ProcessInfo 반환"]
+
+    D --> E["ClassifierCompositeItemProcessor"]
+
+    E --> F["Classifier.classify(item)"]
+
+    F --> G["ProcessInfo.id 확인"]
+
+    G --> H["processorMap.get(id)"]
+
+    H --> I{"선택된 Processor"}
+
+    I -->|"ID = 1"| J["CustomItemProcessor1"]
+    I -->|"ID = 2"| K["CustomItemProcessor2"]
+    I -->|"ID = 3"| L["CustomItemProcessor3"]
+
+    J --> M["process(item)"]
+    K --> M
+    L --> M
+
+    M --> N{"처리 결과"}
+
+    N -->|"정상 Item"| O["Chunk에 추가"]
+    N -->|"null"| P["Item 필터링"]
+
+    O --> Q["ItemWriter"]
+
+    P --> R["다음 Item 처리"]
+
+    Q --> S["최종 데이터 저장"]
+```
+
+각 구성 요소의 역할은 다음과 같습니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| ItemReader | 데이터를 하나씩 반환 |
+| ClassifierCompositeItemProcessor | 분류와 Processor 실행 연결 |
+| Classifier | 적절한 Processor 선택 |
+| classify() | 분류 로직 실행 |
+| ProcessInfo | 분류 대상 데이터 |
+| processorMap | ID와 Processor의 매핑 정보 |
+| CustomItemProcessor1 | 첫 번째 유형 처리 |
+| CustomItemProcessor2 | 두 번째 유형 처리 |
+| CustomItemProcessor3 | 세 번째 유형 처리 |
+| process() | 선택된 Processor의 데이터 가공 |
+| ItemWriter | 최종 처리 결과 저장 |
+
+전체 과정을 요약하면 다음과 같습니다.
+
+먼저 ItemReader가 데이터를 읽습니다.
+
+Spring Batch는 읽은 Item을 ClassifierCompositeItemProcessor에 전달합니다.
+
+ClassifierCompositeItemProcessor는 Classifier의 classify()를 호출합니다.
+
+Classifier는 Item의 분류 기준을 확인하고 적절한 ItemProcessor를 반환합니다.
+
+ClassifierCompositeItemProcessor는 반환된 ItemProcessor의 process()를 호출합니다.
+
+선택된 Processor는 실제 데이터 가공을 수행합니다.
+
+마지막으로 처리 결과가 Chunk에 추가되고 ItemWriter에 전달됩니다.
+
+---
+
+### 정리
+
+Spring Batch의 `ClassifierCompositeItemProcessor`는 입력 데이터의 조건에 따라 여러 ItemProcessor 중 하나를 선택하여 실행하는 구현체입니다.
+
+기존 CompositeItemProcessor가 여러 Processor를 순서대로 실행하는 Chaining 패턴을 사용한다면, ClassifierCompositeItemProcessor는 조건에 따라 하나의 Processor를 선택하는 Routing 패턴을 사용합니다.
+
+ClassifierCompositeItemProcessor에서 가장 중요한 구성 요소는 Classifier입니다.
+
+Classifier는 다음과 같은 인터페이스를 제공합니다.
+
+```java
+public interface Classifier<C, T> {
+
+    T classify(C classifiable);
+}
+```
+
+여기서 C는 분류 대상 데이터의 타입입니다.
+
+T는 분류 결과로 반환할 객체의 타입입니다.
+
+ClassifierCompositeItemProcessor에서는 일반적으로 ItemProcessor를 반환하도록 Classifier를 구성합니다.
+
+예를 들어 다음과 같이 설정할 수 있습니다.
+
+```text
+ProcessInfo(id=1)
+    │
+    ▼
+CustomItemProcessor1
+```
+
+```text
+ProcessInfo(id=2)
+    │
+    ▼
+CustomItemProcessor2
+```
+
+```text
+ProcessInfo(id=3)
+    │
+    ▼
+CustomItemProcessor3
+```
+
+이번 예제에서는 Map을 이용하여 ID와 Processor를 연결했습니다.
+
+Classifier는 ProcessInfo의 ID를 확인하고 processorMap에서 해당 Processor를 조회합니다.
+
+그리고 선택된 Processor를 반환합니다.
+
+ClassifierCompositeItemProcessor는 반환된 Processor의 process()를 실행합니다.
+
+이 과정에서 중요한 점은 **Classifier가 Item을 직접 가공하는 것이 아니라 Item을 처리할 Processor를 선택한다는 사실**입니다.
+
+또한 여러 Processor를 모두 실행하지 않고 선택된 Processor 하나를 실행합니다.
+
+따라서 데이터 유형에 따라 서로 다른 비즈니스 로직을 적용해야 하는 경우 유용합니다.
+
+실무에서는 주문·결제·환불 처리, 데이터 유형별 검증, 국가별 데이터 변환, 정산 유형별 처리 등 다양한 상황에서 활용할 수 있습니다.
+
+다만 안정적인 배치 시스템을 구현하려면 다음 사항을 함께 고려해야 합니다.
+
+Classifier의 분류 기준이 명확해야 합니다.
+
+지원하지 않는 분류값에 대한 정책을 정의해야 합니다.
+
+선택된 Processor의 입력과 출력 타입이 서로 호환되어야 합니다.
+
+Retry와 재시작 시 동일한 데이터가 다른 Processor로 분류되지 않도록 주의해야 합니다.
+
+또한 각 Processor가 상태를 공유하지 않도록 설계하고, 분류 규칙과 비즈니스 로직을 각각 테스트해야 합니다.
+
+복잡한 처리 구조에서는 CompositeItemProcessor와 ClassifierCompositeItemProcessor를 조합할 수도 있습니다.
+
+즉, ClassifierCompositeItemProcessor로 비즈니스 유형에 적합한 처리 파이프라인을 선택하고, 선택된 CompositeItemProcessor 내부에서 여러 데이터 가공 단계를 순차적으로 실행하도록 구성할 수 있습니다.
+
+결국 ClassifierCompositeItemProcessor를 사용하는 핵심 목적은 **조건별 비즈니스 로직을 분리하고, 입력 데이터에 맞는 처리 전략을 유연하게 선택하는 것**입니다.
+
+#### 한 줄 요약
+
+**ClassifierCompositeItemProcessor는 Classifier의 classify()를 이용하여 입력 데이터의 조건에 맞는 ItemProcessor를 선택하고 실행하는 Spring Batch의 Routing 기반 ItemProcessor로, 여러 처리 로직을 독립적으로 관리하면서 조건별 데이터 가공을 유연하게 구현할 수 있습니다.**
