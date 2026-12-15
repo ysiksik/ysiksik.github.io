@@ -5002,3 +5002,2765 @@ ChartMuseum을 실제 운영 환경에서 사용할 때는 HTTPS와 인증, Char
 #### 한 줄 요약
 
 > ChartMuseum은 Helm Chart의 업로드, 다운로드, 삭제 및 Repository Index 관리를 지원하는 서버이다. 로컬 바이너리 또는 Kubernetes Helm Chart로 설치할 수 있으며, `helm cm-push`나 HTTP API로 Chart를 업로드하고 `helm repo update`, `helm search repo`, `helm install`을 통해 Chart 검색부터 Kubernetes 배포까지 수행할 수 있다.
+
+## Github Pages를 이용한 Helm Repo 구축하기
+
+### GitHub Pages로 Helm Chart Repository 구축하기: GitHub Actions 기반 Chart 자동 배포
+
+Helm은 Kubernetes 애플리케이션을 배포하고 관리하기 위한 패키지 관리자이다.
+
+Helm을 이용하면 Deployment, Service, ConfigMap, Secret 등 다양한 Kubernetes 리소스를 Chart라는 패키지로 관리할 수 있다.
+
+앞서 Helm Chart를 직접 작성하면서 다음과 같은 구조를 만들었다.
+
+```text
+myapp/
+├── Chart.yaml
+├── values.yaml
+└── templates/
+    ├── pod.yaml
+    └── service.yaml
+```
+
+이렇게 작성한 Chart는 로컬 디렉터리에서 직접 설치할 수 있다.
+
+```bash
+helm install my-release ./myapp
+```
+
+하지만 여러 개발자와 CI/CD 시스템이 동일한 Chart를 사용해야 한다면 중앙에서 Chart를 관리하는 저장소가 필요하다.
+
+이를 위해 Helm은 Chart Repository를 지원한다.
+
+전통적인 Helm Chart Repository는 HTTP 또는 HTTPS를 통해 다음과 같은 파일을 제공한다.
+
+```text
+Helm Chart Repository
+├── index.yaml
+├── myapp-0.1.0.tgz
+├── myapp-0.2.0.tgz
+└── payment-service-1.0.0.tgz
+```
+
+`index.yaml`은 Repository에 등록된 Chart의 메타데이터를 관리한다.
+
+`.tgz` 파일은 실제 Helm Chart를 압축한 패키지이다.
+
+앞서 ChartMuseum을 이용하여 이러한 Repository를 직접 구축했다.
+
+ChartMuseum은 HTTP API를 통해 Chart 업로드와 삭제를 지원하고, Repository Index를 동적으로 관리한다.
+
+하지만 단순히 공개 Helm Chart를 배포하려는 목적이라면 별도의 ChartMuseum 서버를 운영하지 않고도 Repository를 구축할 수 있다.
+
+이때 활용할 수 있는 서비스가 **GitHub Pages**이다.
+
+GitHub Pages는 GitHub Repository에 저장된 파일을 웹사이트로 제공하는 서비스이다.
+
+따라서 GitHub Pages를 통해 `index.yaml`과 Chart 패키지를 제공하면 별도의 웹 서버 없이도 Helm Chart Repository를 구축할 수 있다.
+
+여기에 GitHub Actions를 결합하면 Chart의 검사, 패키징, Index 갱신 및 배포까지 자동화할 수 있다.
+
+---
+
+### GitHub Pages란?
+
+GitHub Pages는 GitHub Repository의 파일을 기반으로 정적 웹사이트를 제공하는 서비스이다.
+
+일반적으로 프로젝트 문서, 기술 블로그, 라이브러리 소개 사이트 등을 공개할 때 사용한다.
+
+하지만 GitHub Pages가 반드시 HTML 문서만 제공해야 하는 것은 아니다.
+
+웹 서버에서 접근 가능한 정적 파일을 제공할 수 있으므로 Helm Chart Repository를 구축하는 용도로도 활용할 수 있다.
+
+예를 들어 다음과 같은 파일을 GitHub Pages를 통해 제공한다고 가정하자.
+
+```text
+GitHub Pages
+├── index.html
+├── index.yaml
+├── myapp-0.1.0.tgz
+└── hello-world-0.1.0.tgz
+```
+
+각 파일의 역할은 다음과 같다.
+
+| 파일 | 역할 |
+|---|---|
+| `index.html` | Repository 소개 웹페이지 |
+| `index.yaml` | Helm Chart 목록과 버전 정보 |
+| `myapp-0.1.0.tgz` | MyApp Chart 패키지 |
+| `hello-world-0.1.0.tgz` | Hello World Chart 패키지 |
+
+사용자가 브라우저에서 Repository 주소에 접근하면 `index.html`을 확인할 수 있다.
+
+반면 Helm CLI는 해당 주소의 `index.yaml`을 요청하여 Chart 목록을 확인한다.
+
+즉 동일한 GitHub Pages 사이트가 일반 사용자에게는 웹페이지를 제공하고, Helm CLI에는 Chart Repository 역할을 수행할 수 있다.
+
+---
+
+### GitHub Pages로 Helm Repository를 구축하는 이유
+
+GitHub Pages를 사용하면 별도의 Repository 서버를 직접 설치하고 운영할 필요가 없다.
+
+예를 들어 ChartMuseum을 직접 운영한다면 다음 구성 요소를 관리해야 할 수 있다.
+
+- ChartMuseum 서버
+- Kubernetes Deployment 또는 별도 실행 프로세스
+- Chart 저장소
+- Service 및 Ingress
+- 서버 장애 대응
+- 저장소 백업
+- 접근 권한
+
+반면 GitHub Pages에서는 GitHub Repository와 GitHub Actions를 이용하여 Chart를 배포할 수 있다.
+
+두 방식을 비교하면 다음과 같다.
+
+| 구분 | ChartMuseum | GitHub Pages |
+|---|---|---|
+| 저장소 유형 | Helm Chart Repository 서버 | 정적 파일 호스팅 |
+| 서버 운영 | 필요 | 별도 서버 운영 불필요 |
+| Chart 업로드 | HTTP API | Git Push 및 GitHub Actions |
+| Index 관리 | ChartMuseum에서 동적 처리 | GitHub Actions로 생성 |
+| Chart 버전 관리 | ChartMuseum 저장소 | GitHub Release 또는 GitHub Pages |
+| 접근 방식 | HTTP/HTTPS | HTTPS |
+| 인증 | 서버에서 구성 | Repository 및 GitHub 권한에 따름 |
+| 적합한 환경 | 내부 또는 전용 Chart 저장소 | 공개 Chart Repository |
+
+GitHub Pages의 가장 큰 장점은 GitHub의 코드 관리 기능과 Chart 배포 자동화를 하나로 연결할 수 있다는 점이다.
+
+개발자는 GitHub Repository에 Chart를 추가한다.
+
+GitHub Actions는 변경된 Chart를 검사하고 패키징한다.
+
+이후 패키지와 Repository Index를 GitHub Pages에 게시한다.
+
+최종 사용자는 Helm CLI를 통해 Chart를 다운로드하고 설치한다.
+
+```mermaid
+flowchart TD
+    A["개발자"] --> B["GitHub Repository"]
+
+    B --> C["GitHub Actions"]
+
+    C --> D["Helm Lint"]
+    D --> E["Helm Package"]
+
+    E --> F["Repository Index 생성"]
+
+    F --> G["GitHub Pages"]
+
+    G --> H["Helm CLI"]
+
+    H --> I["Kubernetes Cluster"]
+```
+
+이러한 구조를 사용하면 Chart 개발부터 배포까지 일관된 과정을 구성할 수 있다.
+
+---
+
+### GitHub Pages 기반 Helm Repository의 전체 구조
+
+이번에는 다음과 같은 Repository를 생성한다고 가정하자.
+
+```text
+helm-chart-repo
+```
+
+GitHub 사용자 이름은 설명을 위해 `<GITHUB_USERNAME>`으로 표기한다.
+
+최종적으로 제공할 Repository 주소는 다음과 같은 형태이다.
+
+```text
+https://<GITHUB_USERNAME>.github.io/helm-chart-repo/
+```
+
+GitHub Pages의 프로젝트 사이트는 일반적으로 다음 URL 구조를 사용한다.
+
+```text
+https://<OWNER>.github.io/<REPOSITORY>/
+```
+
+이번에는 다음 두 브랜치를 활용한다.
+
+| 브랜치 | 역할 |
+|---|---|
+| `main` | Helm Chart 소스 코드와 GitHub Actions 관리 |
+| `gh-pages` | Helm Chart Repository의 배포 결과물 관리 |
+
+전체 구조는 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["GitHub Repository"] --> B["main Branch"]
+    A --> C["gh-pages Branch"]
+
+    B --> D["charts/"]
+    B --> E[".github/workflows/"]
+
+    D --> F["Chart.yaml / values.yaml / templates"]
+    E --> G["GitHub Actions"]
+
+    F --> G
+
+    G --> H["Chart 검사"]
+    H --> I["Chart 패키징"]
+    I --> J["index.yaml 생성"]
+
+    J --> C
+
+    C --> K["GitHub Pages 배포"]
+
+    K --> L["Helm Chart Repository"]
+
+    L --> M["helm repo add"]
+    M --> N["helm install"]
+```
+
+여기서 중요한 것은 `main`과 `gh-pages`가 서로 다른 목적을 가진다는 사실이다.
+
+`main`은 개발자가 관리하는 원본 Chart를 보관한다.
+
+`gh-pages`는 외부에 게시할 결과물을 보관한다.
+
+따라서 Chart의 소스 파일과 실제 배포 산출물을 분리할 수 있다.
+
+---
+
+### GitHub Repository 생성하기
+
+먼저 GitHub에서 새로운 Repository를 생성한다.
+
+Repository 이름은 다음과 같이 지정한다.
+
+```text
+helm-chart-repo
+```
+
+Repository는 공개 Chart를 제공할 예정이므로 Public으로 생성한다.
+
+그리고 README 파일을 함께 생성하도록 설정한다.
+
+초기 구조는 다음과 같다.
+
+```text
+helm-chart-repo/
+└── README.md
+```
+
+README를 추가하는 이유는 초기 `main` 브랜치를 생성하기 위해서이다.
+
+이후 로컬에서 Repository를 Clone하고 필요한 파일을 추가할 수 있다.
+
+공개 Repository를 사용할 경우 GitHub Pages의 정적 파일도 공개적으로 제공되므로 민감한 정보가 포함된 Chart나 인증 정보를 업로드해서는 안 된다.
+
+---
+
+### GitHub Repository Clone하기
+
+이제 로컬 환경에 Repository를 Clone한다.
+
+```bash
+git clone \
+  https://github.com/<GITHUB_USERNAME>/helm-chart-repo.git
+```
+
+실제로는 `<GITHUB_USERNAME>`을 자신의 GitHub 사용자 이름으로 변경해야 한다.
+
+Clone이 완료되면 디렉터리로 이동한다.
+
+```bash
+cd helm-chart-repo
+```
+
+현재 파일을 확인한다.
+
+```bash
+ls -la
+```
+
+초기에는 다음과 같은 구조를 확인할 수 있다.
+
+```text
+helm-chart-repo/
+├── .git/
+└── README.md
+```
+
+현재 브랜치도 확인한다.
+
+```bash
+git branch
+```
+
+출력 예시:
+
+```text
+* main
+```
+
+이제 Helm Chart 소스를 관리할 `main` 브랜치가 준비되었다.
+
+---
+
+### gh-pages 브랜치란?
+
+GitHub Pages에서는 특정 브랜치의 파일을 웹사이트 배포 대상으로 사용할 수 있다.
+
+일반적으로 `gh-pages`라는 이름의 브랜치를 많이 사용한다.
+
+다만 `gh-pages`라는 이름 자체가 반드시 필요한 것은 아니다.
+
+GitHub Pages 설정에서 지정한 브랜치를 배포 대상으로 사용할 수 있다.
+
+이번에는 Helm Chart의 원본과 배포 결과물을 분리하기 위해 `gh-pages` 브랜치를 사용한다.
+
+```text
+main
+├── README.md
+├── charts/
+└── .github/workflows/
+
+gh-pages
+├── index.html
+├── index.yaml
+└── Chart Packages
+```
+
+두 브랜치에는 서로 다른 종류의 파일이 존재한다.
+
+`main`에는 Chart를 작성하기 위한 YAML과 Template이 존재한다.
+
+`gh-pages`에는 Helm CLI가 다운로드할 수 있는 Chart 패키지와 Index가 존재한다.
+
+이 구조를 통해 소스 코드 관리와 배포 산출물 관리를 분리할 수 있다.
+
+---
+
+### Orphan 브랜치 생성하기
+
+일반적인 Git 브랜치는 기존 브랜치의 커밋을 기반으로 생성된다.
+
+예를 들어 다음 명령어를 실행한다면,
+
+```bash
+git switch -c test
+```
+
+현재 브랜치의 커밋 이력을 공유하는 새로운 브랜치가 생성된다.
+
+하지만 `gh-pages`에는 `main`의 파일이나 커밋 이력을 그대로 가져올 필요가 없다.
+
+이를 위해 **Orphan 브랜치**를 사용할 수 있다.
+
+Orphan 브랜치는 기존 브랜치의 커밋 이력과 연결되지 않는 새로운 시작점을 만드는 방식이다.
+
+먼저 작업 디렉터리에 커밋하지 않은 변경이 없는지 확인한다.
+
+```bash
+git status
+```
+
+변경 사항이 없는 상태라면 다음 명령어를 실행한다.
+
+```bash
+git switch --orphan gh-pages
+```
+
+이 명령어는 `gh-pages`라는 새로운 Orphan 브랜치로 전환한다.
+
+`git switch --orphan`은 기존 브랜치의 커밋 이력과 분리된 브랜치를 생성하며, Git이 추적하던 파일을 작업 디렉터리에서 제거한다.
+
+따라서 작업 중인 파일을 잃지 않도록 실행 전에 변경 사항을 커밋하거나 별도로 보관해야 한다.
+
+현재 브랜치를 확인한다.
+
+```bash
+git branch --show-current
+```
+
+출력 예시:
+
+```text
+gh-pages
+```
+
+이제 GitHub Pages에서 제공할 파일을 생성할 수 있다.
+
+---
+
+### index.html 생성하기
+
+`gh-pages` 브랜치에 간단한 HTML 파일을 작성한다.
+
+파일 이름은 다음과 같다.
+
+```text
+index.html
+```
+
+내용은 다음과 같이 작성한다.
+
+```html
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Helm Chart Repository</title>
+</head>
+
+<body>
+    <h1>Welcome to My Helm Chart Repository</h1>
+
+    <p>
+        This repository provides Helm charts
+        for Kubernetes applications.
+    </p>
+
+    <h2>Repository URL</h2>
+
+    <p>
+        https://&lt;GITHUB_USERNAME&gt;.github.io/helm-chart-repo/
+    </p>
+
+    <h2>Usage</h2>
+
+    <pre>
+helm repo add myrepo https://&lt;GITHUB_USERNAME&gt;.github.io/helm-chart-repo/
+helm repo update myrepo
+helm search repo myrepo
+    </pre>
+</body>
+</html>
+```
+
+이 HTML은 GitHub Pages에 접속했을 때 보여줄 안내 화면이다.
+
+Helm CLI에서 직접 사용하는 파일은 아니다.
+
+Helm은 Repository URL에 접근할 때 `index.yaml`을 사용한다.
+
+반면 일반 사용자는 브라우저를 통해 `index.html`을 확인할 수 있다.
+
+추가로 Jekyll 처리를 사용하지 않도록 다음 파일을 생성할 수 있다.
+
+```bash
+touch .nojekyll
+```
+
+이 파일은 GitHub Pages에서 Jekyll 기반 처리를 생략하는 데 사용된다.
+
+Helm Chart Repository는 일반적인 정적 파일 제공만 필요하므로 Jekyll을 사용하지 않아도 된다.
+
+현재 구조는 다음과 같다.
+
+```text
+gh-pages
+├── index.html
+└── .nojekyll
+```
+
+아직 `index.yaml`은 존재하지 않는다.
+
+이 파일은 이후 GitHub Actions에서 자동으로 생성할 것이다.
+
+---
+
+### gh-pages 브랜치를 원격 Repository에 Push하기
+
+이제 생성한 파일을 커밋한다.
+
+```bash
+git add index.html .nojekyll
+```
+
+```bash
+git commit -m "Initialize Helm Chart Pages"
+```
+
+원격 Repository에 Push한다.
+
+```bash
+git push -u origin gh-pages
+```
+
+이제 GitHub Repository에는 다음 두 브랜치가 존재한다.
+
+```text
+main
+gh-pages
+```
+
+GitHub에서 브랜치 목록을 확인하면 `gh-pages`가 추가된 것을 볼 수 있다.
+
+이때 중요한 점은 **브랜치가 존재한다는 사실과 GitHub Pages가 실제로 활성화되었다는 사실은 다르다**는 것이다.
+
+현재 GitHub Pages에서는 배포 소스를 명시적으로 설정할 수 있다.
+
+브랜치 배포 방식과 GitHub Actions 배포 방식이 있으며, 이번에는 이후 자동화까지 연결하기 위해 GitHub Actions 기반 배포 방식을 사용한다.
+
+---
+
+### GitHub Pages 활성화하기
+
+GitHub Repository에서 다음 설정으로 이동한다.
+
+**Settings → Pages → Build and deployment**
+
+GitHub Pages에서는 대표적으로 다음 두 가지 배포 방식을 제공한다.
+
+| 배포 방식 | 설명 |
+|---|---|
+| Deploy from a branch | 지정한 브랜치의 파일을 게시 |
+| GitHub Actions | Workflow에서 생성한 파일을 게시 |
+
+단순히 `gh-pages` 브랜치의 파일을 게시하려면 다음과 같이 설정할 수 있다.
+
+```text
+Source: Deploy from a branch
+Branch: gh-pages
+Folder: /(root)
+```
+
+하지만 이번에는 GitHub Actions가 Chart를 패키징하고 배포 파일을 생성하도록 구성할 예정이다.
+
+특히 GitHub Actions의 `GITHUB_TOKEN`으로 생성한 브랜치 커밋은 GitHub Pages의 새로운 빌드를 자동으로 발생시키지 않을 수 있다.
+
+따라서 이번 구성에서는 다음 방식을 사용한다.
+
+```text
+Source: GitHub Actions
+```
+
+이렇게 설정하면 Workflow가 생성한 배포 아티팩트를 GitHub Pages에 직접 게시하도록 구성할 수 있다.
+
+전체 흐름은 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["main Branch 변경"] --> B["GitHub Actions 실행"]
+
+    B --> C["Chart 패키징"]
+
+    C --> D["gh-pages 갱신"]
+
+    D --> E["Pages 배포 아티팩트 생성"]
+
+    E --> F["GitHub Pages 배포"]
+
+    F --> G["Public Helm Repository"]
+```
+
+이 방식은 브랜치 변경을 별도의 Pages 빌드 트리거로 기다리는 대신, 같은 Workflow 안에서 게시까지 명시적으로 처리한다.
+
+---
+
+### main 브랜치로 돌아가기
+
+이제 Chart 소스와 GitHub Actions를 작성해야 한다.
+
+따라서 다시 `main` 브랜치로 이동한다.
+
+```bash
+git switch main
+```
+
+현재 브랜치를 확인한다.
+
+```bash
+git branch --show-current
+```
+
+출력 예시:
+
+```text
+main
+```
+
+이제부터 작성하는 Chart와 Workflow는 `main` 브랜치에서 관리한다.
+
+---
+
+### Helm Chart 소스 디렉터리 생성하기
+
+먼저 Chart를 보관할 디렉터리를 생성한다.
+
+```bash
+mkdir -p charts
+```
+
+이 디렉터리에는 배포할 Helm Chart의 소스 파일을 보관한다.
+
+예를 들어 다음과 같은 구조를 만들 수 있다.
+
+```text
+helm-chart-repo/
+├── README.md
+└── charts/
+    ├── myapp/
+    ├── hello-world/
+    ├── payment-service/
+    └── notification-service/
+```
+
+각 Chart 디렉터리에는 다음과 같은 파일이 존재한다.
+
+```text
+myapp/
+├── Chart.yaml
+├── values.yaml
+└── templates/
+    ├── deployment.yaml
+    └── service.yaml
+```
+
+이번에는 앞서 작성했던 `myapp` Chart를 사용할 것이다.
+
+기존 Chart가 현재 Repository의 상위 디렉터리에 있다면 다음과 같이 복사할 수 있다.
+
+```bash
+cp -R ../myapp ./charts/myapp
+```
+
+실제 Chart의 위치에 따라 복사 경로는 변경해야 한다.
+
+새로운 Chart를 생성하려면 다음 명령어도 사용할 수 있다.
+
+```bash
+helm create charts/hello-world
+```
+
+이 명령어는 Helm에서 제공하는 기본 Chart 구조를 생성한다.
+
+```text
+charts/hello-world/
+├── Chart.yaml
+├── values.yaml
+├── templates/
+└── charts/
+```
+
+이렇게 생성한 Chart는 필요에 따라 Template과 Values를 수정하여 사용할 수 있다.
+
+---
+
+### Helm Chart의 버전 확인하기
+
+Chart를 GitHub Pages에 배포하려면 Chart Version을 명확하게 관리해야 한다.
+
+예를 들어 다음과 같은 `Chart.yaml`이 있다고 가정하자.
+
+```yaml
+apiVersion: v2
+
+name: myapp
+
+description: My Kubernetes application
+
+type: application
+
+version: 0.1.0
+
+appVersion: "1.0.0"
+```
+
+여기서 `version`은 Chart 패키지의 버전이다.
+
+```yaml
+version: 0.1.0
+```
+
+반면 `appVersion`은 해당 Chart가 배포하는 애플리케이션의 버전 정보를 나타낸다.
+
+```yaml
+appVersion: "1.0.0"
+```
+
+두 값은 서로 다른 개념이다.
+
+Chart를 패키징하면 다음과 같은 파일이 생성된다.
+
+```text
+myapp-0.1.0.tgz
+```
+
+Chart Version을 `0.2.0`으로 변경하면 다음 패키지를 생성할 수 있다.
+
+```text
+myapp-0.2.0.tgz
+```
+
+이처럼 Chart Version은 배포 산출물을 식별하는 데 사용된다.
+
+GitHub Actions에서 Chart를 자동 배포할 때도 이 버전 정보가 중요하다.
+
+---
+
+### GitHub Actions란?
+
+GitHub Actions는 GitHub Repository에서 발생하는 이벤트를 기반으로 자동화 작업을 수행하는 기능이다.
+
+대표적으로 다음과 같은 이벤트를 사용할 수 있다.
+
+- 브랜치에 새로운 커밋이 Push된 경우
+- Pull Request가 생성된 경우
+- Pull Request가 Merge된 경우
+- Git Tag가 생성된 경우
+- 사용자가 Workflow를 직접 실행한 경우
+
+이번에는 `main` 브랜치에 새로운 Chart가 추가되거나 변경되었을 때 자동으로 배포 작업을 수행하도록 구성한다.
+
+예를 들어 다음과 같은 흐름이다.
+
+```text
+개발자가 Chart 변경
+        ↓
+Pull Request 생성
+        ↓
+코드 검토
+        ↓
+main 브랜치 Merge
+        ↓
+GitHub Actions 실행
+        ↓
+Helm Chart 검사
+        ↓
+Helm Chart 패키징
+        ↓
+Repository Index 갱신
+        ↓
+GitHub Pages 게시
+```
+
+이러한 구조에서는 개발자가 직접 Chart를 압축하거나 Index를 생성할 필요가 없다.
+
+GitHub Actions가 정해진 Workflow에 따라 해당 작업을 수행한다.
+
+---
+
+### Helm Chart Publisher Action
+
+Helm Chart를 GitHub Pages에 게시하기 위해 기존에 사용되던 대표적인 프로젝트 중 하나가 Helm Publisher이다.
+
+해당 Action은 `stefanprodan/helm-gh-pages` 프로젝트로 제공되었다.
+
+이 Action은 다음과 같은 기능을 수행한다.
+
+1. Chart 디렉터리에서 Chart를 검색한다.
+2. Chart를 검사한다.
+3. Chart를 패키징한다.
+4. `gh-pages` 브랜치에 Chart 패키지를 게시한다.
+5. `index.yaml`을 생성하거나 갱신한다.
+
+개념적으로 다음과 같은 Workflow에서 사용할 수 있다.
+
+```yaml
+- name: Publish Helm Charts
+  uses: stefanprodan/helm-gh-pages@v1.7.0
+  with:
+    token: ${{ secrets.GITHUB_TOKEN }}
+    charts_dir: charts
+    branch: gh-pages
+```
+
+이러한 방식은 Chart를 GitHub Pages에 직접 게시한다는 점에서 이해하기 쉽다.
+
+다만 기존 GitHub Actions와 플러그인은 시간이 지나면서 유지보수 상태나 호환성이 변경될 수 있다.
+
+현재는 Helm 프로젝트에서 제공하는 **Chart Releaser Action**을 사용하는 방법도 지원된다.
+
+이번에는 Chart 검사와 패키징, GitHub Release 및 Pages 배포를 함께 관리할 수 있도록 Chart Releaser Action을 사용한다.
+
+---
+
+### Chart Releaser Action이란?
+
+Chart Releaser Action은 Helm 프로젝트에서 제공하는 GitHub Action이다.
+
+GitHub Repository에 저장된 Helm Chart를 확인하고, Chart 패키지와 Release를 생성하며, GitHub Pages에서 사용할 `index.yaml`을 갱신한다.
+
+대표적인 프로젝트는 다음과 같다.
+
+```text
+helm/chart-releaser-action
+```
+
+Chart Releaser Action을 사용하면 다음 작업을 자동화할 수 있다.
+
+```mermaid
+flowchart TD
+    A["main Branch 변경"] --> B["Chart Releaser Action"]
+
+    B --> C["변경된 Chart 확인"]
+
+    C --> D["Chart 패키징"]
+
+    D --> E["GitHub Release 생성"]
+
+    E --> F["Chart 패키지 게시"]
+
+    F --> G["index.yaml 생성 및 갱신"]
+
+    G --> H["gh-pages Branch"]
+```
+
+일반적으로 Chart Releaser Action은 GitHub Release에 Chart 패키지를 저장하고, `gh-pages` 브랜치에 `index.yaml`을 생성한다.
+
+이때 Index에는 GitHub Release에서 Chart 패키지를 다운로드할 수 있는 URL이 포함된다.
+
+또한 `packages_with_index` 옵션을 사용하면 Chart 패키지도 `gh-pages` 브랜치에 함께 저장할 수 있다.
+
+이번에는 Chart 패키지와 Index가 동일한 배포 브랜치에 존재하도록 다음 설정을 사용할 것이다.
+
+```yaml
+packages_with_index: true
+```
+
+이렇게 하면 전통적인 Helm Chart Repository 구조를 직접 확인하기도 쉽다.
+
+---
+
+### GitHub Actions Workflow 디렉터리 생성하기
+
+GitHub Actions Workflow는 다음 디렉터리에서 관리한다.
+
+```text
+.github/workflows/
+```
+
+먼저 디렉터리를 생성한다.
+
+```bash
+mkdir -p .github/workflows
+```
+
+그다음 다음 파일을 작성한다.
+
+```text
+.github/workflows/publish.yaml
+```
+
+현재 Repository 구조는 다음과 같다.
+
+```text
+helm-chart-repo/
+├── README.md
+│
+├── charts/
+│   └── myapp/
+│       ├── Chart.yaml
+│       ├── values.yaml
+│       └── templates/
+│           ├── pod.yaml
+│           └── service.yaml
+│
+└── .github/
+    └── workflows/
+        └── publish.yaml
+```
+
+이제 Chart가 변경되었을 때 실행할 Workflow를 작성한다.
+
+---
+
+### GitHub Actions Workflow 전체 코드
+
+이번에는 다음 기능을 포함한 Workflow를 작성한다.
+
+- `main` 브랜치 변경 감지
+- Chart 검사
+- Chart 패키징 및 게시
+- `gh-pages` 브랜치 갱신
+- GitHub Pages 배포 아티팩트 생성
+- GitHub Pages 배포
+
+**.github/workflows/publish.yaml**
+
+```yaml
+name: Publish Helm Charts
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "charts/**"
+      - ".github/workflows/publish.yaml"
+
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: helm-chart-pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish Helm Repository
+
+    runs-on: ubuntu-latest
+
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.19.0
+
+      - name: Validate Helm Charts
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          shopt -s nullglob
+
+          charts=(charts/*/)
+
+          if (( ${#charts[@]} == 0 )); then
+            echo "No Helm charts found."
+            exit 1
+          fi
+
+          for chart in "${charts[@]}"; do
+            echo "Linting $chart"
+            helm lint "$chart"
+          done
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Publish Helm Charts
+        uses: helm/chart-releaser-action@v1.7.0
+        with:
+          charts_dir: charts
+          pages_branch: gh-pages
+          packages_with_index: true
+        env:
+          CR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Checkout Published Charts
+        uses: actions/checkout@v7
+        with:
+          ref: gh-pages
+          path: pages-site
+
+      - name: Verify Published Files
+        run: |
+          test -f pages-site/index.html
+          test -f pages-site/index.yaml
+
+          ls -lh pages-site/
+
+      - name: Upload GitHub Pages Artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: ./pages-site
+
+      - name: Deploy GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v5
+```
+
+위 Workflow는 `main`의 Chart 변경을 기준으로 Chart를 배포하고, 생성된 `gh-pages` 파일을 GitHub Pages에 직접 게시하도록 구성한 예시이다.
+
+이번 구성에서는 GitHub Pages의 Source가 **GitHub Actions**로 설정되어 있어야 한다.
+
+`gh-pages`는 게시 파일을 보관하는 브랜치이고, 실제 사이트 배포는 `actions/deploy-pages`가 수행한다.
+
+이제 각 설정이 어떤 의미를 갖는지 살펴보자.
+
+---
+
+### Workflow의 실행 조건: on
+
+가장 먼저 다음 부분을 살펴보자.
+
+```yaml
+on:
+  push:
+    branches:
+      - main
+
+    paths:
+      - "charts/**"
+      - ".github/workflows/publish.yaml"
+
+  workflow_dispatch:
+```
+
+이 설정은 Workflow의 실행 조건을 정의한다.
+
+`push`는 Git Push 이벤트가 발생했을 때 실행한다는 의미이다.
+
+```yaml
+push:
+  branches:
+    - main
+```
+
+따라서 `main` 브랜치에 변경 사항이 Push되면 Workflow가 실행될 수 있다.
+
+하지만 이번에는 `paths` 옵션도 설정했다.
+
+```yaml
+paths:
+  - "charts/**"
+  - ".github/workflows/publish.yaml"
+```
+
+이는 다음 파일들이 변경되었을 때 Workflow를 실행하도록 제한한다.
+
+- `charts/` 아래의 Chart 파일
+- 배포 Workflow 자체
+
+예를 들어 README만 변경했다면 불필요한 Chart 배포를 피할 수 있다.
+
+반면 `charts/myapp/Chart.yaml`을 수정했다면 Workflow가 실행될 수 있다.
+
+`workflow_dispatch`는 사용자가 GitHub Actions 화면에서 Workflow를 직접 실행할 수 있도록 하는 설정이다.
+
+```yaml
+workflow_dispatch:
+```
+
+이 기능은 배포 과정을 다시 확인하거나 수동으로 실행해야 하는 상황에서 유용하다.
+
+다만 Workflow를 재실행했다고 해서 동일한 Chart Version이 반드시 다시 게시되는 것은 아니다.
+
+Chart Releaser Action은 Chart 변경과 버전 정보를 기준으로 게시 대상을 판단하기 때문이다.
+
+---
+
+### permissions 설정
+
+다음 설정은 GitHub Actions가 사용할 권한을 정의한다.
+
+```yaml
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+```
+
+각 권한의 의미는 다음과 같다.
+
+| 권한 | 역할 |
+|---|---|
+| `contents: write` | GitHub Release 및 브랜치 갱신 |
+| `pages: write` | GitHub Pages 게시 |
+| `id-token: write` | GitHub Pages 배포 인증을 위한 OIDC 토큰 사용 |
+
+Chart Releaser Action은 Chart 패키지를 게시하고 `gh-pages` 브랜치를 갱신해야 한다.
+
+따라서 Repository에 쓰기 권한이 필요하다.
+
+또한 GitHub Pages에 아티팩트를 배포하려면 Pages 관련 권한이 필요하다.
+
+여기서 사용하는 토큰은 다음과 같다.
+
+```yaml
+CR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+`GITHUB_TOKEN`은 GitHub Actions가 실행될 때 제공되는 자동 생성 토큰이다.
+
+따라서 이 예제에서는 별도의 Personal Access Token을 직접 생성할 필요가 없다.
+
+다만 조직의 보안 정책이나 Repository 설정에 따라 Workflow의 쓰기 권한이 제한될 수 있다.
+
+이러한 경우 GitHub Actions의 권한 설정을 확인해야 한다.
+
+---
+
+### GitHub Repository Checkout
+
+다음 단계는 Repository의 파일을 가져오는 작업이다.
+
+```yaml
+- name: Checkout Repository
+  uses: actions/checkout@v7
+  with:
+    fetch-depth: 0
+    persist-credentials: true
+```
+
+`actions/checkout`은 GitHub Actions 실행 환경에 Repository를 Checkout하는 Action이다.
+
+이를 통해 Workflow에서 다음 파일에 접근할 수 있다.
+
+```text
+charts/myapp/Chart.yaml
+charts/myapp/values.yaml
+charts/myapp/templates/
+```
+
+여기서 중요한 설정은 다음과 같다.
+
+```yaml
+fetch-depth: 0
+```
+
+기본 Checkout은 필요한 일부 커밋 이력만 가져올 수 있다.
+
+반면 `fetch-depth: 0`은 전체 Git 이력을 가져오도록 설정한다.
+
+Chart Releaser는 Git 이력과 Tag 정보를 이용하여 Chart 변경 여부를 판단할 수 있으므로 전체 이력을 가져오는 구성이 적절하다.
+
+다음 옵션도 중요하다.
+
+```yaml
+persist-credentials: true
+```
+
+이는 이후 Git 작업에서 인증 정보를 사용할 수 있도록 하는 설정이다.
+
+Chart Releaser가 `gh-pages` 브랜치에 변경 사항을 게시하려면 적절한 Git 인증이 필요하다.
+
+---
+
+### Helm 설치
+
+다음 단계에서는 Helm CLI를 설치한다.
+
+```yaml
+- name: Install Helm
+  uses: azure/setup-helm@v5
+  with:
+    version: v3.19.0
+```
+
+`azure/setup-helm`은 GitHub Actions 실행 환경에 Helm CLI를 설치하는 Action이다.
+
+여기서는 Helm 3 버전의 기본 Chart 작업을 재현하도록 명시적으로 버전을 지정했다.
+
+Helm 버전을 명시하지 않으면 Action의 기본 설정에 따라 설치 버전이 변경될 수 있다.
+
+이러한 변화는 CI/CD에서 예상하지 못한 호환성 문제를 발생시킬 수 있다.
+
+따라서 운영 환경에서는 검증된 Helm 버전을 지정하는 것이 좋다.
+
+특히 Helm의 Major Version이 변경되면 CLI나 플러그인의 동작에 차이가 발생할 수 있으므로 버전 고정은 배포 재현성에 도움이 된다.
+
+---
+
+### Helm Chart 검증하기
+
+다음 단계에서는 Chart를 검사한다.
+
+```yaml
+- name: Validate Helm Charts
+  shell: bash
+  run: |
+    set -euo pipefail
+
+    shopt -s nullglob
+
+    charts=(charts/*/)
+
+    if (( ${#charts[@]} == 0 )); then
+      echo "No Helm charts found."
+      exit 1
+    fi
+
+    for chart in "${charts[@]}"; do
+      echo "Linting $chart"
+      helm lint "$chart"
+    done
+```
+
+이 코드는 `charts/` 디렉터리 안에 있는 Chart를 순회하며 `helm lint`를 실행한다.
+
+예를 들어 다음과 같은 구조가 있다고 가정하자.
+
+```text
+charts/
+├── myapp/
+├── hello-world/
+└── payment-service/
+```
+
+Workflow는 각 Chart에 대해 다음과 같은 검사를 수행한다.
+
+```bash
+helm lint charts/myapp
+```
+
+```bash
+helm lint charts/hello-world
+```
+
+```bash
+helm lint charts/payment-service
+```
+
+Chart 중 하나라도 Lint에 실패하면 해당 작업이 실패하도록 구성했다.
+
+여기서 다음 명령어의 의미를 살펴보자.
+
+```bash
+set -euo pipefail
+```
+
+이 명령어는 Shell Script의 오류를 보다 엄격하게 처리하기 위한 설정이다.
+
+| 옵션 | 의미 |
+|---|---|
+| `-e` | 명령어 실패 시 스크립트 종료 |
+| `-u` | 정의되지 않은 변수 사용 시 오류 처리 |
+| `-o pipefail` | Pipeline에서 발생한 오류를 실패로 처리 |
+
+이러한 설정은 CI/CD에서 오류가 발생했는데도 다음 단계가 진행되는 상황을 줄이는 데 도움이 된다.
+
+단, 의존성 Chart를 사용하는 경우에는 Lint 전에 `helm dependency build`를 수행하여 필요한 의존성 패키지를 준비해야 할 수 있다.
+
+또한 `helm lint`는 Chart의 기본 구조와 Template을 검증하는 도구이다.
+
+실제 Kubernetes에서 Pod가 정상적으로 실행되는지까지 검증하는 기능은 아니다.
+
+---
+
+### Chart Releaser Action 실행하기
+
+다음 단계가 이번 Workflow의 핵심이다.
+
+```yaml
+- name: Publish Helm Charts
+  uses: helm/chart-releaser-action@v1.7.0
+  with:
+    charts_dir: charts
+    pages_branch: gh-pages
+    packages_with_index: true
+  env:
+    CR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+각 설정의 의미는 다음과 같다.
+
+| 설정 | 의미 |
+|---|---|
+| `uses` | 실행할 Chart Releaser Action |
+| `charts_dir` | Chart 소스가 저장된 디렉터리 |
+| `pages_branch` | Repository Index를 게시할 브랜치 |
+| `packages_with_index` | Chart 패키지를 Index와 같은 브랜치에 저장 |
+| `CR_TOKEN` | GitHub API 및 Repository 작업에 사용하는 토큰 |
+
+이번에는 다음 설정을 사용했다.
+
+```yaml
+charts_dir: charts
+```
+
+따라서 Action은 `charts/` 디렉터리의 Chart를 확인한다.
+
+다음 설정은 게시 브랜치를 지정한다.
+
+```yaml
+pages_branch: gh-pages
+```
+
+즉 Chart Repository 배포 결과물을 `gh-pages` 브랜치에 저장한다.
+
+마지막으로 다음 옵션을 사용했다.
+
+```yaml
+packages_with_index: true
+```
+
+이 설정을 활성화하면 `index.yaml`뿐 아니라 Chart 패키지도 게시 브랜치에 저장하도록 구성할 수 있다.
+
+따라서 다음과 같은 구조를 만들 수 있다.
+
+```text
+gh-pages/
+├── index.html
+├── .nojekyll
+├── index.yaml
+├── myapp-0.1.0.tgz
+└── hello-world-0.1.0.tgz
+```
+
+기본 설정에서는 Chart 패키지가 GitHub Release의 Asset으로 제공될 수 있다.
+
+그러나 이번에는 Chart 패키지와 Index의 관계를 명확하게 확인하기 위해 `gh-pages`에 패키지도 저장하도록 설정했다.
+
+---
+
+### GitHub Release와 gh-pages의 차이
+
+Chart Releaser Action을 사용할 때는 GitHub Release와 GitHub Pages의 역할을 구분해야 한다.
+
+GitHub Release는 소프트웨어의 특정 버전과 배포 파일을 관리하는 기능이다.
+
+GitHub Pages는 정적 파일을 웹사이트로 제공하는 기능이다.
+
+Chart Releaser Action은 일반적으로 다음과 같은 구조를 사용할 수 있다.
+
+```text
+GitHub Repository
+│
+├── main
+│   └── Helm Chart Source
+│
+├── GitHub Releases
+│   ├── myapp-0.1.0.tgz
+│   └── hello-world-0.1.0.tgz
+│
+└── gh-pages
+    └── index.yaml
+```
+
+이때 `index.yaml`에는 GitHub Release Asset의 다운로드 URL이 들어갈 수 있다.
+
+반면 `packages_with_index: true`를 사용하면 Chart 패키지를 `gh-pages`에도 게시할 수 있다.
+
+```text
+GitHub Repository
+│
+├── main
+│   └── Helm Chart Source
+│
+├── GitHub Releases
+│   └── Release Assets
+│
+└── gh-pages
+    ├── index.yaml
+    ├── myapp-0.1.0.tgz
+    └── hello-world-0.1.0.tgz
+```
+
+두 구성 모두 Helm Chart Repository로 사용할 수 있다.
+
+중요한 것은 `index.yaml`에 기록된 URL에서 실제 Chart 패키지를 다운로드할 수 있어야 한다는 점이다.
+
+---
+
+### GitHub Pages 배포 단계
+
+Chart Releaser Action이 `gh-pages` 브랜치를 갱신했다면 실제 GitHub Pages에 게시해야 한다.
+
+이번 Workflow에서는 다음 과정을 수행한다.
+
+```yaml
+- name: Checkout Published Charts
+  uses: actions/checkout@v7
+  with:
+    ref: gh-pages
+    path: pages-site
+```
+
+이 단계는 `gh-pages` 브랜치의 파일을 가져온다.
+
+로컬 Workflow 작업 디렉터리에서는 다음과 같은 구조로 사용할 수 있다.
+
+```text
+pages-site/
+├── index.html
+├── index.yaml
+├── .nojekyll
+└── myapp-0.1.0.tgz
+```
+
+다음으로 게시 파일이 존재하는지 확인한다.
+
+```yaml
+- name: Verify Published Files
+  run: |
+    test -f pages-site/index.html
+    test -f pages-site/index.yaml
+
+    ls -lh pages-site/
+```
+
+`test -f`는 해당 파일이 존재하는지 확인한다.
+
+파일이 없다면 명령어가 실패한다.
+
+따라서 Repository Index가 생성되지 않은 상태에서 잘못된 사이트를 게시하는 상황을 방지할 수 있다.
+
+이제 GitHub Pages 배포용 아티팩트를 생성한다.
+
+```yaml
+- name: Upload GitHub Pages Artifact
+  uses: actions/upload-pages-artifact@v5
+  with:
+    path: ./pages-site
+```
+
+마지막으로 GitHub Pages에 게시한다.
+
+```yaml
+- name: Deploy GitHub Pages
+  id: deploy
+  uses: actions/deploy-pages@v5
+```
+
+이 과정이 완료되면 GitHub Pages에서 `gh-pages`의 정적 파일을 제공할 수 있다.
+
+즉 다음 두 작업이 구분된다.
+
+1. Chart Releaser가 Chart 패키지와 `index.yaml`을 만든다.
+2. GitHub Pages 배포 Action이 해당 파일을 웹사이트에 게시한다.
+
+이렇게 구성하면 `GITHUB_TOKEN`으로 생성된 브랜치 커밋이 별도의 Pages 빌드를 자동으로 발생시키는지에 의존하지 않아도 된다.
+
+---
+
+### GitHub Actions Workflow 등록하기
+
+이제 작성한 Workflow를 GitHub Repository에 추가한다.
+
+현재 디렉터리 구조를 확인한다.
+
+```bash
+tree -a -L 4
+```
+
+`tree` 명령어가 설치되어 있다면 다음과 같은 구조를 확인할 수 있다.
+
+```text
+helm-chart-repo/
+├── .github/
+│   └── workflows/
+│       └── publish.yaml
+│
+├── charts/
+│   └── myapp/
+│       ├── Chart.yaml
+│       ├── values.yaml
+│       └── templates/
+│
+└── README.md
+```
+
+이제 변경 사항을 Git에 추가한다.
+
+```bash
+git add .github/workflows/publish.yaml
+```
+
+Chart 파일도 함께 추가할 수 있다.
+
+```bash
+git add charts/
+```
+
+커밋한다.
+
+```bash
+git commit -m "Configure Helm chart publishing"
+```
+
+원격 Repository에 Push한다.
+
+```bash
+git push origin main
+```
+
+이제 GitHub Actions에서 Workflow가 실행될 수 있다.
+
+이번 Workflow는 `main` 브랜치의 `charts/` 또는 Workflow 파일 변경을 감지하도록 구성했다.
+
+따라서 처음 Workflow를 등록할 때도 실행 조건에 부합한다.
+
+---
+
+### GitHub Actions 실행 결과 확인하기
+
+GitHub Repository의 Actions 메뉴에서 다음 Workflow를 확인할 수 있다.
+
+```text
+Publish Helm Charts
+```
+
+Workflow를 선택하면 각 단계의 실행 상태가 표시된다.
+
+예를 들어 다음과 같은 순서로 진행된다.
+
+```text
+Checkout Repository
+        ↓
+Install Helm
+        ↓
+Validate Helm Charts
+        ↓
+Configure Git
+        ↓
+Publish Helm Charts
+        ↓
+Checkout Published Charts
+        ↓
+Verify Published Files
+        ↓
+Upload GitHub Pages Artifact
+        ↓
+Deploy GitHub Pages
+```
+
+각 단계가 정상적으로 완료되었는지 확인한다.
+
+특히 다음 세 단계는 중요하다.
+
+**첫 번째는 Chart 검증이다.**
+
+```text
+Validate Helm Charts
+```
+
+이 단계에서는 Chart의 Lint 결과를 확인한다.
+
+**두 번째는 Chart 게시이다.**
+
+```text
+Publish Helm Charts
+```
+
+이 단계에서는 Chart 패키징과 Repository Index 생성, GitHub Release 등의 작업을 확인한다.
+
+**세 번째는 GitHub Pages 배포이다.**
+
+```text
+Deploy GitHub Pages
+```
+
+이 단계에서는 실제 정적 파일이 GitHub Pages에 게시되었는지 확인한다.
+
+각 단계에서 오류가 발생한다면 해당 Step의 로그를 확인하여 원인을 분석할 수 있다.
+
+---
+
+### gh-pages 브랜치의 배포 결과 확인하기
+
+Workflow가 정상적으로 완료되었다면 GitHub Repository에서 `gh-pages` 브랜치를 확인한다.
+
+다음과 같은 파일이 추가되었을 수 있다.
+
+```text
+gh-pages/
+├── index.html
+├── .nojekyll
+├── index.yaml
+└── myapp-0.1.0.tgz
+```
+
+여기서 `myapp-0.1.0.tgz`는 Chart Releaser가 패키징한 Chart이다.
+
+`index.yaml`은 Chart Repository의 메타데이터 파일이다.
+
+이제 Index를 열어보자.
+
+```yaml
+apiVersion: v1
+
+entries:
+  myapp:
+    - apiVersion: v2
+      name: myapp
+      version: 0.1.0
+
+      digest: "<SHA256_DIGEST>"
+
+      urls:
+        - myapp-0.1.0.tgz
+```
+
+위 코드는 Index 구조를 설명하기 위한 예시이다.
+
+실제 생성된 파일에는 Chart의 메타데이터와 생성 시각, Digest 등의 정보가 포함된다.
+
+`packages_with_index: true`를 사용했으므로 동일한 Pages 경로에 존재하는 Chart 패키지를 상대 경로로 참조할 수 있다.
+
+따라서 Repository URL이 다음과 같다면,
+
+```text
+https://<GITHUB_USERNAME>.github.io/helm-chart-repo/
+```
+
+Chart 패키지는 다음과 같은 주소에서 다운로드할 수 있다.
+
+```text
+https://<GITHUB_USERNAME>.github.io/helm-chart-repo/myapp-0.1.0.tgz
+```
+
+이 구조는 일반적인 HTTP 기반 Helm Chart Repository와 동일하다.
+
+---
+
+### GitHub Pages의 Repository Index 확인하기
+
+이제 실제 공개된 GitHub Pages 사이트에 접근해보자.
+
+먼저 브라우저에서 다음 주소를 확인한다.
+
+```text
+https://<GITHUB_USERNAME>.github.io/helm-chart-repo/
+```
+
+정상적으로 게시되었다면 앞서 작성한 `index.html`이 표시된다.
+
+```text
+Welcome to My Helm Chart Repository
+```
+
+하지만 Helm CLI가 사용하는 파일은 `index.html`이 아니다.
+
+Helm CLI는 `index.yaml`을 요청한다.
+
+따라서 다음 주소도 확인해야 한다.
+
+```text
+https://<GITHUB_USERNAME>.github.io/helm-chart-repo/index.yaml
+```
+
+HTTP 요청으로 확인하려면 다음 명령어를 사용한다.
+
+```bash
+curl -fsS \
+  https://<GITHUB_USERNAME>.github.io/helm-chart-repo/index.yaml
+```
+
+정상적으로 응답한다면 Repository에 등록된 Chart 정보를 확인할 수 있다.
+
+Chart 패키지 다운로드도 확인한다.
+
+```bash
+curl -I \
+  https://<GITHUB_USERNAME>.github.io/helm-chart-repo/myapp-0.1.0.tgz
+```
+
+파일이 정상적으로 제공되고 있다면 HTTP 200 응답을 확인할 수 있다.
+
+여기서 중요한 것은 **`index.yaml`이 정상적으로 게시되었더라도 Chart 패키지의 다운로드 URL이 올바르지 않으면 Helm 설치가 실패할 수 있다**는 사실이다.
+
+따라서 Index와 Chart 패키지를 모두 확인해야 한다.
+
+---
+
+### GitHub Pages Repository를 Helm CLI에 등록하기
+
+이제 공개된 GitHub Pages를 Helm Chart Repository로 등록한다.
+
+다음 명령어를 사용한다.
+
+```bash
+helm repo add myrepo \
+  https://<GITHUB_USERNAME>.github.io/helm-chart-repo/
+```
+
+`myrepo`는 로컬 Helm CLI에서 사용할 Repository 별칭이다.
+
+Repository 등록에 성공했다면 다음 명령어로 확인한다.
+
+```bash
+helm repo list
+```
+
+출력 예시:
+
+```text
+NAME     URL
+myrepo   https://<GITHUB_USERNAME>.github.io/helm-chart-repo/
+```
+
+여기서 중요한 점이 있다.
+
+`helm repo add`는 Kubernetes에 Helm Chart를 설치하지 않는다.
+
+단순히 Chart Repository를 Helm CLI에 등록하는 작업이다.
+
+등록 이후에는 해당 Repository에 존재하는 Chart를 검색할 수 있다.
+
+---
+
+### Helm Repository Index 갱신하기
+
+다음 명령어를 실행한다.
+
+```bash
+helm repo update myrepo
+```
+
+이 명령어는 GitHub Pages에서 최신 `index.yaml`을 다운로드하여 로컬 Repository Cache를 갱신한다.
+
+```mermaid
+sequenceDiagram
+    participant User as 사용자
+    participant Helm as Helm CLI
+    participant Pages as GitHub Pages
+
+    User->>Helm: helm repo update myrepo
+
+    Helm->>Pages: GET /helm-chart-repo/index.yaml
+
+    Pages-->>Helm: 최신 index.yaml
+
+    Helm->>Helm: 로컬 Repository Cache 갱신
+
+    Helm-->>User: Update Complete
+```
+
+이 과정에서 모든 Chart 패키지가 다운로드되는 것은 아니다.
+
+Repository 검색에 필요한 메타데이터를 갱신하는 작업이다.
+
+따라서 새로운 Chart를 GitHub Pages에 게시한 이후 Helm CLI에서 검색되지 않는다면 먼저 `helm repo update`를 확인해야 한다.
+
+---
+
+### Helm Repository에서 Chart 검색하기
+
+이제 등록된 Repository의 Chart 목록을 검색해보자.
+
+```bash
+helm search repo myrepo
+```
+
+출력 예시:
+
+```text
+NAME          CHART VERSION   APP VERSION   DESCRIPTION
+myrepo/myapp  0.1.0           1.0.0         My Kubernetes application
+```
+
+실제 출력은 Chart의 `Chart.yaml`에 정의된 메타데이터에 따라 달라진다.
+
+여러 Chart가 등록되어 있다면 다음과 같이 표시될 수 있다.
+
+```text
+NAME                         CHART VERSION
+myrepo/myapp                 0.1.0
+myrepo/hello-world           0.1.0
+myrepo/payment-service       1.0.0
+myrepo/notification-service  1.0.0
+```
+
+특정 Chart만 검색할 수도 있다.
+
+```bash
+helm search repo myrepo/myapp
+```
+
+여러 버전을 확인하려면 다음 옵션을 사용한다.
+
+```bash
+helm search repo myrepo/myapp \
+  --versions
+```
+
+이 명령어는 해당 Chart의 버전별 정보를 확인한다.
+
+---
+
+### GitHub Pages에서 Chart 다운로드하기
+
+이제 공개된 Helm Repository에서 Chart 패키지를 다운로드해보자.
+
+다음 명령어를 실행한다.
+
+```bash
+helm pull myrepo/myapp \
+  --version 0.1.0
+```
+
+Helm은 Repository Index를 확인하고 해당 버전의 Chart 패키지를 다운로드한다.
+
+정상적으로 다운로드되었다면 다음 파일이 생성될 수 있다.
+
+```text
+myapp-0.1.0.tgz
+```
+
+Chart 패키지의 내부 파일도 확인할 수 있다.
+
+```bash
+tar -tzf myapp-0.1.0.tgz
+```
+
+출력 예시:
+
+```text
+myapp/Chart.yaml
+myapp/values.yaml
+myapp/templates/pod.yaml
+myapp/templates/service.yaml
+```
+
+이렇게 하면 GitHub Pages에 게시된 Chart가 정상적으로 다운로드되는지 확인할 수 있다.
+
+---
+
+### GitHub Pages의 Chart를 Kubernetes에 설치하기
+
+이제 최종적으로 Kubernetes 클러스터에 Chart를 설치해보자.
+
+먼저 Kubernetes 연결 상태를 확인한다.
+
+```bash
+kubectl get nodes
+```
+
+정상적으로 Node가 조회된다면 Chart를 설치할 수 있다.
+
+다음 명령어를 실행한다.
+
+```bash
+helm install myapp3 myrepo/myapp \
+  --namespace helm-pages-lab \
+  --create-namespace \
+  --version 0.1.0
+```
+
+각 옵션의 의미는 다음과 같다.
+
+| 옵션 | 역할 |
+|---|---|
+| `helm install` | 새로운 Release 설치 |
+| `myapp3` | Release 이름 |
+| `myrepo/myapp` | 설치할 Chart |
+| `--namespace` | 설치할 Kubernetes Namespace |
+| `--create-namespace` | Namespace가 없으면 생성 |
+| `--version` | Chart Version 지정 |
+
+이 명령어는 GitHub Pages에서 Chart를 다운로드한 뒤 Kubernetes에 설치한다.
+
+```mermaid
+sequenceDiagram
+    participant User as 사용자
+    participant Helm as Helm CLI
+    participant Pages as GitHub Pages
+    participant K8s as Kubernetes
+
+    User->>Helm: helm install myapp3 myrepo/myapp
+
+    Helm->>Helm: Repository Index 조회
+
+    Helm->>Pages: Chart 패키지 다운로드 요청
+
+    Pages-->>Helm: myapp-0.1.0.tgz
+
+    Helm->>Helm: Chart 로딩
+
+    Helm->>Helm: Values와 Template 렌더링
+
+    Helm->>K8s: Kubernetes Manifest 적용
+
+    K8s-->>Helm: 리소스 생성 결과
+```
+
+설치가 완료되었다면 Release 목록을 확인한다.
+
+```bash
+helm list \
+  -n helm-pages-lab
+```
+
+출력 예시:
+
+```text
+NAME     NAMESPACE        REVISION   STATUS     CHART
+myapp3   helm-pages-lab   1          deployed   myapp-0.1.0
+```
+
+이제 Kubernetes 리소스를 조회한다.
+
+```bash
+kubectl get pods,services \
+  -n helm-pages-lab
+```
+
+정상적으로 설치되었다면 Chart에서 정의한 Pod 또는 Deployment와 Service를 확인할 수 있다.
+
+이때 Helm Release 이름인 `myapp3`와 Kubernetes Pod 이름이 반드시 같아야 하는 것은 아니다.
+
+Pod 이름은 Chart Template이 어떻게 작성되어 있는지에 따라 달라진다.
+
+예를 들어 다음과 같이 작성했다면,
+
+```yaml
+metadata:
+  name: {{ .Values.app.name }}
+```
+
+Pod 이름은 Values의 `app.name`을 사용한다.
+
+반면 다음과 같이 작성했다면,
+
+```yaml
+metadata:
+  name: {{ .Release.Name }}-pod
+```
+
+Pod 이름은 Release 이름을 기반으로 생성된다.
+
+따라서 실제 리소스 이름을 확인하려면 Chart의 Template을 살펴봐야 한다.
+
+---
+
+### Pull Request를 이용한 Chart 배포
+
+지금까지는 `main` 브랜치에 직접 Chart를 추가하는 방식으로 설명했다.
+
+하지만 실제 협업 환경에서는 Pull Request를 사용하는 것이 적절하다.
+
+예를 들어 새로운 Chart를 추가한다고 가정하자.
+
+먼저 별도의 브랜치를 생성한다.
+
+```bash
+git switch -c feature/add-hello-world-chart
+```
+
+이제 새로운 Chart를 추가한다.
+
+```bash
+helm create charts/hello-world
+```
+
+Chart를 검사한다.
+
+```bash
+helm lint charts/hello-world
+```
+
+문제가 없다면 변경 사항을 커밋한다.
+
+```bash
+git add charts/hello-world
+```
+
+```bash
+git commit -m "Add hello-world Helm chart"
+```
+
+원격 Repository에 Push한다.
+
+```bash
+git push -u origin feature/add-hello-world-chart
+```
+
+이제 GitHub에서 Pull Request를 생성한다.
+
+Pull Request를 통해 다음 항목들을 확인할 수 있다.
+
+- 새로운 Chart의 메타데이터
+- Kubernetes 리소스 정의
+- Values 기본 설정
+- Chart Version
+- 의존성 Chart
+- 배포 관련 설정 변경
+
+검토가 완료되면 Pull Request를 `main`에 Merge한다.
+
+그러면 `main` 브랜치에 변경 사항이 반영된다.
+
+GitHub Actions는 해당 변경을 감지하고 Chart 배포 과정을 실행한다.
+
+```mermaid
+flowchart TD
+    A["Feature Branch"] --> B["Chart 추가 또는 수정"]
+
+    B --> C["Pull Request"]
+
+    C --> D["코드 리뷰"]
+
+    D --> E["main Merge"]
+
+    E --> F["GitHub Actions"]
+
+    F --> G["Chart Lint"]
+
+    G --> H["Chart Release"]
+
+    H --> I["GitHub Pages"]
+
+    I --> J["Helm Repository"]
+```
+
+이렇게 하면 Chart 변경을 검토한 뒤 배포할 수 있다.
+
+단, 이번 Workflow의 Lint 검사는 `main`에 Merge된 후 실행된다.
+
+Pull Request 단계에서 미리 Chart 오류를 차단하려면 별도의 PR 검증 Workflow를 구성하는 것이 좋다.
+
+---
+
+### Chart Version을 변경했을 때 발생하는 동작
+
+이미 `myapp` Chart Version 0.1.0을 배포했다고 가정하자.
+
+이후 Chart의 내용을 수정하여 새로운 버전을 배포하고 싶다면 `Chart.yaml`의 버전을 변경한다.
+
+기존 설정:
+
+```yaml
+version: 0.1.0
+```
+
+변경된 설정:
+
+```yaml
+version: 0.2.0
+```
+
+이제 새로운 Chart Version을 커밋하고 `main`에 Merge한다.
+
+GitHub Actions가 정상적으로 실행되면 새로운 패키지를 생성할 수 있다.
+
+```text
+myapp-0.2.0.tgz
+```
+
+Repository에서는 다음과 같은 버전들을 관리하게 된다.
+
+```text
+myapp
+├── 0.2.0
+└── 0.1.0
+```
+
+사용자는 필요한 버전을 선택하여 설치할 수 있다.
+
+```bash
+helm install myapp-old myrepo/myapp \
+  --version 0.1.0
+```
+
+```bash
+helm install myapp-new myrepo/myapp \
+  --version 0.2.0
+```
+
+이러한 기능은 버전별 배포와 변경 이력 관리에 유용하다.
+
+다만 주의할 점이 있다.
+
+**이미 배포한 Chart Version의 내용을 수정하면서 같은 버전으로 다시 배포하는 것은 피하는 것이 좋다.**
+
+동일한 Chart Version이 서로 다른 파일 내용을 의미하면 배포 재현성이 떨어질 수 있기 때문이다.
+
+따라서 Chart에 변경이 발생했다면 새로운 Chart Version을 사용하는 정책이 적절하다.
+
+---
+
+### Chart Version과 Release Revision은 다르다
+
+Helm에서는 Chart Version과 Release Revision을 구분한다.
+
+예를 들어 다음과 같은 배포 이력이 있다고 가정하자.
+
+| 작업 | Chart Version | Release Revision |
+|---|---|---:|
+| 최초 설치 | 0.1.0 | 1 |
+| Values 변경 | 0.1.0 | 2 |
+| 새로운 Chart 설치 | 0.2.0 | 3 |
+| 이전 설정으로 Rollback | 0.1.0 | 4 |
+
+Chart Version은 Helm Chart 패키지 자체의 버전이다.
+
+Release Revision은 특정 Kubernetes 환경에 설치된 Release의 변경 이력이다.
+
+따라서 GitHub Pages의 Chart Repository에서 관리하는 버전과 Kubernetes에서 Helm이 관리하는 Revision은 서로 다른 개념이다.
+
+GitHub Pages는 Chart 패키지의 버전을 제공한다.
+
+Helm Release는 실제 설치 및 변경 이력을 관리한다.
+
+이 차이를 이해하면 배포 과정에서 어떤 버전이 사용되었는지 정확하게 추적할 수 있다.
+
+---
+
+### GitHub Pages 기반 Chart Repository에서 자주 발생하는 문제
+
+#### 1. gh-pages 브랜치를 생성했지만 웹사이트가 열리지 않는 경우
+
+먼저 GitHub Pages 설정을 확인한다.
+
+이번 Workflow에서는 다음 설정을 사용해야 한다.
+
+```text
+Settings
+  → Pages
+  → Build and deployment
+  → Source: GitHub Actions
+```
+
+다음으로 GitHub Actions의 Pages 배포 작업이 정상적으로 완료되었는지 확인한다.
+
+```text
+Deploy GitHub Pages
+```
+
+이 단계가 실패했다면 GitHub Pages에 파일이 게시되지 않았을 수 있다.
+
+특히 브랜치를 생성했다는 사실만으로 사이트가 반드시 활성화되었다고 판단해서는 안 된다.
+
+#### 2. GitHub Actions에서 Permission 오류가 발생하는 경우
+
+다음 설정을 확인한다.
+
+```yaml
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+```
+
+또한 Repository 또는 조직의 GitHub Actions 권한 정책을 확인해야 한다.
+
+특히 Chart Releaser가 GitHub Release를 생성하거나 `gh-pages` 브랜치를 갱신하려면 쓰기 권한이 필요하다.
+
+#### 3. Chart Releaser가 Chart를 게시하지 않는 경우
+
+Chart Version을 변경하지 않았을 수 있다.
+
+예를 들어 기존 Chart와 변경된 Chart가 모두 다음 버전을 사용한다고 가정하자.
+
+```yaml
+version: 0.1.0
+```
+
+Chart Releaser는 기존에 게시된 버전과 충돌할 수 있다.
+
+따라서 새로운 변경을 게시하려면 Chart Version을 증가시키는 것이 좋다.
+
+```yaml
+version: 0.1.1
+```
+
+이후 다시 커밋하고 배포한다.
+
+#### 4. index.yaml은 있지만 Chart가 다운로드되지 않는 경우
+
+먼저 `index.yaml`의 `urls` 항목을 확인한다.
+
+```yaml
+urls:
+  - myapp-0.1.0.tgz
+```
+
+이 URL이 실제 Chart 패키지 위치와 일치해야 한다.
+
+다음 주소에서 다운로드할 수 있는지 확인한다.
+
+```bash
+curl -I \
+  https://<GITHUB_USERNAME>.github.io/helm-chart-repo/myapp-0.1.0.tgz
+```
+
+HTTP 404가 발생한다면 패키지가 게시되지 않았거나 URL이 잘못되었을 수 있다.
+
+#### 5. Chart가 GitHub Pages에 게시되었지만 Helm 검색에 표시되지 않는 경우
+
+Helm CLI의 Repository Cache가 오래된 상태일 수 있다.
+
+다음 명령어를 실행한다.
+
+```bash
+helm repo update myrepo
+```
+
+이후 다시 검색한다.
+
+```bash
+helm search repo myrepo --versions
+```
+
+그래도 검색되지 않는다면 GitHub Pages에서 제공하는 `index.yaml`에 해당 Chart가 포함되어 있는지 확인한다.
+
+#### 6. GitHub Actions는 성공했지만 Kubernetes 설치에 실패하는 경우
+
+Chart Repository와 Kubernetes 배포는 서로 다른 단계이다.
+
+Chart를 정상적으로 다운로드했다는 사실만으로 Kubernetes에서 실행 가능한 Chart라고 보장할 수는 없다.
+
+먼저 Chart의 Template을 확인한다.
+
+```bash
+helm template test-release myrepo/myapp \
+  --version 0.1.0
+```
+
+이후 Kubernetes에 설치할 때 발생하는 오류를 확인한다.
+
+예를 들어 다음과 같은 문제가 발생할 수 있다.
+
+- Kubernetes API 버전 호환성
+- 컨테이너 이미지 다운로드 실패
+- Service Selector와 Pod Label 불일치
+- Pod 리소스 부족
+- PVC 생성 실패
+- 기존 Kubernetes 리소스와 이름 충돌
+
+따라서 Chart 다운로드 성공과 Kubernetes 실행 성공을 구분해서 검증해야 한다.
+
+---
+
+### GitHub Pages와 ChartMuseum의 구조 비교
+
+지금까지 두 종류의 Helm Chart Repository를 구축했다.
+
+첫 번째는 ChartMuseum이다.
+
+ChartMuseum은 Helm Chart Repository 서버를 직접 실행하는 방식이다.
+
+두 번째는 GitHub Pages이다.
+
+GitHub Pages는 GitHub Repository와 GitHub Actions를 이용하여 정적 Chart Repository를 구성하는 방식이다.
+
+전체 구조를 비교해보자.
+
+```mermaid
+flowchart TD
+    A["Helm Chart Source"] --> B["ChartMuseum 방식"]
+    A --> C["GitHub Pages 방식"]
+
+    B --> D["Chart 업로드 API"]
+    D --> E["ChartMuseum Server"]
+    E --> F["Storage Backend"]
+
+    C --> G["Git Push"]
+    G --> H["GitHub Actions"]
+    H --> I["GitHub Pages"]
+
+    F --> J["Helm CLI"]
+    I --> J
+
+    J --> K["Kubernetes Cluster"]
+```
+
+두 방식의 특징은 다음과 같다.
+
+| 비교 항목 | ChartMuseum | GitHub Pages |
+|---|---|---|
+| Repository 서버 | 직접 운영 | GitHub에서 제공 |
+| Chart 업로드 | HTTP API | GitHub Actions |
+| Index 생성 | 동적 관리 | 자동화 Workflow |
+| 저장소 | 로컬, S3, Blob Storage 등 | GitHub Release 및 Pages |
+| 업로드 인증 | ChartMuseum 설정 | GitHub 권한 |
+| 내부망 운영 | 가능 | 별도 제약 고려 필요 |
+| 공개 Chart 제공 | 가능 | 적합 |
+| 운영 복잡성 | 서버 운영 필요 | 상대적으로 낮음 |
+| Chart 삭제 | API 지원 | GitHub 파일 및 Release 관리 |
+| CI/CD 연동 | API 기반 | GitHub Actions 기반 |
+
+ChartMuseum은 내부망에서 직접 운영해야 하거나 Chart를 HTTP API로 업로드해야 하는 환경에 적합하다.
+
+GitHub Pages는 공개 Chart를 간단하게 제공하고 싶거나 GitHub 중심의 개발 환경을 사용하는 경우에 유용하다.
+
+반면 이미 OCI Registry를 운영하고 있다면 해당 Registry에서 Helm Chart를 관리하는 방식도 고려할 수 있다.
+
+---
+
+### GitHub Pages 기반 Helm Repository의 실무 활용 아이디어 12가지
+
+GitHub Pages를 이용한 Chart Repository는 단순히 Helm Chart를 공개하는 용도에만 사용할 필요가 없다.
+
+GitHub Actions와 결합하면 여러 형태의 배포 자동화를 구성할 수 있다.
+
+#### 1. 공통 Helm Chart Repository 구축
+
+여러 Spring Boot 서비스가 사용하는 공통 Deployment 및 Service 구조를 Chart로 정의한다.
+
+예를 들어 다음과 같은 Chart를 만들 수 있다.
+
+```text
+charts/
+└── spring-boot-common/
+    ├── Chart.yaml
+    ├── values.yaml
+    └── templates/
+        ├── deployment.yaml
+        ├── service.yaml
+        ├── configmap.yaml
+        └── hpa.yaml
+```
+
+이를 이용하면 서비스마다 동일한 Kubernetes 설정을 반복해서 작성할 필요가 줄어든다.
+
+#### 2. 환경별 Values 표준화
+
+Chart는 공통으로 유지하고 환경별 Values를 분리한다.
+
+```text
+values/
+├── development.yaml
+├── staging.yaml
+└── production.yaml
+```
+
+개발 환경에서는 Replica를 1개로 사용하고, 운영 환경에서는 3개로 사용할 수 있다.
+
+```yaml
+replicaCount: 3
+```
+
+이렇게 하면 Kubernetes 리소스의 구조와 환경별 설정을 분리할 수 있다.
+
+#### 3. Chart Version과 애플리케이션 버전 구분
+
+Chart Version은 배포 구조의 변경을 관리한다.
+
+App Version은 실제 애플리케이션의 버전을 설명한다.
+
+두 버전을 구분하면 Kubernetes 설정 변경과 애플리케이션 변경을 독립적으로 추적하기 쉬워진다.
+
+#### 4. Pull Request에서 Chart 자동 검증
+
+Chart를 `main`에 Merge하기 전에 Lint를 수행한다.
+
+또한 `helm template`으로 생성된 Kubernetes Manifest를 검토할 수 있다.
+
+이를 통해 문법 오류와 기본적인 Template 문제를 사전에 확인할 수 있다.
+
+#### 5. Chart 패키지 불변성 유지
+
+동일한 Chart Version은 동일한 패키지를 의미하도록 관리한다.
+
+기존 패키지를 수정하지 않고 새로운 버전을 생성한다.
+
+이는 배포 재현성과 변경 이력 추적에 도움이 된다.
+
+#### 6. GitHub Release와 Chart Version 연결
+
+Chart Releaser를 통해 Chart Version에 대응하는 GitHub Release를 생성한다.
+
+이렇게 하면 Chart의 릴리스 이력과 패키지를 GitHub에서 함께 관리할 수 있다.
+
+#### 7. Chart Repository의 자동 배포
+
+Chart가 `main`에 Merge되면 GitHub Actions가 자동으로 Chart를 패키징하고 게시하도록 구성한다.
+
+개발자가 수동으로 `helm package`와 `helm repo index`를 반복하지 않아도 된다.
+
+#### 8. 여러 Kubernetes 클러스터에서 Chart 재사용
+
+동일한 Chart Repository를 개발, 스테이징, 운영 클러스터에서 사용할 수 있다.
+
+예를 들어 다음과 같이 구성할 수 있다.
+
+```text
+GitHub Pages Helm Repository
+           │
+           ├── Development Cluster
+           │
+           ├── Staging Cluster
+           │
+           └── Production Cluster
+```
+
+이때 각 클러스터는 필요한 Values를 별도로 지정한다.
+
+#### 9. Chart Template의 변경 영향도 분석
+
+Chart Version을 올리기 전에 기존 Manifest와 새로운 Manifest를 비교한다.
+
+이를 통해 Deployment, Service, ConfigMap 등의 변경 사항을 확인할 수 있다.
+
+이러한 검증은 Kubernetes에 예상하지 못한 리소스 변경이 발생하는 상황을 줄이는 데 도움이 된다.
+
+#### 10. Chart 보안 검증 추가
+
+Helm Chart에는 컨테이너 이미지나 Kubernetes SecurityContext 등의 설정이 포함될 수 있다.
+
+따라서 Chart를 게시하기 전에 보안 정책에 적합한지 검사하는 과정을 추가할 수 있다.
+
+예를 들어 다음 항목을 확인할 수 있다.
+
+- Privileged Container 사용 여부
+- Root 사용자 실행 여부
+- Resource Limits 설정
+- 이미지 버전 고정 여부
+- Service 외부 노출 여부
+
+#### 11. Chart Dependency 관리 자동화
+
+Chart가 다른 Chart에 의존한다면 `Chart.yaml`의 `dependencies`를 관리해야 한다.
+
+CI/CD에서 `helm dependency build`를 수행하여 필요한 의존성을 준비할 수 있다.
+
+또한 `Chart.lock`을 함께 관리하여 의존성 버전의 재현성을 높일 수 있다.
+
+#### 12. GitHub Pages와 OCI Registry 병행 운영
+
+전통적인 Helm Chart Repository를 지원하기 위해 GitHub Pages를 유지하면서 OCI Registry에도 Chart를 게시할 수 있다.
+
+예를 들어 GitHub Pages와 GitHub Container Registry를 함께 사용할 수 있다.
+
+```text
+Helm Chart Source
+       │
+       ▼
+GitHub Actions
+       │
+       ├── GitHub Pages
+       │   └── HTTP Chart Repository
+       │
+       └── OCI Registry
+           └── OCI Helm Artifacts
+```
+
+이러한 구성은 기존 HTTP Chart Repository 사용자와 OCI Registry 사용자를 동시에 지원해야 하는 경우 유용하다.
+
+---
+
+### 전체 실습 명령어 정리
+
+이번에 수행한 과정을 명령어 중심으로 정리해보자.
+
+#### 1. GitHub Repository Clone
+
+```bash
+git clone \
+  https://github.com/<GITHUB_USERNAME>/helm-chart-repo.git
+```
+
+#### 2. Repository 디렉터리 이동
+
+```bash
+cd helm-chart-repo
+```
+
+#### 3. gh-pages Orphan 브랜치 생성
+
+```bash
+git switch --orphan gh-pages
+```
+
+#### 4. index.html 작성
+
+```bash
+cat > index.html <<'EOF'
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <title>Helm Chart Repository</title>
+</head>
+<body>
+    <h1>Welcome to My Helm Chart Repository</h1>
+    <p>Helm Charts for Kubernetes Applications</p>
+</body>
+</html>
+EOF
+```
+
+#### 5. Jekyll 처리 제외 파일 생성
+
+```bash
+touch .nojekyll
+```
+
+#### 6. gh-pages 커밋
+
+```bash
+git add index.html .nojekyll
+```
+
+```bash
+git commit -m "Initialize GitHub Pages"
+```
+
+#### 7. gh-pages Push
+
+```bash
+git push -u origin gh-pages
+```
+
+#### 8. main 브랜치로 이동
+
+```bash
+git switch main
+```
+
+#### 9. Chart 디렉터리 생성
+
+```bash
+mkdir -p charts
+```
+
+#### 10. 기존 Chart 복사
+
+```bash
+cp -R ../myapp ./charts/myapp
+```
+
+위 명령어는 기존 `myapp` Chart가 상위 디렉터리에 존재하는 경우의 예시이다.
+
+#### 11. Chart 검사
+
+```bash
+helm lint charts/myapp
+```
+
+#### 12. GitHub Actions 디렉터리 생성
+
+```bash
+mkdir -p .github/workflows
+```
+
+#### 13. Publish Workflow 작성
+
+다음 파일을 작성한다.
+
+```text
+.github/workflows/publish.yaml
+```
+
+앞에서 설명한 전체 Workflow를 저장한다.
+
+#### 14. GitHub Repository에 변경 사항 추가
+
+```bash
+git add charts/ .github/workflows/
+```
+
+#### 15. 커밋 생성
+
+```bash
+git commit -m "Add Helm charts and publishing workflow"
+```
+
+#### 16. main 브랜치 Push
+
+```bash
+git push origin main
+```
+
+#### 17. GitHub Pages 설정
+
+GitHub Repository에서 다음 설정을 확인한다.
+
+```text
+Settings
+  → Pages
+  → Build and deployment
+  → Source: GitHub Actions
+```
+
+#### 18. GitHub Actions 배포 확인
+
+다음 Workflow의 성공 여부를 확인한다.
+
+```text
+Publish Helm Charts
+```
+
+#### 19. GitHub Pages Index 확인
+
+```bash
+curl -fsS \
+  https://<GITHUB_USERNAME>.github.io/helm-chart-repo/index.yaml
+```
+
+#### 20. Helm Repository 등록
+
+```bash
+helm repo add myrepo \
+  https://<GITHUB_USERNAME>.github.io/helm-chart-repo/
+```
+
+#### 21. Repository Index 갱신
+
+```bash
+helm repo update myrepo
+```
+
+#### 22. Chart 검색
+
+```bash
+helm search repo myrepo
+```
+
+#### 23. Chart Version 확인
+
+```bash
+helm search repo myrepo/myapp \
+  --versions
+```
+
+#### 24. Chart 다운로드
+
+```bash
+helm pull myrepo/myapp \
+  --version 0.1.0
+```
+
+#### 25. Kubernetes에 Chart 설치
+
+```bash
+helm install myapp3 myrepo/myapp \
+  --namespace helm-pages-lab \
+  --create-namespace \
+  --version 0.1.0
+```
+
+#### 26. Helm Release 확인
+
+```bash
+helm list \
+  -n helm-pages-lab
+```
+
+#### 27. Kubernetes 리소스 확인
+
+```bash
+kubectl get pods,services \
+  -n helm-pages-lab
+```
+
+#### 28. 설치한 Release 삭제
+
+```bash
+helm uninstall myapp3 \
+  -n helm-pages-lab
+```
+
+이렇게 하면 GitHub Repository 생성부터 Helm Chart 자동 게시와 Kubernetes 설치까지 전체 과정을 확인할 수 있다.
+
+---
+
+### 정리
+
+GitHub Pages는 GitHub Repository의 파일을 정적 웹사이트로 제공하는 서비스이다.
+
+이러한 기능을 활용하면 별도의 Chart Repository 서버를 직접 운영하지 않고도 공개 Helm Chart Repository를 구축할 수 있다.
+
+전통적인 Helm Chart Repository는 다음 파일을 중심으로 구성된다.
+
+```text
+Helm Chart Repository
+├── index.yaml
+├── myapp-0.1.0.tgz
+└── hello-world-0.1.0.tgz
+```
+
+`index.yaml`은 Repository에 등록된 Chart의 이름과 버전, Digest, 다운로드 URL 등의 정보를 관리한다.
+
+Chart 패키지는 실제 Kubernetes 애플리케이션 배포에 필요한 리소스와 설정을 포함한다.
+
+이번에는 GitHub Repository를 다음 두 브랜치로 구분했다.
+
+```text
+main
+gh-pages
+```
+
+`main`은 Helm Chart의 소스 코드와 GitHub Actions Workflow를 관리한다.
+
+`gh-pages`는 Chart Repository의 배포 산출물을 관리한다.
+
+이 과정에서 Orphan 브랜치를 사용하면 기존 `main` 브랜치의 커밋 이력과 분리된 `gh-pages`를 생성할 수 있다.
+
+```bash
+git switch --orphan gh-pages
+```
+
+또한 GitHub Actions를 활용하여 Chart 배포 과정을 자동화했다.
+
+대표적인 처리 과정은 다음과 같다.
+
+```text
+Helm Chart 변경
+       ↓
+Git Push
+       ↓
+GitHub Actions 실행
+       ↓
+Helm Lint
+       ↓
+Helm Package
+       ↓
+index.yaml 생성
+       ↓
+gh-pages 갱신
+       ↓
+GitHub Pages 배포
+```
+
+이를 위해 Helm 프로젝트의 Chart Releaser Action을 사용했다.
+
+```yaml
+- name: Publish Helm Charts
+  uses: helm/chart-releaser-action@v1.7.0
+  with:
+    charts_dir: charts
+    pages_branch: gh-pages
+    packages_with_index: true
+  env:
+    CR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+```
+
+이 Action은 Chart 소스를 확인하고 패키징하여 Repository Index를 갱신하는 작업을 수행한다.
+
+`packages_with_index: true`를 사용하면 Chart 패키지도 `gh-pages`에 함께 게시할 수 있다.
+
+이후 GitHub Pages 배포 Action을 사용하여 실제 웹사이트에 파일을 게시한다.
+
+GitHub Pages가 정상적으로 제공되면 Helm CLI에서 Repository를 등록할 수 있다.
+
+```bash
+helm repo add myrepo \
+  https://<GITHUB_USERNAME>.github.io/helm-chart-repo/
+```
+
+그다음 Repository 정보를 갱신한다.
+
+```bash
+helm repo update myrepo
+```
+
+Chart를 검색한다.
+
+```bash
+helm search repo myrepo
+```
+
+원하는 Chart를 다운로드할 수도 있다.
+
+```bash
+helm pull myrepo/myapp \
+  --version 0.1.0
+```
+
+마지막으로 Kubernetes 클러스터에 설치한다.
+
+```bash
+helm install myapp3 myrepo/myapp \
+  --version 0.1.0
+```
+
+이러한 과정을 통해 GitHub에서 관리하는 Helm Chart를 외부 사용자와 배포 시스템이 재사용할 수 있다.
+
+ChartMuseum과 비교했을 때 GitHub Pages는 별도의 서버 운영 없이 공개 Chart Repository를 구축할 수 있다는 장점이 있다.
+
+반면 Chart 업로드 API나 세밀한 인증 정책, 내부망 전용 운영이 필요하다면 ChartMuseum 또는 다른 전용 저장소가 더 적합할 수 있다.
+
+또한 현재는 OCI Registry를 이용하여 Helm Chart를 관리하는 방식도 지원된다.
+
+따라서 실제 운영 환경에서는 조직의 배포 구조와 저장소 운영 정책에 따라 적절한 방식을 선택해야 한다.
+
+**GitHub Pages 기반 Helm Repository의 핵심은 Chart 소스 관리와 배포 자동화를 GitHub에 통합하여, 개발자가 Chart를 변경하면 검증과 패키징, Repository 게시까지 일관된 과정으로 수행할 수 있다는 점이다.**
+
+이러한 구조를 이해하면 단순히 Helm Chart를 설치하는 수준을 넘어, 여러 Kubernetes 환경에서 사용할 공통 Chart를 직접 개발하고 배포하는 체계까지 구성할 수 있다.
+
+#### 한 줄 요약
+
+> GitHub Pages를 이용하면 별도의 서버 없이 공개 Helm Chart Repository를 구축할 수 있다. `main` 브랜치에서 Chart 소스를 관리하고, GitHub Actions로 Chart 검사와 패키징, `index.yaml` 생성을 자동화한 뒤 `gh-pages`의 결과물을 GitHub Pages에 게시한다. 이후 사용자는 `helm repo add`, `helm repo update`, `helm search repo`, `helm pull`, `helm install`을 통해 공개된 Chart를 검색하고 Kubernetes에 설치할 수 있다.
