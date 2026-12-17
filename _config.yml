@@ -171,6 +171,8 @@ menu:
             url: /elasticsearch-for-big-data-analysis-and-search/
           - title: AI 에이전트 두 배로 활용하기 Codex CLI로 하는 하네스 엔지니어링
             url: /ai-agent-codex-cli-harness-engineering/
+          - title: Hermes · Codex · LLM Wiki로 만드는 하네스 엔지니어링
+            url: /hermes-codex-llm-wiki-harness-engineering/
 #      - title:    페이먼츠
 #        url:    /payments/
         #          - title:  실무 적용 SQL 성능 튜닝
