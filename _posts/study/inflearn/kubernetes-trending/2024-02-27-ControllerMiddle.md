@@ -9,442 +9,287 @@ comments: true
 
 ---
 
-# 컨트롤러 - 중급
+### StatefulSet, 외부 라우팅, 자동 확장
 
-# 컨트롤러 - 중급
+데이터를 가진 웹 서비스를 구성한다면 먼저 어떤 Pod에 고유한 이름과 저장소가 필요한지 결정한다. 외부 트래픽은 HTTP 라우팅 규칙으로 서비스에 나누고, 트래픽이 늘었을 때는 복제본 수와 워커 노드 용량을 별도로 확인한다.
 
 * toc
 {:toc}
 
-## StatefulSet
-+ ![StatefulSet_17.png](../../../../assets/img/kubernetes-trending/StatefulSet_17.png)
-+ ![StatefulSet_18.png](../../../../assets/img/kubernetes-trending/StatefulSet_18.png)
-+ application 의 종류에는 Stateless Application 과 Stateful Application 이 있다.
-+ ![StatefulSet.png](../../../../assets/img/kubernetes-trending/StatefulSet.png)
-  + Stateless Application 에는 Apache, Nginx, IIS 등의 Web Server 가 있고, Stateful Applicatio 에는 mongoDB, MariaDB, redis 등의 Database 가 있다.
-+ ![StatefulSet_1.png](../../../../assets/img/kubernetes-trending/StatefulSet_1.png)
-  + Stateless Application 은 App 이 여러개 배포 되더라도 모두 동일한 Service 의 역할을 한다.
-+ ![StatefulSet_2.png](../../../../assets/img/kubernetes-trending/StatefulSet_2.png)
-  + 반면 Stateful Application 은 각 App 마다 자신의 역할이 있다. mongoDB 의 경우 각각 Primary, Secondary, Arbiter 역할을 한다. 각각에 대해 간단하게 설명하면 Primary 가 메인 DB 이고, Primary 가 다운 되면 Arbiter 가 감지하고 Secondary 가 Primary 의 역할을 할 수 있도록 변경 해준다.
-  + 이렇게 단순 복제인 Stateless 와 달리 Stateful Application 은 각 App 마다 자신의 고유 역할을 가지고 있다.
-+ ![StatefulSet_3.png](../../../../assets/img/kubernetes-trending/StatefulSet_3.png)
-  + 그렇기 때문에 만약 App 하나가 다운 되면 Stateless Application 은 같은 Service 역할을 하는 App 을 복제하면 된다. 또한 App 의 이름도 중요하지 않다.
-  + 반면 Stateful Application 은 Arbiter 역할을 하는 App 이 다운 되면, 반드시 Arbiter 역할을 하는 App 이 만들어져야 하고 App 이름도 이름 자체가 식별자로 사용되기 때문에 바뀌면 안된다.
-+ ![StatefulSet_4.png](../../../../assets/img/kubernetes-trending/StatefulSet_4.png)
-  + 다른 특징으로 Stateless Application 은 Volume 이 반드시 필요한 것은 아니다. 만약 App 의 로그를 영구 저장 하고 싶은 경우 Volume 과 연결할 수 있는데, 하나의 Volume 에 모든 App 이 연결 되어 저장할 수 있다.
-  + 반면 Stateful Application 은 각각의 역할이 다르기 때문에 Volume 도 구분해서 사용해야 한다. 그래야 Arbiter 와 같은 역할을 하는 앱이 다운 되어도 새로운 App 이 같은 Volume 과 연결 되면서 역할을 이어갈 수 있기 때문이다.
-+ ![StatefulSet_5.png](../../../../assets/img/kubernetes-trending/StatefulSet_5.png)
-  + Stateless 와 Stateful Application 은 네트워크 흐름에도 다른점이 있다.
-  + Stateless Application 은 대체로 사용자가 접속하고, 이 트래픽은 분산되는 형태를 가진다.
-  + 반면 Stateful Application 은 대체로 내부 시스템들이 DB 데이터 저장을 위해 연결 하고, 각 트래픽은 App 의 특징에 맞게 처리 되어야 한다. 
-    + 연결하려는 시스템에서 CRUD 를 하려면 Read/Write 권한이 있는 Primary App 에 접속 해야 한다.
-    + Secondary 는 Read 권한만 있기 때문에 조회만 해도 되는 내부 시스템은 트래픽 분산을 위해 사용할 수 있다.
-  + App3 은 Arbiter 로 Primary 와 Secondary 의 상태를 감시하고 있어야 하기 때문에 App1, App2 에 연결 되어야 한다
-+ ![StatefulSet_6.png](../../../../assets/img/kubernetes-trending/StatefulSet_6.png)
-  + 이렇게 Stateful Application 은 역할에 따라 의도가 있는 연결이고, Stateless Application 은 단순히 트래픽 분산의 목적만 가지고 있는 연결이다.
-  + k8s 는 이런 두 Application 의 특징에 따라 활용할 수 있도록 나누어진게 Stateless Application 의 ReplicaSet Controller 이고, Stateful Application 은 StatefulSet Controller 이다.
-+ ![StatefulSet_7.png](../../../../assets/img/kubernetes-trending/StatefulSet_7.png)
-  + 이번에 확인해 볼 StatefulSet 은 Application 이 Stateful Application 이 될 수 있도록 관리 해준다
-  + 해당 Pod 에 접근하기 위해, 즉 목적에 맞는 Pod 에 연결하기 위해 Headless Service 를 사용 한다.
+#### StatefulSet의 이름, 네트워크, 저장소
 
-### StatefulSet Controller
-+ StatefulSet 은 Controller 이다. 이 Controller 에 대한 특징을 ReplicaSet Controller 와 비교하며 정리 한다.
-+ ![StatefulSet_8.png](../../../../assets/img/kubernetes-trending/StatefulSet_8.png)
-  + 먼저 replicas 를 1 로 설정하여 Controller 를 만들면 StatefulSet 도 ReplicaSet 과 마찬가지로 설정한 수 만큼 Pod 가 관리 된다. 
-  + 다른 점은 Pod 생성시 이름이 ReplicaSet 은 뒷 부분이 랜덤으로 생성 되지만, StatefulSet 은 0 부터 순차적으로 생성 된다.
-+ ![StatefulSet_9.png](../../../../assets/img/kubernetes-trending/StatefulSet_9.png)
-  + 이후 replicas 를 3으로 늘리면 ReplicaSet 은 두 개의 Pod 가 동시에 임의의 이름으로 추가 생성 되고, StatefulSet 은 늘리더라도 동시에 생기지 않고 하나씩 순차적으로 생성 된다.
-+ ![StatefulSet_10.png](../../../../assets/img/kubernetes-trending/StatefulSet_10.png)
-  + 만약 이 때 하나의 Pod 가 삭제 되면 ReplicaSet 은 새로운 이름으로 Pod 를 만들지만, StatefulSet 은 삭제된 Pod 와 동일한 이름으로 Pod 가  다시 만들어 진다.
-+ ![StatefulSet_11.png](../../../../assets/img/kubernetes-trending/StatefulSet_11.png)
-  + replicas 를 0 으로 설정하면 ReplicaSet 은 동시에 모든 Pod 가 삭제 된다. StatefulSet 은 index 가 높은 Pod 부터 순차적으로 삭제 된다.
+| 구분 | Deployment가 관리하는 Pod | StatefulSet이 관리하는 Pod |
+| --- | --- | --- |
+| Pod 식별 | 같은 역할의 복제본 중 하나로 다룬다 | `storage-demo-0`처럼 ordinal을 가진 이름을 사용한다 |
+| 네트워크 식별 | 보통 하나의 Service 주소로 묶는다 | Headless Service로 복제본마다 DNS 이름을 제공할 수 있다 |
+| PVC 구성 | 템플릿에서 명시한 PVC를 참조한다 | `volumeClaimTemplates`로 복제본마다 별도 PVC를 생성한다 |
+| 순서 | 설정된 전략에 맞춰 새 ReplicaSet으로 교체한다 | 기본 `OrderedReady`에서는 낮은 번호부터 만들고, 축소 시 높은 번호부터 제거한다 |
 
-### PersistentVolumeClaim, Headless Service
-+ ![StatefulSet_12.png](../../../../assets/img/kubernetes-trending/StatefulSet_12.png)
-  + ReplicaSet 은 Pod 와 Volume 을 연결 하려면 PVC 를 별도로 미리 생성해 두어야 한다. 그리고 ReplicaSet 을 만들면 template 에 정의한 Pod 의 persistentVolumeClaim 으로 PVC1 을 지정해 두기 때문에 바로 연결이 된다.
-  + StatefulSet 의 경우 template 을 통해 Pod 가 만들어지고, 추가로 volumeClaimTemplates 가 있는데, 이것을 통해 PVC 가 동적으로 생성 되고 Pod 와도 바로 연결이 된다.
-+ ![StatefulSet_13.png](../../../../assets/img/kubernetes-trending/StatefulSet_13.png)
-  + replicas 를 3 으로 수정하면, ReplicaSet 은 모든 Pod 들이 동일한 persistentVolumeClaim 이름으로 PVC1 을 가지고 있기 때문에 같은 PVC 에 모두 연결 된다.
-  + StatefulSet 은 volumeClaimTemplates 가 있어서 Pod 가 추가 될 때마다 새로운 PVC 가 생성되어 연결 된다. 그래서 각 Pod 는 각자의 역할에 따라 구분하여 데이터를 저장할 수 있다. 만약 중간에 Pod-2 가 삭제 되면, Pod-2 가 다시 만들어 지면서 기존에 Pod-2 에 연결 되어 있던 PVC-2 에 연결 된다.
-+ ![StatefulSet_14.png](../../../../assets/img/kubernetes-trending/StatefulSet_14.png)
-  + 추가로 한 가지 주의할 점이 있다. ReplicaSet 은 PVC 가 node1 에 만들어 졌다면 PVC 에 연결하는 Pod 도 node1 에 존재해야 한다. 만약 node2 에 Pod 가 생성 되면 PVC 와 연결 되지 않아 Pod 가 생성 되지 않는다. 그래서 template 안에 nodeSelector 를 node1 로 해줘야 문제를 방지할 수 있다.
-  + StatefulSet 은 동적으로 Pod 와 PVC 가 같은 node 에 만들어지기 때문에 알아서 잘 만들어 진다.
-+ ![StatefulSet_15.png](../../../../assets/img/kubernetes-trending/StatefulSet_15.png)
-  + replicas 를 0 으로 설정 하면, StatefulSet 은 Pod 를 순차적으로 삭제 하지만 PVC 는 삭제하지 않는다. Volume 은 함부로 지우면 안되기 때문에 삭제를 하려면 사용자가 직접 해야 한다.
-+ ![StatefulSet_16.png](../../../../assets/img/kubernetes-trending/StatefulSet_16.png)
-  + 마지막으로 StatefulSet 을 만들 때 ServiceName 속성으로 Service 이름을 넣을 수 있는데, 이 이름과 매칭하는 Headless Service 를 만들면 Pod 에 예측 가능한 domain 이름이 만들어지기 때문에 내부 서버의 특정 Pod 에서 원하는 StatefulSet 의 Pod 에 연결할 수 있다. 그래서 상황에 따라 Pod 를 선택해서 접속할 수 있게 된다.
-  
-### 1. StatefulSet Controller 
-+ ![StatefulSet_19.png](../../../../assets/img/kubernetes-trending/StatefulSet_19.png)
+예를 들어 `storage-demo-1` Pod가 교체되면 새 UID를 받지만 같은 ordinal의 이름을 쓰며 기존 PVC가 보존되어 있으면 다시 사용할 수 있다. StatefulSet이 제공하는 식별자와 디스크는 DB 피어가 서로 찾아가는 데 쓸 수 있다. 데이터 복제, 리더 선출, 장애 시 역할 변경은 데이터베이스나 오퍼레이터의 기능이다.
 
-#### 1-1) ReplicaSet 
+```mermaid
+flowchart TD
+    Set["StatefulSet: storage-demo"] --> P0["Pod: storage-demo-0"]
+    Set --> P1["Pod: storage-demo-1"]
+    DNS["Headless Service: storage-demo"] --> P0
+    DNS --> P1
+    P0 --> C0["PVC: data-storage-demo-0"]
+    P1 --> C1["PVC: data-storage-demo-1"]
+    C0 --> V0["PV 0"]
+    C1 --> V1["PV 1"]
+```
 
-~~~yaml
+예를 들어 MongoDB 복제 세트에서 Primary는 쓰기 요청을 받고, Secondary는 데이터를 복제하며 읽기 설정에 따라 조회를 처리할 수 있다. Arbiter는 투표에 참여하지만 데이터 사본을 저장하지 않는다. 어떤 멤버가 Primary가 될지는 MongoDB의 선출 절차가 결정한다. StatefulSet의 번호는 안정된 이름과 PVC를 다시 연결할 때 쓰며 이 역할을 고정하지 않는다. [MongoDB Replica Set Members](https://www.mongodb.com/docs/manual/core/replica-set-members/)
 
-apiVersion: apps/v1
-kind: ReplicaSet
-metadata:
-  name: replica-web
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      type: web
-  template:
-    metadata:
-      labels:
-        type: web
-    spec:
-      containers:
-      - name: container
-        image: kubetm/app
-      terminationGracePeriodSeconds: 10
+공유 PVC 하나를 Pod 템플릿에 넣으면 모든 복제본이 같은 볼륨을 참조한다. 그 PV가 로컬 디스크라면 해당 노드에서만 사용할 수 있고, 원격 볼륨이라도 `ReadWriteOnce`라면 여러 노드 동시 쓰기용으로 사용할 수 없다. 볼륨이 특정 노드나 가용 영역에 속하는 경우에는 PV의 node affinity 등 저장소 제약도 함께 확인한다. 복제본마다 독립된 데이터가 필요하면 `volumeClaimTemplates`가 PVC를 분리한다. 사용할 StorageClass가 정해져 있다면 아래 템플릿의 `spec.storageClassName`으로 지정할 수 있다.
 
-~~~
+기본 RollingUpdate는 큰 ordinal의 Pod부터 작은 ordinal 방향으로 교체하며, `partition`으로 업데이트할 번호의 범위를 제한할 수 있다. `Parallel` 정책은 스케일 변경 시 개별 Pod의 준비를 기다리는 제약을 줄인다. 기본 PVC 보존 정책은 `Retain`이며, `persistentVolumeClaimRetentionPolicy`로 StatefulSet 삭제나 축소 시의 정책을 조절할 수 있다. PVC를 삭제하는 정책과 PV 백엔드의 회수 정책은 각각 확인한다. [StatefulSets](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/)
 
-#### 1-2) StatefulSet
+##### 복제본마다 다른 PVC를 쓰는 실습
 
-~~~yaml
+`storage-demo.yaml`로 저장한다. 동적 볼륨을 지원하는 기본 StorageClass가 필요하다. 파일이 없는 경우에만 Pod 이름을 기록해서 같은 이름의 Pod를 다시 만들었을 때 파일이 남는지 확인할 수 있다. Headless Service의 selector와 StatefulSet의 labels, `serviceName`을 일치시킨다.
 
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: stateful-db
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      type: db
-  template:
-    metadata:
-      labels:
-        type: db
-    spec:
-      containers:
-      - name: container
-        image: kubetm/app
-      terminationGracePeriodSeconds: 10
-
-~~~
-
-### 2. PersistentVolumeClaim
-+ ![StatefulSet_20.png](../../../../assets/img/kubernetes-trending/StatefulSet_20.png)
-
-#### 2-1) PersistentVolumeClaim 
-
-~~~yaml
-
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: replica-pvc1
-spec:
-  accessModes:
-  - ReadWriteOnce
-  resources:
-    requests:
-      storage: 1G
-  storageClassName: "fast"
-
-~~~
-
-#### 2-2) ReplicaSet
-
-~~~yaml
-
-apiVersion: apps/v1
-kind: ReplicaSet
-metadata:
-  name: replica-pvc
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      type: web2
-  template:
-    metadata:
-      labels:
-        type: web2
-    spec:
-      nodeSelector:
-        kubernetes.io/hostname: k8s-node1
-      containers:
-      - name: container
-        image: kubetm/init
-        volumeMounts:
-        - name: longhorn
-          mountPath: /applog
-      volumes:
-      - name: longhorn
-        persistentVolumeClaim:
-          claimName: replica-pvc1
-      terminationGracePeriodSeconds: 10
-
-~~~
-
-~~~
-
-touch /applog/server.log
-
-~~~
-
-#### 2-3) StatefulSet
-
-~~~yaml
-
-apiVersion: apps/v1
-kind: StatefulSet
-metadata:
-  name: stateful-pvc
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      type: db2
-  serviceName: "stateful-headless"
-  template: 
-    metadata:
-      labels:
-        type: db2
-    spec:
-      containers:
-      - name: container
-        image: kubetm/app
-        volumeMounts:
-        - name: volume
-          mountPath: /applog
-      terminationGracePeriodSeconds: 10
-  volumeClaimTemplates:
-  - metadata:
-      name: volume
-    spec:
-      accessModes:
-      - ReadWriteOnce
-      resources:
-        requests:
-          storage: 1G
-      storageClassName: "fast"
-
-~~~
-
-### 3. Headless Service 
-+ ![StatefulSet_21.png](../../../../assets/img/kubernetes-trending/StatefulSet_21.png)
-
-#### 3-1) Service (Headless)
-
-~~~yaml
-
+```yaml
 apiVersion: v1
 kind: Service
 metadata:
-  name: stateful-headless
+  name: storage-demo
 spec:
-  selector:
-    type: db2
-  ports:
-    - port: 80
-      targetPort: 8080    
   clusterIP: None
-
-~~~
-
-#### 3-2) Pod 
-
-~~~yaml
-
-piVersion: v1
-kind: Pod
+  selector:
+    app: storage-demo
+  ports:
+    - name: http
+      port: 8080
+---
+apiVersion: apps/v1
+kind: StatefulSet
 metadata:
-  name: request-pod
+  name: storage-demo
 spec:
-  containers:
-  - name: container
-    image: kubetm/init
+  serviceName: storage-demo
+  replicas: 2
+  selector:
+    matchLabels:
+      app: storage-demo
+  template:
+    metadata:
+      labels:
+        app: storage-demo
+    spec:
+      containers:
+        - name: web
+          image: busybox:1.37
+          command:
+            - sh
+            - -c
+            - |
+              if [ ! -f /data/index.html ]; then
+                printf '%s recorded at %s\n' "$(hostname)" "$(date)" > /data/index.html
+              fi
+              exec httpd -f -p 8080 -h /data
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+```
 
-~~~
+```bash
+kubectl apply -f storage-demo.yaml
+kubectl rollout status statefulset/storage-demo --timeout=180s
+kubectl get pod,pvc
+kubectl exec storage-demo-1 -- cat /data/index.html
+kubectl run peer-check --rm -it --restart=Never --image=busybox:1.37   -- wget -qO- http://storage-demo-1.storage-demo:8080
+```
 
-~~~shell
+격리된 실습 네임스페이스에서는 `kubectl delete pod storage-demo-1`로 교체를 확인할 수 있다. 같은 이름의 새 Pod가 준비된 뒤 UID가 바뀌었는지, `data-storage-demo-1`과 파일 내용이 보존됐는지 본다. 스토리지 드라이버 자체를 제거하기 전에는 해당 클래스를 쓰는 PVC와 볼륨, 백업 상태를 확인한다. 클러스터에서 드라이버를 제거하는 절차와 개별 StatefulSet 실습을 정리하는 절차의 영향 범위가 다르다.
 
-nslookup stateful-headless
-curl stateful-pvc-0.stateful-headless:8080/hostname
+기본 보존 정책을 사용하는 실습에서는 `kubectl scale statefulset/storage-demo --replicas=1`을 실행한 뒤 `kubectl get pods,pvc`로 두 번째 Pod만 제거되고 두 번째 PVC는 남는지 확인할 수 있다. 다시 복제본을 2로 늘렸을 때 `storage-demo-1`이 같은 PVC를 사용하는지 파일 기록과 함께 본다.
 
-~~~
+#### Ingress가 HTTP 요청을 Service로 연결하는 방법
 
-### 4) Longhorn 삭제
-자원을 많이 먹으니 실습 후 꼭 삭제
+Ingress에는 호스트와 경로별 Service를 선언한다. 해당 `IngressClass`를 담당하는 컨트롤러가 규칙을 적용한다. 클라이언트가 그 컨트롤러에 접근할 주소는 구현에 따라 LoadBalancer나 NodePort를 사용할 수 있다. 호스트 기반 규칙을 확인할 때는 DNS 또는 요청의 Host 헤더를 맞춘다. TLS를 종료하려면 컨트롤러의 HTTPS 리스너와 지정한 호스트를 담은 인증서가 필요하다.
 
-+ v1.27
+```mermaid
+flowchart TD
+    Browser["브라우저: shop.example.test"] --> Entry["로드 밸런서 또는 접근 가능한 노드 포트"]
+    Entry --> Controller["Ingress 컨트롤러: Host와 경로 확인"]
+    Rule["Ingress: 규칙과 TLS Secret 참조"] -.-> Controller
+    Controller -->|/orders| Order["Service: orders"]
+    Controller -->|/support| Support["Service: support"]
+    Controller -->|/| Shop["Service: shop"]
+```
 
-~~~shell
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: shop
+spec:
+  ingressClassName: lab-ingress
+  tls:
+    - hosts: [shop.example.test]
+      secretName: shop-tls
+  rules:
+    - host: shop.example.test
+      http:
+        paths:
+          - path: /orders
+            pathType: Prefix
+            backend:
+              service:
+                name: orders
+                port:
+                  number: 80
+          - path: /support
+            pathType: Prefix
+            backend:
+              service:
+                name: support
+                port:
+                  number: 80
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: shop
+                port:
+                  number: 80
+```
 
-kubectl delete -f https://raw.githubusercontent.com/kubetm/kubetm.github.io/master/yamls/longhorn/longhorn-1.5.0.yaml
+실습에서는 `lab-ingress`를 설치된 클래스 이름으로 바꾸고, 같은 네임스페이스에 `orders`, `support`, `shop` Service와 `shop-tls` Secret을 준비한다. `Prefix` 규칙은 경로 요소 단위로 평가되고, 접두어를 백엔드에 전달하기 전에 제거할지는 구현의 설정에 따른다. `kubectl get ingressclass`와 `kubectl describe ingress shop`으로 컨트롤러 연동과 이벤트를 확인한다. [Ingress](https://kubernetes.io/docs/concepts/services-networking/ingress/)
 
-~~~
+##### HTTPS 요청이 어디에서 종료되는지 확인하기
 
-+ v1.22
+이 예제는 브라우저가 Ingress 컨트롤러의 HTTPS 리스너에 접속하고, 컨트롤러가 TLS를 종료한 뒤 `orders`나 `shop`의 HTTP 포트 80으로 요청을 전달하는 구성이다. `shop-tls`는 같은 네임스페이스의 `kubernetes.io/tls` Secret이며 `tls.crt`와 `tls.key`를 제공한다. 인증서의 이름은 `shop.example.test`와 일치해야 한다.
 
-~~~shell
+컨트롤러의 HTTPS 진입 주소가 `192.0.2.20`이고 테스트 CA를 사용하는 환경이라면 다음처럼 확인한다. 예시 주소와 CA 파일은 실습 환경의 값으로 바꾼다.
 
-kubectl delete -f https://raw.githubusercontent.com/kubetm/kubetm.github.io/master/yamls/longhorn/longhorn-1.3.3.yaml
+```bash
+curl --resolve shop.example.test:443:192.0.2.20 \
+  --cacert ./lab-ca.crt https://shop.example.test/orders
+```
 
-~~~
+`--resolve`를 쓰면 실제 DNS 레코드를 추가하지 않고도 TLS의 이름 검증과 HTTP Host 라우팅을 확인할 수 있다. 컨트롤러가 HTTPS용 NodePort를 제공한다면 `--resolve`와 URL에 할당된 포트를 함께 지정한다. [Ingress TLS](https://kubernetes.io/docs/concepts/services-networking/ingress/#tls)
 
-## Ingress - Nginx
-+ Ingress 의 대표적인 사용 목적은 Service LoadBalancing 과 Canary Upgrade 가 있다.
-+ ![Ingress-Nginx.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx.png)
-  + Service LoadBalancing 은 만약 쇼핑몰을 운영중이라고 가정 하고, Shopping Page 와 Customer Center 그리고 Order Service 를 Pod 별로 각각 만들었다.
-  + 이렇게 Application 을 구분하면 Shopping Page 에 장애가 발생해도 고객 응대나 주문 관리를 하는데는 영향이 없다는 장점이 있다.
-+ ![Ingress-Nginx1.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx1.png)
-  + 그리고 외부에서 연결할 수 있도록 각각 Service 를 연결하고 사용자로 하여금 Shogging Page 에 접속하기 위해 www.mall.com 을, Customer Center 에 접속 하려면 path 에 /customer 를, 그리고 /order 를 붙이면 Order Service 에 접속 하도록 하고 싶은데,
-  일반적으로 각 path 에 따라 각 Service 의 ip 를 연결해줄 수 있는 L4 나 스위치같은 장비가 있어야 한다.
-+ ![Ingress-Nginx2.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx2.png)
-  + k8s 에서는 Ingress 오브젝트가 그 역할을 대신 해준다. root path 로 접속하면 Shopping Page 가 있는 Pod 로 연결 해주고, /customer 가 있으면 Customer Center Pod 가 있는 Service 로 각각 연결 될 수 있도록 해준다.
-    그래서 별도로 ip load balancing 해주는 장비가 필요 없다.
-+ ![Ingress-Nginx3.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx3.png)
-  + 다른 사용 예로 Ingress 를 사용하면 Canary Upgrade 를 쉽게 할 수 있다.
-  + V1 의 Application 들이 구동되어 운영되는 상태에서 테스트 할 V2 의 Application 을 구동 시킨다.
-  + Ingress 를 만들어서 두가지 버전의 Service 를 연결 하면, 사용자가 Ingress 를 통해 접속 했을 때 10% 의 트래픽만 V2 로 유입 되도록 할 수 있다.
-  + 그리고 유입량에 대한 % 수치를 변경 하거나 연결 될 때 들어있는 Header 값들로 트래픽을 조절할 수도 있다.
-+ ![Ingress-Nginx4.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx4.png)
-  + Ingress 오브젝트는 k8s 가 설치 되어 있으면 바로 만들 수 있다.
-  + Ingress 에는 Host로 도메인을 설정할 수 있고, 이 도메인으로 유입되는 트래픽은 path 에 따라 원하는 Service 로 연결하라는 내용이 주 된 내용이다.
-  + 하지만 이렇게 Ingress 를 만들었다고 해서 작동하는 것은 아무것도 없다. 왜냐하면 이 규칙을 실행 할 구현체가 없기 때문이다. k8s 에서 이 구현체를 만들기 위한 플러그인을 설치 해야 한다.
-+ ![Ingress-Nginx5.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx5.png)
-  + 그 플러그인 들을 Ingress Controller 라고 하고 대표적으로 Nginx, Kong 등이 있다. 
-  + 만약 Nginx 를 설치하게 되면 nginx 에 대한 Namespace 가 생기고, 이 위에 Deployment 와 ReplicaSet 이 만들어 지면서 실제 Ingress 의 구현체인 nginx Pod 가 만들어 진다.
-+ ![Ingress-Nginx6.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx6.png)
-  + 이 Pod 가 Ingress 규칙이 있는지 확인하고, 존재한다면 그 규칙에 맞춰 Service 에 연결하는 역할을 한다. 
-  + 이 규칙에 따라 Service 에 트래픽이 유입 되려면, 외부에서 접속하는 사용자들의 트래픽은 nginx Pod 를 지나야 하기 때문에 외부에서 접근 가능한 Service 를 하나 만들어서 Pod 에 연결 해줘야 한다.
-  + 직접 k8s 를 설치 했다면 NodePort 를 만들어서 외부에 연결할 수 있고, cloud 서비스를 이용하고 있다면 LoadBalancer 를 만들어서 연결할 수 있다.
-  + Ingress 규칙에서 지정한 도메인으로 접속하면 Service 를 통해 nginx Pod 로 트래픽이 유입 되어 Ingress 규칙에 따라 지정된 Service 와 Pod 에 접속할 수 있게 된다.
-+ ![Ingress-Nginx7.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx7.png)
-  + Ingress 를 더 추가할 수 있는데, 다른 도메인을 설정하고 path 없이 바로 Service 로 연결도 가능하다. 
-  + 예시에서 nginx 가 설치 되어 있기 때문에 바로 Ingress 가 인식 되어 지정한 Service 에 연결 된다.
-  + 그래서 사용자가 Ingress 에 지정된 도메인으로 접속 하면 해당 Service 에 연결 될 수 있고, 더 많이 만들어 추가할 수도 있다.
-  + Ingress 의 세 가지 기능인 Service Loadbalancing, Canary Upgrade, Https 에 대해 정리 한다.
+##### 가중치와 헤더를 사용하는 카나리
 
-### Service Loadbalancing
-+ ![Ingress-Nginx8.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx8.png)
-  + 각 업무별로 Pod 와 Service 를 만든다. 미리 nginx Controller 가 설치 되어 있고, 이 Pod 가 외부에서 연결 가능하도록 NodePort Service 에도 연결 되어 있기 때문에 Master 의 host ip 인 192.168.0.30:30431 로 접속 하면 Pod 의 80 번 포트로 트래픽이 유입 된다.
-+ ![Ingress-Nginx9.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx9.png)
-  + 이 상태에서 Ingress 를 만들고, path 에 따라 의도하는 Service 에 매칭하는 규칙을 설정하면 준비는 끝난다.
-+ ![Ingress-Nginx10.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx10.png)
-  + 별도의 도메인 이름을 주지 않았기 때문에 사용자가 192.168.0.30:30431 로 접속 하면 Service Page 에 접속 하고, /svc-order path 로 접속하면 주문 관리 페이지로 접속 하게 된다.
+커뮤니티의 Ingress NGINX 컨트롤러는 구현 전용 annotation으로 가중치 또는 헤더 기반 카나리를 구성했다. 기존 구성의 `canary-weight`는 무작위 분배 비중이고, `canary-by-header`는 지정된 헤더를 먼저 평가한다. [Ingress NGINX 카나리 설정](https://kubernetes.github.io/ingress-nginx/user-guide/nginx-configuration/annotations/#canary) 해당 컨트롤러는 2026년 3월 유지보수가 종료되었다. 기존 규칙을 읽을 때는 Ingress 표준 필드와 컨트롤러 전용 annotation을 구분한다. Gateway API의 `HTTPRoute`를 지원하는 환경에서는 `backendRefs.weight`로 서비스 간 상대 비중을, `matches.headers`로 테스트 요청의 경로를 선언할 수 있다. [Ingress NGINX 종료 공지](https://kubernetes.io/blog/2025/11/11/ingress-nginx-retirement/) · [Gateway API의 HTTP 트래픽 분할](https://gateway-api.sigs.k8s.io/guides/user-guides/traffic-splitting/)
 
-### Canary Upgrade
-+ ![Ingress-Nginx11.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx11.png)
-  + www.app.com 이라는 도메인 이름으로 사용자가 접속하면 svc-v1 이라는 이름의 Service 로 연결이 되도록 구성 되어 있다. 현재 사용자들에게 Application 이 운영 중인 상황이다.
-+ ![Ingress-Nginx12.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx12.png)
-  + 이 상태에서 Canary Upgrade 를 테스트 할 Pod 와 Service 를 구동시키고 Ingress 를 하나 더 만드는데, host 이름은 www.app.com 으로 동일하고, serviceName 을 v2 로 설정하면 위와 같이 구성 된다.
-+ ![Ingress-Nginx13.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx13.png)
-  + 새로 만든 Ingress 에 @weight 라는 annotation 을 설정할 수 있는데, 10% 로 설정하면, 이 도메인으로 유입되는 트래픽의 10% 는 svc-v2 Pod 로 들어가 테스트 하게 된다.
-+ ![Ingress-Nginx14.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx14.png)
-  + 만약 특정 국가 별로 테스트 하고 싶은 경우 @header 옵션을 사용하면, 이 사이트에 접속하는 언어가 kr 일 때 100% 트래픽으로 svc-v2 Pod 에 유입 된다.
-  + 이 밖에도 다양한 annotation 을 사용하면 nginx 의 다양한 기능들을 사용 할 수 있다.
+```mermaid
+flowchart TD
+    Route["Gateway의 shop HTTPRoute"] --> Match{"X-Release가 canary인가?"}
+    Match -->|예| Canary["후보 서비스 shop-v2"]
+    Match -->|아니요| Weight["가중치 90 대 10으로 서비스 선택"]
+    Weight --> Stable["안정 서비스 shop-v1"]
+    Weight --> Canary
+```
 
-### Https
-+ Ingress 를 통해서 https 로 연결할 수 있도록 인증서 관리도 가능하다. Pod 자체에서 인증서 기능을 제공하기 어려울 때 사용하면 좋다.
-+ ![Ingress-Nginx15.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx15.png)
-  + nginx Pod 로 https 를 사용하려면 443 포트로 연결 해야 한다.
-+ ![Ingress-Nginx16.png](../../../../assets/img/kubernetes-trending/Ingress-Nginx16.png)
-  + 그리고 Ingress 를 만들 때 host 도메인 이름과 Service 를 연결하고, tls 옵션에 secretName 으로 실제 Secret 오브젝트를 연결한다. 
-  + 이 Secret 오브젝트 안에는 data 값으로 인증서를 가지고 있다. 이렇게 구성하면 사용자는 도메인 이름 앞에 https:// 를 붙여야 접속할 수 있게 된다.
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: shop-split
+spec:
+  parentRefs:
+    - name: lab-gateway
+  hostnames: [shop.example.test]
+  rules:
+    - matches:
+        - headers:
+            - name: X-Release
+              value: canary
+      backendRefs:
+        - name: shop-v2
+          port: 80
+    - backendRefs:
+        - name: shop-v1
+          port: 80
+          weight: 90
+        - name: shop-v2
+          port: 80
+          weight: 10
+```
 
-### 실습
-+ [https://kubetm.github.io/k8s/08-intermediate-controller/ingress/](https://kubetm.github.io/k8s/08-intermediate-controller/ingress/)
+이 라우트는 같은 네임스페이스의 `lab-gateway`와 v1·v2 서비스가 준비된 경우를 가정한다. 적용 후 `kubectl describe httproute shop-split`의 `Accepted`, `ResolvedRefs` 조건으로 리스너와 서비스 참조를 확인한다. 테스트 헤더를 넣은 요청을 먼저 확인하고, 헤더를 생략한 충분한 수의 요청에서 두 버전의 응답을 비교한다.
 
-## Autoscaler - HPA
-+ k8s 의 Authscaler 에는 세 가지 종류가 있다.
-+ Pod 의 개수를 늘리는 HPA (Horizontal Pod Autoscaler)
-+ Pod 의 리소스를 증가시키는 VPA (Vertical Pod Autoscaler)
-+ Cluster 에 Node 를 추가하는 CA (Cluster Autoscaler)
+#### HPA, VPA, Cluster Autoscaler의 조정 대상
 
-### HPA (Horizontal Pod Autoscaler)
-+ ![Autoscaler-HPA.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA.png)
-  + Controller 가 있고, replicas 설정에 따라 Pod 가 만들어져서 운영이 되고 있다. Service 도 연결 되어 모든 트래픽이 이 Pod 에 유입되고 있는 상황이다.
-+ ![Autoscaler-HPA1.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA1.png)
-  + 트래픽이 증가하여 어느 순간 Pod 내의 리소스를 모두 사용하게 되었고, 조금 더 트래픽이 증가하면 Pod 는 다운이 될 수도 있다.
-+ ![Autoscaler-HPA2.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA2.png)
-  + 만약 미리 HPA 를 만들고 Controller 에 연결 해두었다면, HPA 가 Pod 의 리소스 상태를 감지하고 있다가 위험한 상황이 오게 되면 Controller 의 replicas 를 올려 준다.
-+ ![Autoscaler-HPA3.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA3.png)
-  + Controller 는 Pod 를 하나 더 생성하고 Pod 는 수평으로 증가하는데, 이것을 Scale Out 이라고 한다.
-  + 반대로 트래픽이 감소해서 리소스 사용량이 줄어들면 Pod 는 삭제 되는데, 이것을 Scale In 이라고 한다. 
-  + Pod 의 수가 늘어남에 따라 트래픽이 분산되어 자원 사용량이 분담하여 안정적으로 서비스를 유지할 수 있게 된다.
-  + 이 기능은 장애 상황에 대비한 개념으로 장애 발생시 빠른 복구가 중요하기 때문에 Application 자체의 기동 시간이 오래 걸리면 안된다. 
-  + 그래서 기동이 빠르게 되는 Application 에 권장하고 또한 Stateless Application 이어야 한다.
-  + 만약 Stateful Application 에 사용하게 되면 HPA 는 Master 와 Slave 중 어떤 Pod 를 늘려야 하는지 판단할 수 없기 때문에 권장하지 않는다.
+| 구성요소 | 조정 범위 | 기준과 확인할 점 |
+| --- | --- | --- |
+| HPA | Deployment·StatefulSet처럼 scale 하위 리소스를 지원하는 대상의 복제본 수 | CPU·메모리, 사용자 정의 메트릭, 외부 메트릭 등 |
+| VPA | 각 컨테이너의 요청량과 설정에 따른 제한값 | 권장값, 생성 시 반영, 재생성 또는 지원되는 제자리 조정 방식 |
+| Cluster Autoscaler | 연동된 노드 그룹의 크기 | 배치 가능한 노드가 없는 Pod, 노드 그룹 조건과 상한 |
 
-### VPA (Vertical Pod Autoscaler)
-+ Stateful Application 에 대한 Autoscaler 이다.
-+ ![Autoscaler-HPA4.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA4.png)
-  + Controller 에 replicas 가 1로 Pod 가 하나 만들어져 있다. Pod 는 memory 1G, cpu 1C (core) 로 정의 되어 있다.
-+ ![Autoscaler-HPA5.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA5.png)
-  + 운영 중 Pod 의 리소스를 모두 사용하는 상황이 발생하면 Pod 가 다운 될 수 있지만, Controller 에 VPA 를 설정 해두었다면 VPA 가 리소스 상태를 감지하고 Pod 를 Restart 시키면서 리소스를 증가시켜 준다. 
-  + 이렇게 리소스의 양이 수직 증가하는 것을 Scale Up 이라고 한다. 반대로 감소하는 경우 Scale Down 이라고 한다.
-  + VPA 는 Stateful Application 에 대한 Autoscaling 할 때 사용하면 되고, 주의할 점은 한 Controller 에 VPA 와 HPA 를 동시에 사용하면 기능이 동작하지 않는다.
+VPA는 별도로 설치되는 구성요소다. HPA의 CPU 사용률은 request를 분모로 쓰므로 VPA가 같은 CPU request를 바꾸면 HPA의 판단에도 영향을 준다. 사용량을 조정하고 복제본을 조정하는 제어가 겹칠 때는 어떤 지표와 리소스를 각각 쓸지 결정한다. Cluster Autoscaler는 배치 불가 Pod를 관찰해 적절한 노드 그룹을 확장하는 방식을 사용한다. Pod가 요구하는 affinity나 볼륨 제약을 제공할 수 있는 노드 그룹이 있어야 한다. 규모가 줄어든 뒤에는 이동해야 할 Pod를 다른 노드가 수용할 수 있는지, PodDisruptionBudget이 자발적 축출을 허용하는지에 따라 노드 제거가 가능한지도 달라진다. [Vertical Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/vertical-pod-autoscale/) · [Node Autoscaling](https://kubernetes.io/docs/concepts/cluster-administration/node-autoscaling/)
 
-### CA (Cluster Autoscaler)
-+ Cluster 에 있는 모든 Node 에 자원이 없을 경우 동적으로 worker node 를 추가해 준다.
-+ ![Autoscaler-HPA6.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA6.png)
-  + 두 개의 Node 가 있고, Pod 가 운영 중이다. 그리고 새로운 Pod 를 만들면 Scheduler 가 할당 해주는 Node 에 배치 된다.
-+ ![Autoscaler-HPA7.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA7.png)
-  + 운영 중 worker node 들의 자원이 모두 소모가 된 상태에서 Pod 를 하나 더 만들려고 하면, Scheduler 는 더 이상 어느 Node 에도 Pod 배치가 불가능하다는 것을 확인하고 CA 에게 worker node 생성을 요청 한다.
-+ ![Autoscaler-HPA8.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA8.png)
-  + 만약 CA 를 미리 Cloud Provider 에 연결 해두었다면, Node 생성 요청이 들어왔을 때 해당 Provider 에 Node 를 하나 만들고 Scheduler 는 Pod 를 이곳에 배치 한다.
-+ ![Autoscaler-HPA9.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA9.png)
-  + 운영 중 기존에 사용하던 Pod 의 수가 줄어 Local Node 의 자원에 여유가 생기면 Scheduler 는 이것을 감지 하고 CA 에게 Node 삭제 요청을 보낸다. 
-  + 그러면 Node 가 삭제 되면서 Cloud Provider 에 있던 Pod 가 Local Node 로 옮겨지게 된다.
-  + 왜냐하면 일반적으로 Cloud Provider 는 사용시간에 따라 과금이 되기 때문에 필요할 때만 사용하는 것이 좋기 때문이다.
+```mermaid
+flowchart TD
+    Kubelet["노드 kubelet의 CPU와 메모리 측정"] --> Metrics["Metrics Server"]
+    Metrics --> API["metrics.k8s.io API"]
+    API --> HPA["HPA가 목표 복제본 계산"]
+    HPA --> Scale["Deployment의 scale 값 변경"]
+    Scale --> Pods["ReplicaSet이 Pod 수 조정"]
+    Pods -->|배치 불가 Pod가 생김| Autoscaler["Cluster Autoscaler가 노드 그룹 검토"]
+```
 
-### HPA Architecture
-+ ![Autoscaler-HPA10.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA10.png)
-  + Master, Worker Node 들이 있고, Master 에 Control Plane Component 라고 하는 k8s 의 주요 기능을 하는 Component 들이 Pod 형태로 띄워져 동작하고 있다.
-  + 그 중 Controller Manager 는 우리가 사용하고 있는 Controller (Deployment, ReplicaSet, DaemonSet, HPA, VPA, CA 등) 기능들이 Thread 형태로 동작하고 있다.그 중 Controller Manager 는 우리가 사용하고 있는 Controller (Deployment, ReplicaSet, DaemonSet, HPA, VPA, CA 등) 기능들이 Thread 형태로 동작하고 있다.
-  + kube-apiserver 가 있는데 이것은 k8s 의 모든 통신의 길목이라고 생각하면 된다. 사용자가 k8s 에 접근 할 때도 사용 하지만 k8s 내부 Component 들도 kube-apiserver 를 통하게 된다.
-+ ![Autoscaler-HPA11.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA11.png)
-  + Node 에는 Worker Node Component 라고 하는 kubelet 이 k8s 를 설치할 때 같이 설치 된다. 
-  + 이것은 각 Node 마다 설치 되고 Node 를 대표하는 Agent 역할을 한다.
-  + 자신의 Node 에 있는 Pod 를 관리 한다. 그렇다고 kubelet 이 직접 Container 를 만드는 것은 아니다.
-  + Controller Runtime 이라고 하는 실제 Conatainer 를 생성하고 삭제하는 구현체가 있다. 
-  + Docker 외에도 Container 를 만들어 주는 것은 rkt, CoreOS 등 다양한 종류가 있다.
-+ ![Autoscaler-HPA12.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA12.png)
-  + 사용자가 ReplicaSet 을 만들 때의 과정을 알아본다. ReplicaSet 을 담당하는 Thread 는 replicas 가 1 일 때 Pod 를 하나 생성해 달라고 kube-apiserver 를 통해 kubelet 에게 요청 한다.
-+ ![Autoscaler-HPA13.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA13.png)
-  + 그러면 kubelet 은 Pod 는 k8s 의 개념이고, 이 안에 있는 Container 만 빼서 Docker 에 만들어 달라고 요청 한다. 
-  + Docker 는 Node 위에 Container 를 생성하는데, 여기까지가 ReplicaSet 을  만들었을 때 Pod 하나가 만들어지는 절차이다.
-+ ![Autoscaler-HPA14.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA14.png)
-  + Resource Estimator 인 cAdvisor 가 Docker 로부터 Memory 와 CPU 에 대한 성능 정보를 측정하는데, 이 정보를 kubelet 을 통해 가져갈 수 있도록 해두었다.
-+ ![Autoscaler-HPA15.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA15.png)
-  + AddOn Component 로 metrics-server 를 설치해야 하는데, 설치하고 나면 metrics-server 가 각 Node 들에 있는 kubelet 에게 Memory 와 CPU 정보를 가져와서 저장 해둔다.
-  + 그리고 이 데이터들을 다른 Component 들이 사용할 수 있도록 kube-apiserver 에 등록을 해둔다.
-+ ![Autoscaler-HPA16.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA16.png)
-  + 그럼 HPA 가 Memory 와 CPU 정보를 kube-apiserver 를 통해서 가져올 수 있게 되고 HPA 는 15 초 마다 체크하고 있다가 Pod 의 리소스 사용률이 높아졌을 때, ReplicaSet 에 replicas 를 증가 시킨다. 
-  + 그리고 kubectl top 명령으로 Resource API 를 통해 Pod 와 Node 의 리소스 상태를 조회해 볼 수 있다.
-+ ![Autoscaler-HPA17.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA17.png)
-  + 추가로 Prometheus 를 설치하면 단순 Memory 나 CPU 외 다양한 매트릭 정보를 수집할 수 있다.
+##### CPU 사용률 계산과 실습
 
-### HPA Detail
-+ ![Autoscaler-HPA18.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA18.png)
-  + replicas 를 2 로 설정해서 Deployment 를 만들면 ReplicaSet 이 만들어 지면서 두 개의 Pod 가 생성 된다. 
-  +  Pod 의 resources 가 위와 같이 설정한 상황으로 가정 하고, 이것을 scale in, out 하는 HPA 를 구성하는 방법을 알아 본다.
-+ ![Autoscaler-HPA19.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA19.png)
-  + 먼저 target Controller 를 지정하는 부분이 있고, 증감하는 replicas 에 대해 최솟값과 최댓값을 지정해야 한다. 
-  + metrics 는 매트릭 정보의 어떤 조건을 통해 replicas 값을 증가시킬지에 대한 부분으로 type 을 Resource 라고 설정 하면 Pod 의 resource 부분을 가리키게 된다. 
-  + 세부적으로는 name 에 memory 를 바라 볼 것인지 cpu 를 바라 볼 것인지 정할 수 있다.
-  + 마지막으로 어떤 조건으로 증가 할 것인지에 대한 부분으로, 가장 기본으로 사용하는 옵션인 Utilization 이 있고 평균을 50% 라고 했다면 Pod 의 requests 값을 기준으로 평균 사용량이 50% 를 넘으면 replicas 를 증가 시켜 준다.
-  + 이 수치를 넘었다고 무조건 Pod 가 하나씩 만들어 지는 것은 아니고, 정해진 공식을 가지고 한 번에 몇 개를 증가 할지 결정하게 된다.
-+ ![Autoscaler-HPA20.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA20.png)
-  + resource 를 cpu 로 정하고, 이 두 Pod 의 평균 cpu 는 200m 이다. Utilization 을 50% 로 설정 했기 때문에 실제 cpu 사용률이 100m 을 초과하면 HPA 는 replicas 를 증가 시킨다.
-+ ![Autoscaler-HPA21.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA21.png)
-  + scale out 이 발생하는 상황을 가정해 보자. 현재 cpu 평균 사용량이 300m 이 되었다. limits cpu 가 500m 이기 때문에 Pod 는 종료되지 않는다.
-  + 몇개의 Pod 를 증가 할지 공식에 대입 해보면, 현재 replicas 는 2 에 평균 cpu 를 곱하고 지정한 target 값인 100m 으로 나누면 6 이 되는데 이게 증가 실킬 replicas 값이 된다.
-+ ![Autoscaler-HPA22.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA22.png)
-  + 반대로 replicas 가 6 으로 scale out 된 상태에서 평균 cpu 가 50m 으로 떨어졌다고 가정하고 동일하게 공식을 적용 해보면 변경 시킬 replicas 값은 3이 되어 replicas 를 감소 한다. (current replicas 6 * 50m / 100m = 3)
-  + 현재 사용량인 50m 에 대해 다시 한 번 계산 해보면 (current replicas 3 * 50m / 100m = 1.5 → 2) 2 가 되어 다시 한 번 replicas 수를 줄이게 된다. 그리고 이 값은 설정한 최솟값이기 때문에 더이상 Pod 의 수가 줄어들지 않는다.
-+ ![Autoscaler-HPA23.png](../../../../assets/img/kubernetes-trending/Autoscaler-HPA23.png)
-  + HPA 에 설정하는 target 의 type 종류에는 % 가 아닌 실제 평균 수치를 넣는 AverageValue 와 그냥 Value 가 있다. 그리고 Pod 에 Service 와 Ingress 가 설정 되어 있다고 했을 때, metric type 의 종류도 Custom API 를 통해 type 이 Pods 면 Pod 와 관련 된 정보를 사용해서 scale in, out 할 수 있다. 
-  + Pod 외에 Ingress 와 같은 다른 오브젝트에 대한 매트릭 정보는 Object 타입을 사용하면 된다.
-  + Custom API 를 사용하려면 앞서 언급한 Prometheus 와 같은 플러그인이 설치 되어 있어야 한다.
+각 Pod의 CPU request가 `200m`이고 목표 평균 사용률이 `50%`라면 목표 평균 사용량은 Pod당 `100m`다. 현재 복제본이 2개이고 평균 사용량이 `300m`라면 기본 공식의 결과는 `ceil(2 × 300 / 100) = 6`이다. 복제본이 6개가 된 뒤 평균이 `50m`이면 공식상 `3`이 된다. 3개 상태에서도 같은 평균이 이어진다고 가정하면 `ceil(3 × 50 / 100) = 2`로 계산한다. 실제 변경은 허용 오차, 지표 누락, 기동 중인 Pod, 최소·최대 복제본, `behavior` 정책의 영향을 받는다. [Horizontal Pod Autoscaling](https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/)
 
-### 실습
-+ [https://kubetm.github.io/k8s/08-intermediate-controller/hpa/](https://kubetm.github.io/k8s/08-intermediate-controller/hpa/)
+```yaml
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: cpu-demo
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: cpu-demo
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 50
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+```
+
+실습용 클러스터에 Metrics Server가 있고, CPU 부하를 만드는 HTTP 서비스가 필요하다. 아래 Kubernetes 실습용 이미지를 사용할 수 있다.
+
+```bash
+kubectl create deployment cpu-demo --image=registry.k8s.io/hpa-example --replicas=2
+kubectl set resources deployment/cpu-demo --requests=cpu=200m --limits=cpu=500m
+kubectl expose deployment cpu-demo --port=80
+kubectl apply -f cpu-demo-hpa.yaml
+kubectl top pods
+kubectl get hpa cpu-demo -w
+```
+
+다른 터미널에서 다음 Pod로 부하를 만든 뒤 Ctrl+C로 종료한다. HPA의 CPU 값이 `<unknown>`이면 `kubectl describe hpa cpu-demo`로 메트릭 상태를 살펴보고, 대상 Pod의 CPU request와 Metrics API 등록 여부를 확인한다.
+
+```bash
+kubectl run cpu-demo-load --rm -it --restart=Never --image=busybox:1.37 --   sh -c 'while true; do wget -qO- http://cpu-demo >/dev/null; done'
+```
+
+CPU·메모리 `Resource` 지표에 더해, 메트릭 어댑터가 제공한다면 Pod당 요청 수에는 `Pods`, 특정 오브젝트의 지표에는 `Object`, 외부 큐 적재량에는 `External`을 선택할 수 있다. `Utilization`은 request 대비 비율, `AverageValue`는 Pod당 평균값, `Value`는 해당 지표의 목표값을 비교하는 방식이다. 예를 들어 CPU는 Metrics Server를 이용하고, HTTP 요청률은 메트릭 어댑터가 제공하는 Kubernetes 사용자 정의 메트릭 API에서 가져올 수 있다. 여러 지표가 있으면 HPA는 일반적으로 각각 제안한 값 중 가장 큰 복제본 수를 사용한다.

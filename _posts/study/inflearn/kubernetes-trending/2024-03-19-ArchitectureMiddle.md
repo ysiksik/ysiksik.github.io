@@ -9,349 +9,231 @@ comments: true
 
 ---
 
-# 아키택쳐 - 중급
+### 쿠버네티스 아키텍처를 요청 흐름으로 읽기
 
-# 아키택쳐 - 중급
+Deployment를 적용한 뒤 Pod가 생성되고, HTTP 요청이 도착하고, 애플리케이션이 데이터를 기록하고, 운영자가 실패 원인을 찾는 상황을 따라가 보자. 각 과정은 API와 노드 구성요소, 서비스 네트워크, 스토리지, 관측 도구 가운데 서로 다른 경로를 사용한다.
 
 * toc
 {:toc}
 
-## Kubernetes Architecture 개요
-+ 전체적인 범위는 Components, Networking, Storage 그리고 Logging 이다.
-+ ![KubernetesArchitecture.png](../../../../assets/img/kubernetes-trending/KubernetesArchitecture.png)
-  + k8s 는 하나의 Master 와 다수의 Worker Node 들로 구성 된다.
-+ ![KubernetesArchitecture_1.png](../../../../assets/img/kubernetes-trending/KubernetesArchitecture_1.png)
-  + Master 에는 Control plane Component 라고 하는 k8s 주요 기능들을 담당하는 Component 들이 있고, 각 Worker Node 에는 Worker Component 라고 하는 Container 를 관리하기 위한 기능들이 있다.
-+ ![KubernetesArchitecture_2.png](../../../../assets/img/kubernetes-trending/KubernetesArchitecture_2.png)
-  + k8s 에는 크게 Service 와 Pod 에 대한 Network 영역이 있다. 
-  + Pod Network 에서 Pod 내의 Container 간 통신에 대해 알아본다. 그리고 Pod 간 통신인데 현재 강의 실습에서는 Calico 플러그인을 설치 했기 때문에 이 플러그인을 사용해서 어떻게 통신 하는지 알아 본다.
-  + 그리고 Service 를 Pod 에 연결 했을 때, Service 를 통해 Pod 와 통신할 수 있다. 이 부분이 Service Network 에 대한 부분이고 k8s 를 설치할 때, 설정 모드에 따라 내부적으로 어떻게 동작 하는지에 대해서도 알아 본다.
-+ ![KubernetesArchitecture_3.png](../../../../assets/img/kubernetes-trending/KubernetesArchitecture_3.png)
-  + Storage 는 Pod 에서 데이터를 안정적으로 저장하는 방법에 대한 내용으로 그 방법에는 hostPath 를 사용하는 방법, 외부 Cloud Service 에서 제공하는 Storage 를 사용하는 방법, 그리고 Cluster 내부에 3rd party 에서 제공하는 Storage Solution 을 설치하는 방법에 대해 알아 본다.
-  + 그리고 어떤 방식의 Storage 를 사용하더라도 Volume Type 에는 FileStorage, BlockStorage, ObjectStorage 등 크게 세 가지 종류가 있다. k8s 에서는 이런 type 들에 대한 특징을 잘 알고 사용해야 한다.
-+ ![KubernetesArchitecture_4.png](../../../../assets/img/kubernetes-trending/KubernetesArchitecture_4.png)
-  + Logging 은 k8s 내에 동작중인 Application 에서 출력되는 log 들을 어떻게 관리하느냐에 대한 부분이다. 크게 Service Pipeline 과 Core Pipeline 이 있다. Core Pipeline 에서는 Pod 에서 생성 된 Log 가 어떤 구조로 쌓이는지 그리고 쌓인 로그를 어떻게 보는지에 대해 알아본다.
-  + Service Pipeline 은 별도의 플러그인을 설치하면 Monitoring 에 대한 Pod 들이 생기고, 이 Pod 들이 각 Node 에서 Log 를 가져다 수집 서버에 모으고 이것을 ui 를 통해 사용자에게 보여 준다.
+#### API에 등록된 Deployment가 Pod가 되기까지
 
-## Component - kube-apiserver, etcd, kube-schedule, kube-proxy, kube-controller-manager
-+ Pod 가 생성되는 과정을 통해 각 Component 들이 어떤 역할을 하는지 살펴 본다.
-+ ![Storage-NFS-Longhorn.png](../../../../assets/img/kubernetes-trending/Component-kube-apiserver-etcd-kube-schedule-kube-proxy-kube-controller-manager.png)
-  + Master Node 에는 Etcd, kube-scheduler, kube-apiserver 가 있다. 일반적인 설치를 했을 때 이 Component 들은 Pod 형태로 띄워져서 구동 된다.
-+ ![Networking1.png](../../../../assets/img/kubernetes-trending/Component-kube-apiserver-etcd-kube-schedule-kube-proxy-kube-controller-manager1.png)
-  + Master Node 에 /etc/kubernetes/manifests 디렉토리를 보면 Component 생성에 대한 yaml 파일들이 있는 것을 볼 수 있다. k8s 가 구동시 이 파일들을 읽고 이 Pod 들을 static 으로 띄운다.
-+ ![Networking2.png](../../../../assets/img/kubernetes-trending/Component-kube-apiserver-etcd-kube-schedule-kube-proxy-kube-controller-manager2.png)
-  + Worker Node 들은 k8s 를 설치할 때 같이 설치한 kubelet 과 Container Runtime 인 Docker 가 구동중인 상태이다.
-+ ![Networking3.png](../../../../assets/img/kubernetes-trending/Component-kube-apiserver-etcd-kube-schedule-kube-proxy-kube-controller-manager3.png)
-  + 이 때 사용자가 kubectl 명령으로 Pod 생성 요청을 했다고 하자. 
-  + 먼저 Pod 생성 명령은 kube-apiserver 로 전달 된다.
-  + kube-apiserver 는 Etcd 에 있는 Pod 에 대한 입력 정보들을 저장 한다. Etcd 는 k8s 에서 다양한 데이터들을 저장하는 DB 역할을 한다.
-+ ![Networking4.png](../../../../assets/img/kubernetes-trending/Component-kube-apiserver-etcd-kube-schedule-kube-proxy-kube-controller-manager4.png)
-  + kube-scheduler 는 수시로 각 Node 의 자원들을 체크하고 있다.
-  + 예를 들어 만약 Node2 에 Container 가 구동중이어서 자원이 사용되고 있다는 것을 알고 있다.
-  + 추가로 Watch 라는 기능으로 kube-apiserver 를 통해 Etcd 에 Pod 생성 요청이 들어온 것이 있는지 감시하고 있다.
-  + Pod 생성 요청이 있는 것을 발견하면 현재 Node 자원 상태를 확인하고 Pod 가 어느 Node 에 배치되는 것이 좋은지 판단해서 Pod 에 Node 정보를 설정한다.
-+ ![Networking5.png](../../../../assets/img/kubernetes-trending/Component-kube-apiserver-etcd-kube-schedule-kube-proxy-kube-controller-manager5.png)
-  + 각 Node 에 있는 kubelet 들도 kube-apiserver 에 Watch 가 걸려 있고 Pod 에 자신의 Node 정보가 있는지 체크하고 있다가 자신의 Node 정보가 있는 Pod 를 발견하면, 이 정보를 가지고 Pod 를 만들기 시작 한다. 
-  + kubelet 이 Pod 를 만들 때 크게 두 가지 일을 한다. 먼저 Docker 에게 Container 를 만들라고 요청하면 Docker 가 바로 Container 를 만들어 준다.
-+ ![Networking6.png](../../../../assets/img/kubernetes-trending/Component-kube-apiserver-etcd-kube-schedule-kube-proxy-kube-controller-manager6.png)
-  + 추가로 /etc/kubernetes/manifests 디렉토리 안에 kube-proxy Controller 를 만드는 kube-proxy.yaml 파일이 있고, 이 yaml 파일은 DaemonSet 이라서 모든 Node 에 kube-proxy Pod 가 생성 되어 있다.
-  + 이 상태에서 kubelet 은 kube-proxy 에게 Network 생성 요청을 하고 kube-proxy 가 새로 생성 된 Container 에 통신이 되도록 도와 준다.
-+ ![Networking7.png](../../../../assets/img/kubernetes-trending/Component-kube-apiserver-etcd-kube-schedule-kube-proxy-kube-controller-manager7.png)
-  + Deployment 를 생성하는 과정을 통해 Component 들의 역할을 알아 본다.
-  + 다른 Component 들과 마찬가지로 /etc/kubernentes/manifests 디렉토리 안에 kube-controller-manager.yaml 파일이 있어서 Controller Manager Pod 가 띄워져 있다. 그리고 이 안에 여러 Cotroller 들에 대한 기능들이 Thread 형태로 동작 중이다.
-+ ![Networking8.png](../../../../assets/img/kubernetes-trending/Component-kube-apiserver-etcd-kube-schedule-kube-proxy-kube-controller-manager8.png)
-  + 이 상태에서 사용자가 kubectl create 명령으로 Deployment 에 replicas 2 를 설정해서 생성했다고 하자. 
-  + 그럼 이 명령은 kube-apiserver 로 전달 되고 Etcd DB 에 정보가 저장 된다.
-+ ![Networking9.png](../../../../assets/img/kubernetes-trending/Component-kube-apiserver-etcd-kube-schedule-kube-proxy-kube-controller-manager9.png)
-  + 한편 Controller Manager 에 있는 Deployment Thread 는 kube-apiserver 에게 Deployment 관련 정보가 수신 되면 알려달라는 Watch 가 걸려있는 상태이다.
-  + 그리고 Deployment 가 들어왔기 때문에 Deployment Thread 가 이 내용을 읽고 ReplicaSet 을 만들라고 요청 한다.
-+ ![Networking10.png](../../../../assets/img/kubernetes-trending/Component-kube-apiserver-etcd-kube-schedule-kube-proxy-kube-controller-manager10.png)
-  + 그리고 나면 ReplicaSet 이 관련된 오브젝트가 있는지 Watch 를 걸어둔 상태라 이것을 감지해서 ReplicaSet 안에 Replicas 가 몇 개가 있는지 확인한 다음에 그만큼 Pod 를 만들어 달라고 요청 한다.
-+ ![Networking11.png](../../../../assets/img/kubernetes-trending/Component-kube-apiserver-etcd-kube-schedule-kube-proxy-kube-controller-manager11.png)
-  + 이 상황에서 kube-scheduler 는 Node 가 할당 되지 않은 Pod 를 감지하고, 현재 Node 들의 자원을 고려해서 Pod 들에게 Scheduling 된 Node 를 할당 해준다.
-+ ![Networking12.png](../../../../assets/img/kubernetes-trending/Component-kube-apiserver-etcd-kube-schedule-kube-proxy-kube-controller-manager12.png)
-  + 그리고 각 Node 에 있는 kubelet 은 자신에게 할당 된 Pod 들을 감지하고 Pod 안의 Container 내용을 Docker 에게 생성 하게 한다.
-  + 그럼 Docker 가 Container 를 만들고 kubelet 이 kube-proxy 를 통해 네트워크를 연결 해준다.
+`kubectl apply`는 API 서버에 원하는 상태를 보낸다. API 서버는 요청을 인증·인가하고 정책을 적용한 뒤 오브젝트 상태를 etcd에 저장한다. Deployment 컨트롤러가 ReplicaSet을, ReplicaSet 컨트롤러가 Pod를 생성한다. 스케줄러는 아직 노드가 없는 Pod에 대해 요청 자원과 배치 조건을 평가하고 노드 바인딩을 API에 기록한다. kubelet은 자신에게 배정된 Pod를 보고 CRI 런타임에 컨테이너 시작을 요청한다.
 
-## Networking - Pod / Service Network (Calico), Pause Container
-+ k8s 가 네트워크를 다루는 전반적인 흐름에 대한 아키택처를 중심으로 정리 한다.
-+ ![Networking.png](../../../../assets/img/kubernetes-trending/Networking.png)
-  + k8s 를 이루는 Master 와 Worker Node 들이 있고, Pod Network 에 대한 영역이 있다. Cluster 를 설치할 때 pod-network-cidr 로 이 네트워크 대역에 대한 설정을 한 부분이다.
-+ ![Networking1.png](../../../../assets/img/kubernetes-trending/Networking1.png)
-  + Pod 네트워크 첫 번째는 Pod 안에 있는 Container 간의 통신에 대한 부분 이다. 
-  + 크 범위 내에서 고유 ip 를 가지고 있는 인터페이스가 생긴다. 이것을 통해 Container 간 통신이 되는지 알아 본다.
-+ ![Networking2.png](../../../../assets/img/kubernetes-trending/Networking2.png)
-  + 두 번째는 또 다른 Pod 가 생성 되었을 때, 이 두 Pod 간의 통신에 대한 것으로 k8s 에서 Node 마다 설치 하는 Network Plugin 을 통해서 이루어 진다.
-+ ![Networking3.png](../../../../assets/img/kubernetes-trending/Networking3.png)
-  + k8s 에서 기본적으로 제공하는 kubenet 이라는 Network Plugin 이 있는데, 네트워크 기능이 많이 제한적이기 때문에 잘 사용하지 않는다.
-  + 대신 CNI 라고 하는 Container Network Interface 를 통해 다양한 오픈 소스 Network Plugin 들을 설치할 수 있다.
-+ ![Networking4.png](../../../../assets/img/kubernetes-trending/Networking4.png)
-  + Network Plugin 마다 네트워크를 제공하는 방법과 기능이 상이하기 때문에 스펙을 잘 알고 사용해야 한다.
-  + 본 내용은 대부분의 기능을 지원하는 Calico Network Plugin 을 사용 한다.
-  + 만약 GCP, AWS, Azure 등 Cloud 서비스 환경을 사용 한다면 같은 Calico Network Plugin 을 사용한다 하더라도 강의의 실습 환경과는 다르게 동작할 수 있다.
-+ ![Networking5.png](../../../../assets/img/kubernetes-trending/Networking5.png)
-  + Network Plugin 의 역할은 같은 Node 간의 통신과 외부 네트워크를 통한 타 Node 위에 있는 Pod 간 통신을 담당 한다.
-+ ![Networking6.png](../../../../assets/img/kubernetes-trending/Networking6.png)
-  + 네트워크 아키택처의 두 번째 내용은 Service Network 에 대한 것이다. 
-  + 이것은 k8s 를 설치할 때 별도 옵션을 주지 않아 default 값으로 ip 대역이 설정 되어 있다. 
-  + Pod 에 Service 를 연결하면, Service 도 고유 ip 가 만들어지고 동시에 kube-dns 에는 Service 의 이름과 ip 에 대한 도메인이 등록 된다.
-  + api-server 가 Worker Node 마다 Pod 형태로 띄워져 있는 kube-proxy 에 Service 의 ip 가 어느 ip 에 연결 되어 있는지에 대한 정보를 보내 준다.
-  + 여기서 Service ip 를 Pod ip 로 바꾸는 NAT 기능이 필요한데, kube-proxy 가 iptables 나 IPVS 를 어떻게 사용 하냐에 따라 작동 방식이 나뉜다.
-  + 작동 방식은 Proxy-Mode 라고 하고, user space, iptables, ipvs 등 크게 세 가지 방식으로 구분 한다.
-+ ![Networking7.png](../../../../assets/img/kubernetes-trending/Networking7.png)
-  + 이렇게 구성 된 상태에서 Pod 가 Service 이름을 호출하면 kube-dns 를 통해 ip 를 알아내고, 얻어낸 Service 의 ip 를 NAT 영역으로 호출 한다.
-  + 여기에 Service 에 대한 Pod 매핑 정보가 있기 때문에 Network Plugin 을 통해 트래픽을 해당 Pod 로 보낼 수 있게 된다.
-  + 즉 Service 네트워크는 NAT 영역 내의 설정이고 Service 를 삭제 하면 api-server 가 이것을 감지하고 kube-proxy 에게 설정을 삭제 하도록 한다.
+```mermaid
+sequenceDiagram
+    participant User as kubectl
+    participant API as kube-apiserver
+    participant Store as etcd
+    participant Manager as kube-controller-manager
+    participant Scheduler as kube-scheduler
+    participant Kubelet as Worker kubelet
+    participant Runtime as CRI runtime
+    User->>API: Deployment 적용
+    API->>Store: 오브젝트 상태 저장
+    Manager->>API: Deployment 관찰 후 ReplicaSet과 Pod 생성
+    Scheduler->>API: 미배정 Pod의 바인딩 기록
+    Kubelet->>API: 자신에게 배정된 Pod 관찰
+    Kubelet->>Runtime: Pod 샌드박스와 컨테이너 실행 요청
+    Kubelet->>API: Pod 상태 보고
+```
 
-### Pause Container → Pod Network 담당
-+ ![Networking8.png](../../../../assets/img/kubernetes-trending/Networking8.png)
-  + Pod 를 만들면 직접 생성한 Container 도 있지만, Pause Container 라고 해서 네트워킹을 담당하는 Container 가 자동으로 생긴다.
-  + 이 Container 에 인터페이스가 정의되어 있고, ip 도 할당 된다. 
-  + k8s 는 이 Pause Container 에 Network Namespace 를 Pod 내의 모든 Container 가 같이 사용 하도록 구성 해준다. 그래서 할당 받은 ip 에 대한 네트워크를 같이 공유하고 Container 구분은 포트를 통해 하게 된다.
-+ ![Networking9.png](../../../../assets/img/kubernetes-trending/Networking9.png)
-  + Worker Node 에 Host Network Namespace 와 Host ip 인터페이스가 있다.
-  + Pause Container 가 생기면 Host Network Namespace 에 가상 인터페이스가 하나 생기면서 Pause Container 의 인터페이스와 연결 된다.
-  + Pod 를 만들 때마다 가상 인터페이스가 생겨서 1:1로 매칭 된다.
-+ ![Networking10.png](../../../../assets/img/kubernetes-trending/Networking10.png)
-  + Worker Node 에서 20.111.156.66:8000 으로 요청을 보내면 위와 같이 트래픽이 전달 된다. 
-  + 이렇게 외부에서 Pod 로 들어오는 트래픽을 받는 것과 특정 Container 로 트래픽을 전달하는 것은 Pause Container 가 리눅스에 Network Namespace 를 별도로 생성해서 가상의 인터페이스를 만들고, 관련된 Container 들에게 공유하고 있기 때문에 가능한 것이다.
+| 구성요소 | 맡는 역할 |
+| --- | --- |
+| kube-apiserver | 클라이언트와 제어 루프가 사용하는 API 제공 |
+| etcd | API 오브젝트의 일관성 있는 저장소 |
+| kube-controller-manager | Deployment, ReplicaSet 등 여러 제어 루프 실행 |
+| kube-scheduler | 배치할 노드를 선택하고 바인딩 |
+| kubelet과 CRI 런타임 | 노드에서 Pod 상태 관리와 컨테이너 실행 |
+| kube-proxy 또는 대체 구현 | Service의 가상 주소 및 백엔드 전달 규칙 적용 |
 
-### Network Plugin (kubenet, cni) → Cluster Network 담당
-+ 먼저 CNI 를 설치 하지 않고, k8s 기본 네트워크인 kubenet 을 사용했을 경우 구성에 대한 내용이다. 잘 사용하지는 않지만 기본적인 네트워크 구성 이해에 도움이 된다.
-+ ![Networking11.png](../../../../assets/img/kubernetes-trending/Networking11.png)
-  + Pod 를 생성하면 새로운 네트워크 인터페이스를 만드는데, Pod 의 인터페이스와 Host Network 의 가상인터페이스가 연결 된다.
-+ ![Networking12.png](../../../../assets/img/kubernetes-trending/Networking12.png)
-  + 여기서 kubenet 의 역할은 이 가상 네트워크를 cbr0 이라는 Container Bridge 에 포함 시켜 준다.
-  + Bridge 네트워크의 대역은 Pod 네트워크 대역을 참고해서 이것보다 낮은 단계의 대역으로 설정 된다.
-  + Bridge 내에서 생성 되는 Pod 의 ip 는 Bridge 의 CIDR 범위 내에서 만들어 진다.
-  + Bridge 에 설정 된 CIDR 을 보면, 20.96.1.0 ~ 20.96.1.255 까지 Pod ip 를 할당할 수 있다고 보면 된다.
-  + 하나의 Node 위에는 이 개수 이상의 Pod 는 생성되지 않는다. 이 부분이 kubenet 의 단점 중 하나이다.
-+ ![Networking13.png](../../../../assets/img/kubernetes-trending/Networking13.png)
-  + Network Plugin 에 Router 기능도 있다. 이것은 NAT 를 통해 제공 되며, ip 가 Pod 의 ip 대역이면 해당 트래픽을 Bridge 쪽으로 내려주고 그 외의 ip 에 대해서는 위로 되돌려 보낸다. 
-  + 여기까지가 Network Plugin 이 담당하는 네트워크의 기본 구조라고 생각하면 된다.
-+ ![Networking14.png](../../../../assets/img/kubernetes-trending/Networking14.png)
-  + Calico CNI 를 사용 할 경우, Host Network 에 생성 된 가상 인터페이스가 Router 에 바로 연결 된 구조를 가진다. 
-  + 그렇게 때문에 두 Pod 간 통신은 이 Router 가 담당 해준다.
-  + 여기에 CIDR 은 kubenet 보다 더 넓은 범위를 가지고 있어서 하나의 Node 에서 Pod 에게 더 많은 ip 를 할당할 수 있다.
-  + Calico Plugin 에서 제공하는 보안 요소가 많은데 방화벽 과 같은 것들이 있다.
-+ ![Networking15.png](../../../../assets/img/kubernetes-trending/Networking15.png)
-  + Router 윗단에는 Overlay 네트워크를 지원해주는 계층이 있다. 그 종류에는 IPIP 방식과 VXLAN 방식이 있고, Overlay 네트워크가 하는 일은 Node 안에 있는 Pod 가 다른 Node 의 Pod 와 통신할 수 있도록 해주는 것이다.
-  + Calico Plugin 을 사용했을 때, 각 Worker Node 의 Pod 들이 어떻게 통신 되는지 살펴 본다.
-+ ![Networking16.png](../../../../assets/img/kubernetes-trending/Networking16.png)
-  + Pod D 에서 Pod B 로 트래픽을 전송 한다고 했을 때, Pod D 에서는 Pod B 의 ip 인 20.111.156.7 로 호출 한다.
-  + Router 의 가상 인터페이스를 지나는데, 이 ip 는 Worker Node2 의 Router 에 정보가 없기 때문에 Overlay 계층까지 올라 간다.
-+ ![Networking17.png](../../../../assets/img/kubernetes-trending/Networking17.png)
-  + Calico 는 이 Pod 의 ip 대역이 어느 Node 에 있는지 알고 있기 때문에, 패킷에 실제 Pod 의 ip 를 해당 Node 의 ip 로 감싼다.
-+ ![Networking18.png](../../../../assets/img/kubernetes-trending/Networking18.png)
-  + 이 트래픽은 192.168.59.22 ip 를 갖는 Host 인터페이스로 전달 된다.
-  + Worker Node1 로 들어온 트래픽은 Overlay 계층에서 내부에 있는 Pod 의 IP 로 변환 된다. 리고 이 ip 대역이 있는 Router 로 트래픽이 전달 되고 Router 안에서 ip 와 일치하는 가상 인터페이스를 지나 Pod B 에 도착하게 된다.
+kubeadm 제어 평면에서는 일반적으로 `/etc/kubernetes/manifests`의 매니페스트를 kubelet이 읽고 API 서버, 스케줄러, 컨트롤러 매니저 등을 static Pod로 올린다. 로컬 etcd 구성이라면 etcd도 여기에 포함된다. kubelet은 API 서버가 동작하기 전에도 이 로컬 파일을 읽을 수 있다. 관리형 클러스터에서는 제어 평면의 프로세스나 매니페스트에 접근할 수 있는 범위가 다르다. [Kubernetes Components](https://kubernetes.io/docs/concepts/overview/components/) · [Static Pods](https://kubernetes.io/docs/tasks/configure-pod-container/static-pod/)
 
-### Service Network / Proxy Mode
-+ k8s 가 제공하는 Service Network 의 Proxy Mode 에는 세 가지 종류가 있다. 각 모드에 대해 알아보기 위한 전제 상황을 먼저 설명 한다.
-+ ![Networking19.png](../../../../assets/img/kubernetes-trending/Networking19.png)
-  + Pod 를 만들고 Service 를 연결 하는데, Pod 가 정상 구동 된 상태라면, 중간에 EndPoint 오브젝트가 만들어져 실제 연결 상태를 담당 한다.
-  + Service 의 ip 는 Service Network CIDR 범위 내에서 생성 된다.
-  + 이 때 api-server 는 EndPoint 를 감시하고 있다가 모든 Node 위에 DaemonSet 으로 설치 되어 있는 kube-proxy 에게 이 Service 의 ip 가 Pod 의 ip 로 포워딩 된다는 정보를 준다.
-+ ![Networking20.png](../../../../assets/img/kubernetes-trending/Networking20.png)
-  + Userspace 모드는 리눅스 Worker Node 에 기본적으로 설치 되어 있는 iptables 에 Service CIDR 로 들어오는 트래픽은 모두 kube-proxy 에게 전달 하도록 설정 되어 있다. 그래서 만약 Pod 에서 Service ip 를 호출 할 경우 이 트래픽은 iptables 를 지나 kube-proxy 로 전달 된다.
-  + kube-proxy 는 자신이 가지고 있는 매핑 정보를 참고해서 이 트래픽을 Pod ip 로 바꿔 준다. 이렇게 Pod ip 로 바뀐 트래픽은 Pod Network 통신 영역으로 전달 되어 목적 Pod 로 트래픽이 전달 된다.
-  + 이 방법의 단점은 모든 트래픽이 kube-proxy 를 지나는 구조인데, 이 모든 트래픽을 감당하기에는 kube-proxy 자체의 성능이나 안정성이 좋지 않다. 그래서 많이 사용하는 방식은 아니다.
-+ ![Networking21.png](../../../../assets/img/kubernetes-trending/Networking21.png)
-  + iptables 모드는 kube-proxy 가 ip 매핑 정보를 iptables 에 직접 등록하는 방식으로 Pod 에서 보내는 Service ip 는 iptables 에서 직접 Pod ip 로 변환 된다. 
-  + 이 방식이 k8s 를 설치 했을 때 기본 모드이기도 하고 성능이나 안정성이 훨씬 좋다.
-+ ![Networking22.png](../../../../assets/img/kubernetes-trending/Networking22.png)
-  + 리눅스 에서는 IPVS 라는 L4 Loadbalance 라는 것을 제공 한다. 
-  + Service Mode 를 IPVS 로 설정 하면, IPVS 가 iptables 와 같은 역할을 해준다. 
-  + 성능 테스트 결과를 보면 낮은 트래픽 에서는 둘의 네트워크 성능은 비슷하지만 부하가 커질수록 IPVS 의 성능이 더 좋다.
+API Watch를 통해 스케줄러와 kubelet은 필요한 상태 변경을 받는다. 스케줄러는 배정할 노드를 기록하고 kubelet은 그 노드에서 실행한다. kube-proxy도 API 상태를 읽지만, Pod를 시작하는 과정에는 관여하지 않는다. Service가 추가되거나 백엔드가 바뀔 때 노드의 전달 규칙을 업데이트한다.
 
-### Service network / Service Type (ClusterIp)
-+ Service 를 만들 때 ClusterIP 나 NodeIp 타입에 따라 트래픽 흐름이 달라진다.
-+ ![Networking23.png](../../../../assets/img/kubernetes-trending/Networking23.png)
-  + Calico 의 Pod Network 구조.
-+ ![Networking24.png](../../../../assets/img/kubernetes-trending/Networking24.png)
-  + Router 부분에서 Service ip 를 Pod ip 로 변환 해주는 NAT 역할을 하는 기능이 있다.
-+ ![Networking25.png](../../../../assets/img/kubernetes-trending/Networking25.png)
-  + Pod D 에서 Pod B 로 트래픽을 전송 한다고 했을 때, Pod B 에 ClusterIP 타입의 Service 를 연결 한다.
-  + Pod D 에서 Service ip 로 트래픽을 전송하면, NAT 에서 해당 Service ip 와 매칭하는 Pod ip 로 변환 된다. 
-  + 다음부터는 Overlay 계층에서 ip 가 감싸지고, 앞서 본 Pod Network 단의 통신을 하게 된다.
-  + 이것이 Calico 에서 ClusterIP 에 대한 트래픽 흐름 이다.
-+ ![Networking26.png](../../../../assets/img/kubernetes-trending/Networking26.png)
-  + Pod 에 ClusterIP 타입이 아닌 NodePort 타입의 Service 를 연결하면, 모든 Node 에 있는 kube-proxy 가 자신의 Node 에 30,000 번대 포트를 열어준다. 
-  + 외부에서 이 Host ip 의 포트로 트래픽이 들어오면, iptables 에서 이 트래픽을 Calico Network Plugin 으로 보내 준다.
-+ ![Networking27.png](../../../../assets/img/kubernetes-trending/Networking27.png)
-  + 이후 부터는 ClusterIP 와 같이 NAT 기능을 통해 해당 ip 로 변환 되면서 Pod Network 영역으로 들어가게 된다.
+##### 배포가 멈춘 지점 확인하기
 
-### 실습
-+ [https://kubetm.github.io/k8s/09-intermediate-architecture/networking/](https://kubetm.github.io/k8s/09-intermediate-architecture/networking/)
+```bash
+kubectl get deployment,rs,pods -o wide
+kubectl describe pod POD
+kubectl get events --sort-by=.metadata.creationTimestamp
+```
 
-## Storage - NFS(FileStorage), Longhorn(BlockStorage)
-+ PV 를 만드는 방법은 여러가지가 있다.
-+ ![Storage-NFS-Longhorn.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn.png)
-  + 일반적인 방법으로는 PV 를 만들고 PVC 를 바로 연결하는 방법이다.
-+ ![Storage-NFS-Longhorn_1.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_1.png)
-  + 다른 방법은 StorageClass 를 Grouping 목적으로 사용하는 방법인데, StorageClass 를 Group 의 개념 처럼 만들고, PV 를 만들 때 소속 그룹을 정해 준다.
-  + 그리고 PVC 를 만들 때 StorageClass 를 지정하면 PVC 는 해당 그룹에 속한 PV 들 중에 자신의 스펙에 맞는 PV 와 연결 된다.
-+ ![Storage-NFS-Longhorn_2.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_2.png)
-  + 마지막으로 StorageClass 를 통해 동적으로 PV 를 만드는 방법 이다. 
-  + 이 방법은 사전에 StorageClass 를 만들 때 Provisioner 를 지정 해야 한다. 그리고 PVC 를 만들 때 해당 StorageClass 를 지정하면 Provisioner 가 PV 를 만들어 주면서 PVC 는 PV 에 연결 된다.
-+ ![Storage-NFS-Longhorn_3.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_3.png)
-  + PV 는 기본 속성 중에 capacity 라는 용량을 설정하는 부분과 accessMode 를 지정하는 부분이 있고, Volume Plugin 이라고 해서 PV 의 실체를 결정하는 옵션이 있다.
-+ ![Storage-NFS-Longhorn_4.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_4.png)
-  + Volume Plugin 의 종류에는 대표적으로 hostpath 가 있는데, PV 를 hostpath 로 만들면 Worker Node 에 지정된 path 를 PV 에 대한 Volume 으로 한다는 것을 의미 한다.
-+ ![Storage-NFS-Longhorn_5.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_5.png)
-  + 만약 외부 Storage 에 NFS 서버가 구성 되어 있을 경우 PV 의 Volume Plugin 을 NFS 로 지정 할 수 있다. 이렇게 할 경우 외부 NFS 서버와 연결할 수 있는 NFS 클라이언트의 역할을 하게 된다.
-  + k8s 가 OS 에 설치 되어 있는 NFS 클라이언트 기능을 이용해서 가능하도록 해준다. 만약 OS 에 NFS 클라이언트가 설치되어 있지 않다면, 이 기능은 동작하지 않는다.
-+ ![Storage-NFS-Longhorn_6.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_6.png)
-  + Cloud Service 의 Volume 에 연결하고 싶으면 해당 서비스에 맞는 Volume 플러그인 들이 있다.
-  + Cloud Service 뿐만 아니라 자사 내부 Volume Solution 을 가지고 있다면 PV 를 통해 바로 연결 할 수도 있다. 
-  + 각 서비스 플랫폼이나 솔루션 업체들이 자신들의 Volume 과 연결 가능한 플러그인들을 k8s 오픈소스에 기여했기 때문에 바로 연결하는 것이 가능한 것이다.
-+ ![Storage-NFS-Longhorn_7.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_7.png)
-  + k8s 문서를 보면 바로 사용 가능한 Volume 플러그인 목록들이 있다.
-+ ![Storage-NFS-Longhorn_8.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_8.png)
-  + Volume 플러그인 뿐만 아니라 Provisioner 도 같이 추가한 것들은 StorageClass 를 통해 Dynamic Provisioning 이 가능하다. 이것도 k8s 문서를 보면 플러그인 별로 내부 Provisioner 가능 여부를 확인할 수 있다.
-+ ![Storage-NFS-Longhorn_9.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_9.png)
-  + 마지막으로 CSI 라는 Container Storage Interface 가 있다. 
-  + 만약 미리 자신의 Volume Solution 에 대한 플러그인 들을 k8s 에 반영하지 않았다던가, 반영 했더라도 Volume 의 최신 버전이 배포 되었을 때, 그 버전을 지원할 수 있는 Volume 플러그인을 바로 적용 하기 위해 CSI 를 사용 할 수 있다.
-  + k8s 문서 중 CSI 를 만드는 방법에 대한 가이드가 있고 기업은 그 가이드에 따라 CSI 플로그인이나 Provisioner 를 만들고 설치 방법만 사용자에게 안내하면, 필요한 경우 자신의 Cluster 에 반영 할 수 있다.
-  + 뿐만 아니라 Volume Soultion 자체도 기존 Volume 시스템과 연결하는 구조가 아닌 새롭게 Container 로 Volume 시스템 자체를 띄울 수 있도록 한 기업도 많이 있다.
-  + 통째로 csi-plugin 과 해당 Volume Solution 을 한 번에 설치할 수 있게 해두면 사용자 입장에서는 간단하게 Volume Solution 을 적용 하고 k8s 의 PC, PVC 를 통해 쉽게 사용 할 수 있게 된다.
-+ ![Storage-NFS-Longhorn_10.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_10.png)
-  + 각 Volume 마다 Storage Type 이 있다. NFS 는 전형적인 FileStorage 이고 Cloud Service 는 다양한 Volume Solution 들이 있기 때문에 대부분 BlockStorage, FileStorage 그리고 ObjectStorage 모두 지원 한다.
-  + 현재 k8s 에 설치된 플러그인으로 3rd Party Vendor 들은 대부분 FileStorage 를 지원하고 있다. (아닌 것들도 있다.)
-  + CSI 는 같은 Ceph 솔루션 이라고 하더라도 새롭게 Container 베이스로 Volume 솔루션을 설치 할 경우 모든 Storage 타입이 지원 가능하다. 다른 솔루션 들은 각자의 특성에 맞는 Storage 타입을 제공 한다.
-  + 그래서 각 Volume 솔루션 마다 어떤 타입의 Storage 인지 기본적으로 알고 있어야 한다. 각 Storage 에서 지원하는 Access Mode 는 가이드를 확인해서 제공하는 기능을 사용해야 한다.
-  + 크게 FileStorage, ObjectStorage 와 BlockStorage 는 기술적으로 다른 부분이 있다.
-+ ![Storage-NFS-Longhorn_11.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_11.png)
-  + FileStorage 와 ObjectStorage 는 RWO 를 지원하기 때문에 하나의 Node 위에 다수의 Pod 에서 연결 가능하다. RWM 과 ROM 도 지원 가능하기 때문에 다른 Node 에 있는 다른 Pod 들 에서도 연결 가능하다.
-+ ![Storage-NFS-Longhorn_12.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_12.png)
-  + BlockStorage 는 기술적으로 특정한 Node 의 Storage 를 마운트 하는 개념이기 때문에 하나의 Node 위에 다수의 Pod 와 연결 가능하지만, 다른 Node 위에 있는 Pod 는 연결이 불가능 하다.
-  + 예를 들어 Node3 에 있던 Pod 가 Node2 로 옮겨진 경우 기존 Node 와의 연결을 끊고 새 Node 와 연결 되는 것은 가능하지만, 두 Node 와 BlockStorage 가 동시에 연결이 되는 것은 불가능 하다.
-  + 그렇기 때문에 BlockStorage 를 사용 한다는 것은 PV 의 Access Mode 를 사용할 때 RWO 옵션만 지원 된다는 것을 의미 한다.
-+ ![Storage-NFS-Longhorn_13.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_13.png)
-  + 사용하는 경우를 보면 일반적으로 FileStorage 와 ObjectStorage 는 Pod 가 어느 Node 에 있더라도 연결이 가능해서 공유 데이터 용도로 사용 한다. 그 중 ObjectStorage 는 주로 백업이나 이미지 저장 용도로 사용 한다. 이런 특징을 가지고 있기 때문에 Deployment 에 PVC 를 연결할 때 주로 사용 한다.
-  + 반면 BlockStorage 는 주로 DB 데이터용으로 사용 한다. 직업 Node 와 BlockStorage 가 마운트 되었기 때문에 빠른 읽기와 쓰기가 가능하고, StatefulSet 은 Pod 를 만들 때마다 PVC 를 새로 만들기 때문에 BlockStorage 의 특성과 잘 맞다.
-  + 대부분의 DB 솔루션들을 보면 BlockStorage 를 사용해서 StatefulSet 으로 배포하는 경우를 자주 볼 수 있다.
+ReplicaSet이 보이지만 Pod가 만들어지지 않으면 ReplicaSet 이벤트의 quota나 정책 오류를 확인한다. Pod가 만들어졌지만 `NODE`가 없다면 스케줄링 조건을 확인한다. 노드에 배정된 뒤에는 sandbox 생성, 이미지 pull, 볼륨 마운트 이벤트를 확인한다.
 
-### BlockStorage (Longhorn)
-+ 실습에서 BlockStorage 인 Longhorn 을 설치 해 볼 것인데, CSI 가 어떤 흐름으로 처리 되는지에 대해서만 알아 본다.
-+ ![Storage-NFS-Longhorn_14.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_14.png)
-  + Volume Solution 과 CSI 플러그인을 모두 설치 했을 경우 Node 들 위에 위 이미지에 보이는 것과 같은 Pod 들이 생긴다.
-  + 크게 Controller Plugin 과 Node Plugin 으로 나뉜다. Controller Plugin 에 대한 Pod 들은 주로 Deployment 로 만들어 지고, CSI 를 담당하는 주요 기능에 대한 역할을 한다.
-  + Node Plugin 은 해당 Pod 들이 DaemonSet 으로 만들어지고, 각 Node 별로 해당 Solution 으로써의 기능이 Volume 을 생성하는 기능을 한다.
-  + Volume 이 생성되는 흐름을 보면서 각 기능에 대해 알아 본다.
-+ ![Storage-NFS-Longhorn_15.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_15.png)
-  + 먼저 Longhorn 에 대한 StorageClass 가 만들어져 있고, 이것을 사용해서 PVC 를 만들면 csi-provisioner 는 PVC 를 바라보고 있다가 PVC 가 생성됨을 확인하고, 이것에 맞는 PV 를 만들어서 PVC 와 연결 된다.
-  + 그리고 csi-resizer 도 PVC 를 모니터링 하고 있는데, PVC 에 대한 Volume 크기가 변하는 것을 보고 있다가 사용자가 Volume 크기를 변경하면 이것을 처리해 주는 역할을 한다.
-+ ![Storage-NFS-Longhorn_16.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_16.png)
-  + Longhorn 에는 구현되어 있지 않지만 csi-snapshotter 는 VolumeSnapShot 오브젝트를 통해 Volume 에 대한 스냅샷을 찍는다.
-+ ![Storage-NFS-Longhorn_17.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_17.png)
-  + 다시 돌아와서 PV 가 만들어져 있으면, 특정 Node 에 있는 csi-plugin 은 해당 Node 에 있는 Volume 솔루션 manager 를 통해 Volume 을 생성 하라고 하고, 이 요청은 Engine 을 저쳐서 Engine 이 결국 Volume 을 만든다.
-+ ![Storage-NFS-Longhorn_18.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_18.png)
-  + Pod 를 PVC 에 연결 하면 VolumeAttachment 오브젝트가 생기고, VolumeAttachment 를 감시하고 있던 csi-attacher 가 Volume 과 Pod 를 연결 해준다.
-+ ![Storage-NFS-Longhorn_19.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_19.png)
-  + 솔루션 자체적으로 longhorn-ui 가 있는데, 이것은 manager 와 직접 통신하고 있기 때문에 ui 를 통해 Volume 에 대한 모니터링과 제어가 가능하다.
-+ ![Storage-NFS-Longhorn_20.png](../../../../assets/img/kubernetes-trending/Storage-NFS-Longhorn_20.png)
-  + 마지막으로 솔류션 자체적으로 해당 Node 에 별도로 설치해야 하는 패키지가 있으면 설치해 줘야 한다.
+#### Pod 네트워크와 Calico
 
-### 실습
-+ [https://kubetm.github.io/k8s/09-intermediate-architecture/storage/](https://kubetm.github.io/k8s/09-intermediate-architecture/storage/)
+보통 하나의 Pod 안에 있는 컨테이너는 네트워크 네임스페이스를 공유하여 서로 `localhost`로 접근할 수 있다. Linux 런타임은 흔히 pause 컨테이너를 둔 Pod 샌드박스를 사용해 이 공유 환경을 유지한다. `hostNetwork`를 쓰는 경우에는 노드 네트워크 네임스페이스를 사용한다.
 
-## Logging - PLG Stack
-+ k8s 아키택처에서 말하는 logging 은 Application 의 로그 데이터를 말하고 monitoring 은 cpu 나 memory 와 같은 자원을 얘기 한다.
-+ 이런 기능들에 대해 k8s 자체적으로 제공되는 Core Pipeline 이 있고, 추가로 플러그인을 설치해서 기능을 추가할 수 있는 Service Pipeline 이 있다.
+일반 Pod에 CNI가 네트워크 인터페이스와 주소를 설정한다. Calico의 Linux 구성에서 가상 인터페이스 쌍은 Pod의 인터페이스와 노드 쪽 인터페이스를 연결한다. 같은 노드의 Pod는 노드 안에서 라우팅된다. 다른 노드에 있는 Pod는 환경에 따라 노드 간 경로를 직접 사용하거나, IP-in-IP 혹은 VXLAN으로 원래 패킷을 캡슐화해 상대 노드로 보낸다. 수신 노드는 캡슐화를 벗기고 목적지 Pod로 전달한다. 캡슐화 유무와 방식은 Calico 주소 풀과 네트워크 구성에 달려 있다. [Calico Overlay Networking](https://docs.tigera.io/calico/latest/networking/configuring/vxlan-ipip)
 
-### Core Pipeline (Logging / Monitoring)
-+ ![Logging-PLGStack.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack.png)
-  + Worker Node 에는 Kubelet 과 Container Runtime 영역이 있고, 실제 이 Node 의 자원인 CPU/Memory 와 데이터를 저장하는 Disk 가 있다.
-+ ![Logging-PLGStack1.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack1.png)
-  + k8s 로 Pod 생성 요청을 받으면, Node 위에 띄워져 있는 Kubelet 은 Pod 를 만들고 그 안에 있는 Container 는 Container Runtime 에게 맡긴다.
-  + 다양한 종류의 Container Runtime 을 만들어주는 솔루션들이 있지만 그 중 Docker 가 설치되어 있다.
-+ ![Logging-PLGStack2.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack2.png)
-  + Docker 가 Worker Node 의 Disk 를 사용 하면서 데이터를 사용하고 로그를 생성 한다. 뿐만 아니라 서비스가 기동 되면서 cpu 와 memory 자원도 사용 한다.
-+ ![Logging-PLGStack3.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack3.png)
-  + 이 상태에서 monitoring 에 대한 Core Pipeline 은 (앞서 HPA 에 대해 정리할 때도 보았던 내용이지만) 각 Node 에 있는 kubelet 은 별도로 설치 되어 있는 리소스에 찍힌 cAdvisor 를 통해 Docker 로부터 cpu, memory 정보를 가지고 올 수 있다.
-+ ![Logging-PLGStack4.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack4.png)
-  + 각 Node 의 모니터링 정보는 metric 서버로 모인다. 그러면 사용자는 kubectl top 명령으로 kube-apiserver 를 통해 이 정보를 조회할 수 있다.
-+ ![Logging-PLGStack5.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack5.png)
-  + 그리고 kubectl log 명령으로 Container 의 로그 정보를 조회할 수 있다. 그러면 kubelet 을 통해 바로 해당 Container 의 로그 파일을 볼 수 있다. 위 이미지의 구조가 k8s 에서 제공하는 Core Pipeline 이다.
+```mermaid
+flowchart TD
+    A["Pod A: eth0"] --> VethA["워커 A: veth와 라우팅"]
+    VethA -->|같은 노드| Local["워커 A의 다른 Pod"]
+    VethA -->|다른 노드| Transport["직접 라우팅 또는 IP-in-IP나 VXLAN"]
+    Transport --> VethB["워커 B: 라우팅과 veth"]
+    VethB --> B["Pod B: eth0"]
+```
 
-### Service Pipeline (Logging / Monitoring)
-+ 별도의 플러그인을 설치하는 Service Pipeline 을 정리 한다.
-+ ![Logging-PLGStack6.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack6.png)
-  + 데이터 수집을 위해 DaemonSet 을 사용한 Agent 영역이 kubelet 처럼 모든 Node 에 있다. 
-  + 이 Agent 가 cAdvisor 나 Container Runtime 또는 Worker Node 를 통해 Log 와 Resource 자원을 수집 한다.
-+ ![Logging-PLGStack7.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack7.png)
-  + 별도의 Worker Node 에 Metric 서버와 같이 각 Node 의 Metric 을 수집하고 분석하는 서버 영역이 있다. 
-  + 이 서버에는 많은 데이터가 저장 되기 때문에 별도의 저장소를 구성하는 것이 권장 된다. 
-  + 마지막으로 Web UI 가 수집 서버로 질의 하면서 필요한 정보를 사용자에게 보여주는게 Service Pipeline 의 기본 구조 이다.
-  + 대표적인 오픈소스로 Elastic, Loki, Prometheus 등이 있다.
+예를 들어 Pod A의 `10.244.1.10`에서 다른 노드의 Pod B `10.244.2.20`로 IP-in-IP 트래픽을 보낸다고 하자. 안쪽 IP 헤더에는 두 Pod의 주소가 남고, 바깥 IP 헤더에는 출발 노드와 도착 노드의 주소가 들어간다. 수신 노드가 바깥 헤더를 제거하면 목적지 Pod IP로 라우팅할 수 있다. 네트워크가 캡슐화를 막거나 MTU가 충분하지 않으면 같은 노드에서는 동작해도 다른 노드로 보내는 요청이 실패할 수 있다. [Calico 네트워크 선택 기준](https://docs.tigera.io/calico/latest/networking/determine-best-networking)
 
-### Node-level Logging (단일 Node 안에서 이루어지는 로깅)
-+ ![Logging-PLGStack8.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack8.png)
-  + 단일 Node 에서 로그 파일이 생기는 구조를 보면, Kubelet, Docker, Worker Node 영역이 있다.
-+ ![Logging-PLGStack9.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack9.png)
-  + Pod 안의 Container 에서 Application 자체 로그를 /log/app/app.log  파일을 생성한다고 가정 하자.
-+ ![Logging-PLGStack10.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack10.png)
-  + Container 는 Docker 가 만들기 때문에 Docker 의 로깅 드라이브를 통해 로그가 생성 된다. 
-  + 이 설정은 /etc/docker path 에 daemon.json 파일 안에 들어 있다. 
-  + 그 내용을 보면 Container 당 최대 3 개의 로그 파일이 생기고, 각 파일은 100 mb 씩 저장 되도록 하고 있다.  그 이상 만들어질 경우 이전 파일들이 지워진다.
-+ ![Logging-PLGStack11.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack11.png)
-  + Docker 에 이렇게 설정 되어있는 상태에서 단순히 application 에서 log 를 쌓는다고 해서 Docker 에 로그 파일이 생기는 것은 아니다.
-  + 로그는 반드시 표준 출력(이하 stdout)이나 표준 에러(이하 stderr)로 출력해야 한다. 
-  + 각 프로그래밍 언어 마다 표준 출력을 사용하는 방법이 상이하기 때문에 별도로 알아봐야 한다.
-  + stdout 또는 stderr 로 출력한 로그는 /var/lib/docker 경로에 containers 폴더가 있고, 이곳에 Container 별로 ID 폴더가 만들어 지면서 {Container_ID}-json.log 파일로 만들어 진다.
-  + 여기까지가 Docker 자체의 로깅 드라이브를 통해 Container 안의 로그가 Worker Node 에 만들어지는 과정이다.
-+ ![Logging-PLGStack12.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack12.png)
-  + k8s 는 /var/log 폴더에 pods 폴더를 만들고 네이밍룰에 따라 Docker 에서 만든 로그 파일을 링크로 연결 해준다. 그리고 이 링크 된 파일을 가지고 containers 폴더에 파일을 링크 한다.
-+ ![Logging-PLGStack13.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack13.png)
-  + 이 상태에서 만약 Pod 가 삭제 되면 Container 도 삭제 되면서 폴더가 삭제 된다. 그러면 링크와 로그파일 모두 삭제 되어 더 이상 로그를 확인 할 수 없게 된다.
-  + 다시 말해 Node 레벨의 로깅은 Pod 가 살아있는 동안 유지 되는 것이고, 이 때 kubectl 명령으로 Pod 의 실시간 로그를 볼 수 있는데, Pod 가 죽으면 더 이상 해당 Pod 의 로그를 볼 수 없다.
-  + 만약 이런 경우에도 로그를 보고 싶은 경우에는 Cluster 레벨의 로깅이 필요 하다.
-+ ![Logging-PLGStack14.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack14.png)
-  + 추가로 Termination Message Path 가 있다. default 로 Container 안 /dev 폴더 아래 termination-log 파일이 설정 되어 있다. 
-  + 이 파일은 application 에 오류가 생기거나 livenessProbe 문제시 Pod 가 restart 되는데, 이런 경우 restart 의 원인을 파악하기 위해 로그 파일을 찾게 된다. 
-  + 하지만 로그 파일을 하나씩 찾을 필요 없이 error 로그를 이 파일로 쌓게 되면 k8s 가 이 파일을 읽고 Pod 의 상세 상태에 출력 해준다.
-  + 또한 application 의 로그 뿐만 아니라 Pod 의 restart, scale out 등의 상태를 볼 수 있다.
+표준 Pod 네트워크에서는 Pod의 IP로 다른 Pod에 도달할 경로가 있어야 한다. 두 노드의 Pod IP가 직접 통신하지 못하면 CIDR 중복, 노드 경로, 오버레이에 필요한 프로토콜과 방화벽을 본다. 특정 네임스페이스나 포트에서만 실패하면 NetworkPolicy와 플러그인의 정책 적용 상태도 확인한다.
 
-### Cluster-level Logging (k8s Cluster 안의 모든 Node 에 있는 로깅)
-+ k8s 에서 제공하는 기능은 아니고 아키택처만 제공 하고 있다. 실제 다양한 모니터링 플러그인들이 이 아키택처를 사용하고 있다.
-+ ![Logging-PLGStack15.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack15.png)
-  + 가장 기본적으로 Node Level Logging 을 기반으로 각 Node 에 Agent 를 두는 방식이 있다.
-  + 각 Node 에 DaemonSet 으로 Agent 를 두어 Worker Node 에 만들어지는 로그들을 조회하는 형태이다.
-+ ![Logging-PLGStack16.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack16.png)
-  + Docker Log Driver 를 수정해서 Agent 에 바로 Log 를 쓰도록 할 수 있다. 이렇게 읽은 로그를 수집 서버로 전송하는 패턴이 Node Logging Agent 구조 이다.
-+ ![Logging-PLGStack17.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack17.png)
-  + Sidecar Container Streaming 이라고 하여 하나의 Container 에서 access.log, app.log 라는 두 종류의 로그 파일이 쌓인다고 가정 하자.
-  + 이 두 로그 파일을 stdout 으로 전송하면 Worker Node 에 파일이 쌓일 때 로그가 섞이게 된다.
-  + 이런 경우 우선 Container 에서 stdout 으로 바로 전송 하지 않고 파일로만 저장 한다. 그리고 access.log 파일을 stdout 을 전송 할 별도의 Container 를 하나 더 만들어 준다.
-  + 그러면 로그 파일 이름이 Container 단위로 저장 되기 때문에 Pod 이름에 access Container 이름으로 로그 파일이 생긴다. 
-  + app.log 도 마찬가지로 별도의 Container 를 만들어서 stdout 으로 출력하면 로그 파일이 분리되어 저장하는 구조가 된다.
-+ ![Logging-PLGStack18.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack18.png)
-  + 마지막으로 Log Agent 를 Sidecar 형태로 Pod 안에 넣는 방법이 있다. 
-  + 이렇게 하면 app Container 는 stdout 으로 출력하지 않아도 Logging Agent Container 에 의해 로그가 수집 되고, 그 로그는 수집 서버로 바로 보내줄 수 있다.
+같은 veth 쌍을 쓰더라도 노드에서 연결하는 방식은 네트워크 구현에 따라 다르다. 브리지 기반 CNI 구성에서는 호스트 쪽 veth가 `cni0` 같은 브리지에 연결된다. 앞 그림의 Calico 라우팅 예에서는 호스트 쪽 veth를 통해 목적지 Pod의 경로를 선택한다. 노드에서 Pod IP를 추적할 때는 먼저 현재 CNI가 구성한 인터페이스와 경로를 확인한다. [Kubernetes 브리지 네트워크 예제](https://v1-34.docs.kubernetes.io/docs/tutorials/cluster-management/kubelet-standalone/)
 
-### Logging / Monitoring Plugin
-+ ![Logging-PLGStack19.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack19.png)
-  + 대부분의 Logging, Monitoring Plugin 들은 Web UI / Aggregator, Analytics / Agent 스택을 가지고 있다. 
-  + 대표적인 오픈 소스로는 Elastic 에서 제공하는 솔루션이다. 
-  + UI 를 담당하는 Kibana, 조회와 분석으로 유명한 Elasticsearch 그리고 Agent Log 로 Logstash 의 조합으로 ELK 스택이라고 부른다.
-+ ![Logging-PLGStack20.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack20.png)
-  + 유명한 수집 Agent 중 하나로 Fluentd 가 있고, 이것을 k8s 용으로 가볍게 나온 Fluent-bit 솔루션이 있다. 
-  + 보통 Logstash 보다 Fluent-bit 를 Elasticsearch 와 연결 해서 사용 하고 EFK 스택 이라고 부른다.
-+ ![Logging-PLGStack21.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack21.png)
-  + 대표적인 모니터링 시스템으로 유명한 Prometheus 가 있는데, 이것도 Prometheus 자체 Dashboard 보다 Grafana 라는 UI 가 유명하기 때문에 대체해서 사용하는 편이다. 또한 Loki 등을 사용한 PLG 스택도 있다.
+#### Service의 가상 IP에서 실제 Pod IP까지
 
-### PLG Stack
-+ ![Logging-PLGStack22.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack22.png)
-  + Master Node 와 Worker Node 에는 Pod 단위로 로그가 쌓이고 있다.
-+ ![Logging-PLGStack23.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack23.png)
-  + PLG Stack 을 설치하면 DaemonSet 으로 Promtail 이라는 Agent 가 모든 Node 에 설치되고  ConfigMap 으로 Promtail 이 해당 Pod 의 log path 를 읽도록 설정 된다.
-+ ![Logging-PLGStack24.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack24.png)
-  + StatefulSet 으로 Loki 가 설치 되고, Loki 로 들어오는 서비스를 통해 모든 Promtail 에서 Service 로 Log 파일을 Push 한다.
-+ ![Logging-PLGStack25.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack25.png)
-  + Deployment 로 Grafana 가 설치 된다. 원래 NodePort 가 아닌 ClusterIP 로 Service 가 생기는데, 외부에서 접속이 가능하도록 하기 위해 실습에서는 NodePort 로 변경 할 예정이다.
-+ ![Logging-PLGStack26.png](../../../../assets/img/kubernetes-trending/Logging-PLGStack26.png)
-  + 그림의 예시로 30,000 번 포트로 접근해서 UI 로 로그를 조회하면, Grafana 에서 Loki 로 API Query 를 전송 하면서 원하는 로그를 볼 수 있게 된다.
+DNS로 `api.default.svc.cluster.local`을 조회하면 일반 Service의 주소를 받는다. Linux iptables 모드에서는 kube-proxy가 Service와 EndpointSlice를 관찰해 커널 규칙을 갱신하고, 트래픽을 처리하는 커널이 백엔드 Pod IP와 포트로 목적지를 변환한다. 목적지가 원격 노드의 Pod면 앞 절의 Pod 네트워크 경로를 사용한다.
 
-### 실습 
-+ [https://kubetm.github.io/k8s/09-intermediate-architecture/logging/](https://kubetm.github.io/k8s/09-intermediate-architecture/logging/)
+```mermaid
+flowchart TD
+    Client["클러스터 내부 클라이언트"] --> DNS["Service 이름으로 DNS 조회"]
+    DNS --> VIP["ClusterIP와 Service 포트로 요청"]
+    External["외부 클라이언트"] --> NodePort["노드 IP와 NodePort로 요청"]
+    VIP --> Translate["서비스 데이터 경로에서 백엔드 선택 및 전달"]
+    NodePort --> Translate
+    Slice["EndpointSlice: Pod IP, 포트, 준비 상태"] -.-> Translate
+    Translate --> Network["Pod 네트워크의 로컬 또는 노드 간 라우팅"]
+    Network --> Backend["백엔드 Pod의 targetPort"]
+```
+
+과거 userspace 방식은 사용자 공간 프록시가 직접 패킷 처리 경로에 들어갔다. 현대 Linux 환경의 kube-proxy는 배포 버전과 설정에 따라 iptables, nftables 또는 IPVS 구성을 볼 수 있다. kube-proxy를 대체하는 데이터 경로를 제공하는 네트워크 구현도 있다. 모드별 NAT, 클라이언트 IP 보존, NodePort 수신 주소 동작이 달라질 수 있으므로 실제 구현과 `externalTrafficPolicy`를 확인한다. [Virtual IPs and Service Proxies](https://kubernetes.io/docs/reference/networking/virtual-ips/)
+
+##### 네트워크 문제를 DNS부터 분리하기
+
+```bash
+kubectl get pods -o wide
+kubectl get svc
+kubectl get endpointslices -l kubernetes.io/service-name=api -o wide
+kubectl run net-check --rm -it --restart=Never --image=busybox:1.37 -- sh
+```
+
+실습용 셸에서 `nslookup api`, `wget -T 5 -qO- http://api`를 차례로 실행한다. 같은 백엔드의 Pod IP와 실제 포트로도 요청해 두 경로를 비교한다. DNS 조회만 실패하면 DNS 주소와 네임스페이스를, Pod IP 접속까지 실패하면 네트워크 정책, 노드 간 경로, 프로세스 수신 포트를 조사한다.
+
+#### NFS 파일 스토리지와 Longhorn 블록 스토리지
+
+| 유형 | 접근 경로 | 주로 확인할 조건 |
+| --- | --- | --- |
+| 노드 로컬 디스크 | 배치된 워커의 경로나 장치 | 노드 종속성, 로컬 PV의 node affinity |
+| NFS 파일 스토리지 | 노드의 NFS 클라이언트가 서버의 export를 마운트 | export 권한, 서버 접근성, UID·GID와 접근 모드 |
+| 블록 스토리지 | 노드에 볼륨을 연결한 뒤 파일시스템 마운트 또는 장치로 제공 | 연결 가능 위치, 드라이버의 동시 연결 제한, detach 완료 여부 |
+| 오브젝트 스토리지 | 애플리케이션의 HTTP API 또는 별도 어댑터 | 키와 권한, 보존 정책, 파일시스템과 다른 쓰기·갱신 의미 |
+
+`ReadWriteOnce`는 하나의 노드에서 읽기·쓰기하도록 제공하는 모드이며 같은 노드의 여러 Pod가 사용하는 경우가 가능하다. Pod 하나로 제한하려면 지원되는 CSI 환경에서 `ReadWriteOncePod`를 고려한다. `ReadOnlyMany`와 `ReadWriteMany`는 여러 노드에서의 접근을 표현하며 실제 지원 여부는 드라이버와 백엔드에 달려 있다. `volumeMode: Filesystem`은 파일시스템으로, `Block`은 원시 블록 장치로 노출한다. Volume access mode 하나로 애플리케이션 수준의 쓰기 동시성까지 보장되지는 않는다. [Persistent Volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/)
+
+##### 마련된 NFS 경로를 PV와 PVC로 연결하기
+
+NFS 서버가 이미 파일시스템을 내보내고 있다면 해당 경로를 정적 PV로 등록해서 쓸 수 있다. 서버 주소 `192.0.2.25`와 경로는 문서용 예시이므로 실습용 NFS 서버의 값으로 교체한다. Pod가 배치될 노드는 NFS 서버에 접근할 수 있어야 하고, 마운트 보조 프로그램이 필요한 구성이라면 노드에 준비한다. [Persistent Volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/)
+
+```yaml
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: shared-nfs-demo
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes: ["ReadWriteMany"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  nfs:
+    server: 192.0.2.25
+    path: /export/k8s-demo
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shared-nfs-demo
+  namespace: default
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: ""
+  volumeName: shared-nfs-demo
+  resources:
+    requests:
+      storage: 1Gi
+```
+
+`storageClassName: ""`로 기본 StorageClass의 동적 생성 대상에서 제외하고 `volumeName`으로 준비된 PV를 지정했다. `kubectl get pv shared-nfs-demo`와 `kubectl -n default get pvc shared-nfs-demo`에서 두 리소스의 `Bound` 상태를 확인한다. 실제 파일 읽기·쓰기는 PVC를 마운트한 Pod에서 별도로 검증한다. 이 구성의 PV 용량 표기는 PVC 바인딩에 쓰며, NFS 공유 경로의 저장 한도는 서버 쪽 정책에 따른다.
+
+##### CSI의 생성, 연결, 마운트 책임
+
+PVC가 StorageClass를 요청하면 외부 프로비저너가 드라이버에 볼륨 생성을 요청하고 결과를 PV에 기록한다. 연결이 필요한 드라이버에서는 VolumeAttachment를 토대로 CSI attacher가 노드에 볼륨이 연결되도록 한다. 노드의 CSI 플러그인은 kubelet의 요청에 따라 장치 준비와 컨테이너에 노출할 경로 게시를 맡는다. 확장과 스냅샷은 드라이버와 관련 컨트롤러가 지원할 때 사용할 수 있다.
+
+```mermaid
+flowchart TD
+    Claim["PVC와 StorageClass"] --> Provision["CSI 프로비저너: 볼륨 생성"]
+    Provision --> PV["PV에 백엔드 볼륨 식별자 기록"]
+    PV --> Attachment["필요 시 VolumeAttachment로 노드 연결"]
+    Attachment --> Plugin["CSI 노드 플러그인: 마운트 또는 장치 준비"]
+    Plugin --> Pod["Pod에 지정한 볼륨 경로 제공"]
+    Snapshot["VolumeSnapshot"] -.->|드라이버 지원 필요| PV
+```
+
+CSI 컨트롤러 쪽에는 보통 `csi-provisioner`, `csi-attacher`, `csi-resizer` 같은 보조 컨테이너가 있다. 각 노드의 플러그인은 일반적으로 DaemonSet으로 설치한다. PVC의 요청 용량을 늘릴 때는 StorageClass의 `allowVolumeExpansion`과 드라이버 지원을 확인한다. 스냅샷은 `VolumeSnapshot` 오브젝트, 스냅샷 컨트롤러, 드라이버의 스냅샷 지원이 연결되어야 사용할 수 있다.
+
+Longhorn은 볼륨별 엔진을 두고 데이터를 여러 노드에 있는 복제본으로 동기 복제할 수 있다. Longhorn Manager는 볼륨과 복제본 상태를 관리한다. RWX 볼륨은 Longhorn의 share manager를 통해 NFS로 제공할 수 있다. 엔진 버전과 배포 방식에 따라 노드 요구사항이 달라지므로 NFS 클라이언트나 iSCSI 관련 패키지의 필요 여부는 설치 문서에서 확인한다. 볼륨 복제본은 가용성에 사용되며, 클러스터 외부에 보존할 복구 지점은 백업 구성에서 별도로 준비한다. [Longhorn 문서](https://longhorn.io/docs/) · [Longhorn RWX Volumes](https://longhorn.io/docs/latest/nodes-and-volumes/volumes/rwx-volumes/)
+
+```mermaid
+flowchart LR
+    App["Pod의 블록 볼륨 I/O"] --> Engine["Longhorn의 볼륨 엔진"]
+    Engine -->|동기 복제| A["워커 A에 있는 복제본"]
+    Engine -->|동기 복제| B["워커 B에 있는 복제본"]
+    Manager["Longhorn Manager"] -.->|엔진과 복제본 관리| Engine
+```
+
+볼륨 사용을 기다리는 Pod는 `kubectl describe pvc PVC`와 `kubectl describe pod POD`에서 각각 PVC 생성과 마운트 이벤트를 확인한다. `kubectl get volumeattachments`는 연결 단계가 있는 드라이버를 진단하는 데 사용한다. Longhorn에서는 Longhorn 네임스페이스의 CSI Pod, 엔진, 복제본 상태를 함께 확인한다.
+
+#### 노드 로그와 중앙 수집 경로
+
+애플리케이션이 stdout이나 stderr로 쓰면 컨테이너 런타임이 로그를 노드에 기록한다. kubelet은 로그 회전과 보존을 관리하며, `kubectl logs`는 API 서버와 kubelet을 통해 컨테이너 로그를 읽는다. 일반적인 Linux 경로는 `/var/log/pods`이며 `/var/log/containers`에는 컨테이너별 로그를 가리키는 링크가 있을 수 있다. 다른 파일에 직접 쓴 로그는 stdout으로 보내거나 별도 수집 경로를 구성해야 한다. 이전 컨테이너의 로그는 남아 있으면 `--previous`로 볼 수 있고, Pod와 노드의 삭제에 대비하려면 외부 저장소에 수집해야 한다.
+
+```mermaid
+flowchart TD
+    App["애플리케이션 stdout과 stderr"] --> Node["CRI 런타임의 노드 로그 파일"]
+    Node --> Kubelet["kubelet이 제공하는 컨테이너 로그"]
+    Kubelet --> CLI["kubectl logs"]
+    Node --> Agent["노드별 DaemonSet의 로그 수집기"]
+    Agent --> Loki["Loki: 저장과 조회 API"]
+    UI["Grafana Explore"] -->|LogQL 조회| Loki
+```
+
+##### 노드에서 로그가 회전할 때
+
+CRI 기반 환경에서는 kubelet의 `containerLogMaxSize`와 `containerLogMaxFiles`로 로그 회전 범위를 구성할 수 있다. `kubectl logs`로 읽는 범위는 최신 로그 파일로 제한되므로 이미 회전된 로그를 계속 조회해야 한다면 노드 수집기의 파일 추적과 중앙 보존 기간을 확인한다. 오래된 Docker Engine 예시에서 나오는 `json-file` 로그 드라이버 설정은 Docker 쪽 회전 정책이며, Kubernetes kubelet의 설정과 적용 위치가 다르다. [Kubernetes Logging Architecture](https://kubernetes.io/docs/concepts/cluster-administration/logging/)
+
+##### 수집 방식 선택하기
+
+- 노드 수집기는 DaemonSet을 사용해 노드의 컨테이너 로그에 접근한다. 애플리케이션별 수집기를 반복해서 배포하는 비용을 줄일 수 있다.
+- 스트리밍 사이드카는 기존 애플리케이션이 볼륨에 쓴 `access.log`와 `app.log` 등을 읽어 stdout으로 보낸다. 컨테이너별 로그로 분리할 수 있고 파일 회전과 수명은 애플리케이션과 함께 관리해야 한다.
+- 수집 사이드카는 볼륨의 로그를 중앙 저장소에 직접 전송한다. 워크로드별 파싱 규칙을 적용할 수 있는 대신 Pod마다 수집기의 자원을 사용한다.
+
+실패 원인을 짧게 기록할 때는 `/dev/termination-log`를 사용할 수 있다. kubelet이 내용을 컨테이너 종료 상태의 메시지로 올린다. 재시작 이유와 당시 애플리케이션 로그를 함께 보는 것이 좋다. [Kubernetes Logging Architecture](https://kubernetes.io/docs/concepts/cluster-administration/logging/)
+
+##### 로그 파이프라인의 구성요소 비교
+
+| 구성 | 로그 처리와 저장 | 조회 화면 |
+| --- | --- | --- |
+| ELK | Logstash가 수집·변환하고 Elasticsearch가 로그를 인덱싱한다 | Kibana |
+| EFK | Fluentd 계열 수집기와 Elasticsearch를 연결한다. 노드 에이전트로 Fluent Bit을 사용할 수 있다 | Kibana |
+| PLG | Promtail이 전송하고 Loki가 라벨을 인덱싱해 로그를 조회한다. 새 배포의 수집기는 Alloy나 Fluent Bit으로 구성할 수 있다 | Grafana |
+
+수집기에서 전송할 로그 경로와 Kubernetes 메타데이터를 설정한다. Loki의 로그 라벨은 조회할 스트림을 찾는 데 쓰고, 메시지의 세부값은 LogQL에서 파싱해 조회할 수 있다. [Loki 개요](https://grafana.com/docs/loki/latest/get-started/overview/) · [Loki에 Fluent Bit 연결하기](https://grafana.com/docs/loki/latest/send-data/fluentbit/)
+
+##### Loki·Grafana와 메트릭 조회 실습
+
+PLG는 Promtail이 노드 로그를 읽어 Loki에 보내고 Grafana가 이를 조회하는 구성이다. Promtail은 2026년 3월 2일에 지원이 종료되었으므로 새 구성에서는 Grafana Alloy 같은 지원 중인 수집기로 전달 경로를 구성할 수 있다. 로그의 네임스페이스, 앱, 컨테이너 이름을 라벨로 사용하면 범위를 좁히기 쉽다. 요청 ID처럼 값이 계속 증가하는 필드는 조회 시 파싱할 필드로 남긴다. [Promtail 지원 종료 안내](https://grafana.com/docs/loki/latest/send-data/promtail/)
+
+예를 들어 노드마다 수집기 DaemonSet을 두고 ConfigMap에 수집 경로와 라벨 정책을 지정한다. 수집기는 Loki의 클러스터 내부 쓰기 주소로 전송하고, Grafana는 조회 주소를 데이터 소스로 쓴다. 제어 평면 노드의 Pod 로그까지 포함하려면 수집기가 그 노드에 배치될 수 있는지 확인한다. 예제 구성에서 Loki 데이터의 지속성을 위해 PVC를 사용했다면, Grafana 서비스의 외부 공개 여부와 Loki 스토리지 보존은 각각 설정해야 한다.
+
+메트릭은 별도의 수집 경로를 사용한다. Metrics Server가 kubelet의 CPU·메모리 정보를 `metrics.k8s.io` API로 제공하면 `kubectl top`이나 HPA에서 사용할 수 있다. Prometheus를 설치한 경우 애플리케이션·노드 메트릭을 수집하고 저장해 장기간 변화나 경보 조건을 볼 수 있다. Grafana에서는 Loki와 Prometheus를 각각 데이터 소스로 연결할 수 있다. [Resource Metrics Pipeline](https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-metrics-pipeline/)
+
+```bash
+kubectl logs deployment/api --tail=100
+kubectl logs POD -c CONTAINER --previous --tail=100
+kubectl top pods
+kubectl -n observability port-forward service/grafana 3000:80
+```
+
+위 명령의 Deployment, Pod, 네임스페이스, Grafana Service 포트는 실습 환경에 맞춘다. Grafana에서 Loki 데이터 소스를 선택하고 수집기가 `namespace`와 `app` 라벨을 추가하도록 구성했다면 `{namespace="default", app="api"} |= "error"`로 조회할 수 있다. 로그가 보이지 않으면 먼저 `kubectl logs`에서 stdout 기록을 확인하고, 수집기가 해당 노드의 로그를 읽는지, Loki 전송과 라벨 설정이 성공했는지 점검한다.
