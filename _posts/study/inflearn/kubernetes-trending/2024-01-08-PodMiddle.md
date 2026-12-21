@@ -181,6 +181,10 @@ flowchart TD
     Node --> Evicted["Pod 상태와 노드 이벤트에서 Evicted 확인"]
 ```
 
+##### 리소스 선언을 비교해 실제 QoS 등급 보기
+
+일반 컨테이너가 하나인 Pod에서 CPU request와 limit를 모두 `100m`, 메모리 request와 limit를 모두 `64Mi`로 설정하면 `Guaranteed`가 된다. 메모리 limit를 `128Mi`로 바꾸면 request와 달라져 `Burstable`이 된다. 두 자원 설정을 모두 생략하면 일반적으로 `BestEffort`가 되지만, 네임스페이스의 LimitRange가 기본값을 채우는 환경이라면 결과가 달라질 수 있다. `kubectl get pod POD -o jsonpath='{.status.qosClass}'`와 `kubectl get pod POD -o yaml`을 함께 보면 API에 반영된 값으로 분류를 확인할 수 있다.
+
 #### 노드 선택은 자원과 배치 조건의 교집합
 
 - `nodeName`은 특정 노드에 직접 할당할 때 사용한다. 기본 스케줄러의 필터링을 건너뛴다.
@@ -199,6 +203,45 @@ flowchart TD
 ##### Pod를 같은 가용 영역에 두거나 서로 다른 노드에 두는 경우
 
 영역 A의 노드에 `app=cache` Pod가 있고, 영역 B에는 같은 라벨의 Pod가 없다고 가정한다. `podAffinity`의 필수 조건으로 `app=cache`를 선택하고 `topology.kubernetes.io/zone`을 지정하면 새 서버는 영역 A의 다른 노드에도 배치될 수 있다. 같은 서버 복제본을 한 노드에 몰지 않으려면 해당 서버 라벨을 선택한 `podAntiAffinity`의 `topologyKey`에 `kubernetes.io/hostname`을 사용한다. 필수 조건을 충족하는 노드가 없다면 Pod가 대기하고, 선호 조건만 있으면 나머지 조건을 충족하는 노드로 배치될 수 있다.
+
+##### 필수 Pod affinity가 노드 선택을 제한하는 예제
+
+두 Pod를 `cache-affinity.yaml`에 저장해 같은 네임스페이스에 적용한다. `cache-affinity-api`에는 `app=cache-affinity-cache`인 Pod가 놓인 노드에서만 실행한다는 조건이 있다. 그 노드에 자원 여유가 없다면 다른 노드가 비어 있어도 새 Pod는 대기할 수 있다.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cache-affinity-cache
+  labels:
+    app: cache-affinity-cache
+spec:
+  containers:
+    - name: worker
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cache-affinity-api
+  labels:
+    app: cache-affinity-api
+spec:
+  affinity:
+    podAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchLabels:
+              app: cache-affinity-cache
+          topologyKey: kubernetes.io/hostname
+  containers:
+    - name: worker
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+```
+
+`kubectl apply -f cache-affinity.yaml`을 실행하고 `kubectl get pod cache-affinity-cache cache-affinity-api -o wide`에서 두 `NODE` 값을 비교한다. 대상 Pod가 없을 때는 API Pod가 `Pending`에 머물 수 있고, `kubectl describe pod cache-affinity-api`에서 `FailedScheduling` 이유를 확인한다. `IgnoredDuringExecution`은 배치 후 대상 Pod의 라벨이나 위치가 바뀌어도 이 조건 때문에 실행 중인 API Pod를 재배치하지 않는다는 뜻이다.
 
 ##### 노드와 Pod의 라벨 조건을 함께 실습하기
 

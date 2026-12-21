@@ -113,6 +113,39 @@ flowchart TD
     Service --> Pod
 ```
 
+##### 매니페스트로 Pod와 Service의 연결 관계 보기
+
+`kubectl get deployment hello -o yaml`과 `kubectl get service hello -o yaml`을 실행하면 Deployment의 `spec.template.metadata.labels`와 Service의 `spec.selector`가 같은 `app=hello`를 쓰는 것을 볼 수 있다. 앞에서 배포한 이미지로 독립적인 Pod 하나를 직접 실행하려면 아래 구성을 `hello-standalone.yaml`에 적고 이미지 경로를 자신의 레지스트리로 바꾼다.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: hello-standalone
+  labels:
+    app: hello-standalone
+spec:
+  containers:
+    - name: hello
+      image: docker.io/your-account/hello-k8s:1.0
+      ports:
+        - name: http
+          containerPort: 8000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hello-standalone
+spec:
+  selector:
+    app: hello-standalone
+  ports:
+    - port: 8200
+      targetPort: http
+```
+
+`kubectl apply -f hello-standalone.yaml`로 적용하고 `kubectl get pods,endpointslices`의 변화를 본다. 격리된 실습에서 이 Pod를 지우면 Service의 백엔드가 비어 있는 채로 유지된다. 앞에서 만든 Deployment가 관리하는 Pod를 지우면 ReplicaSet이 대체 Pod를 만들고, 새 Pod가 준비되면 Service의 대상 주소가 갱신된다. 두 실습이 서로 영향을 주지 않도록 Service selector를 구분했다.
+
 `kubectl port-forward service/hello`는 Service의 가상 IP를 경유하는 대신, Service가 가리키는 Pod 하나를 선택해 로컬 요청을 터널링한다. Service의 가상 IP 경로를 확인하려면 클러스터 안의 다른 Pod에서 Service 이름으로 요청한다.
 
 `ImagePullBackOff`라면 `kubectl describe pod`에서 이미지 이름, 태그, 레지스트리 인증 관련 이벤트를 확인한다. Pod가 준비됐는데 요청이 실패하면 `kubectl get endpointslices -l kubernetes.io/service-name=hello`로 서비스 백엔드가 등록됐는지 확인한다.

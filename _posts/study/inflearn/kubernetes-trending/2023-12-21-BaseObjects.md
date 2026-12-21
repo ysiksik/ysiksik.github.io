@@ -42,6 +42,35 @@ flowchart LR
     Scheduler -->|다른 조건도 충족| B["노드 B: 4Gi 남음"]
 ```
 
+##### 두 컨테이너가 같은 Pod의 localhost를 사용하는 예제
+
+다음 내용을 `pod-network.yaml`로 저장한다. `server`가 8080번에서 응답하고, `client`는 같은 Pod 안에서 `127.0.0.1:8080`으로 호출한다. 서버 컨테이너를 다른 Pod로 옮기면 같은 주소는 호출하는 Pod 자신을 가리키므로 그때는 Service 이름이나 대상 Pod IP를 사용한다.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-network
+spec:
+  containers:
+    - name: server
+      image: nginxinc/nginx-unprivileged:1.28-alpine
+      ports:
+        - containerPort: 8080
+    - name: client
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+```
+
+```bash
+kubectl apply -f pod-network.yaml
+kubectl wait --for=condition=Ready pod/pod-network --timeout=120s
+kubectl exec pod-network -c client -- wget -qO- http://127.0.0.1:8080
+kubectl get pod pod-network -o wide
+```
+
+`kubectl get pod -o wide`에 보이는 IP는 Pod에 할당된 주소다. 두 프로세스가 같은 인터페이스와 포트를 동시에 쓰려 한다면 애플리케이션 로그에서 포트 바인딩 실패를 확인한다. 서로 다른 Pod에 같은 컨테이너 포트를 쓰는 경우에는 각 Pod의 네트워크 네임스페이스가 따로 있다.
+
 #### Service의 유형과 포트
 
 | 유형 | 클라이언트가 호출하는 주소 | 확인할 점 |
@@ -119,6 +148,42 @@ kubectl -n objects-lab port-forward service/web 8080:80
 
 다른 터미널에서 `curl http://127.0.0.1:8080`으로 응답을 확인한다. Service에 연결할 대상이 없다면 포트 전달부터 실패할 수 있다. Pod 라벨과 서비스 selector를 먼저 비교한다.
 
+##### 같은 백엔드에 NodePort와 LoadBalancer로 접근하기
+
+앞의 `web` Deployment를 그대로 두고 `app: web`, `tier: frontend`를 선택하는 Service를 추가한다. 다음 예시를 `web-exposure.yaml`로 저장한다. NodePort는 클러스터가 사용할 포트를 자동으로 선택하고, LoadBalancer의 외부 주소는 이를 지원하는 구현이 있을 때 할당된다. LoadBalancer 예제는 외부 주소 할당이 허용된 실습 클러스터에서 사용한다.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-nodeport
+spec:
+  type: NodePort
+  selector:
+    app: web
+    tier: frontend
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-loadbalancer
+spec:
+  type: LoadBalancer
+  selector:
+    app: web
+    tier: frontend
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+```
+
+`kubectl -n objects-lab apply -f web-exposure.yaml`을 실행한 뒤 `kubectl -n objects-lab get svc web-nodeport web-loadbalancer`로 주소를 비교한다. 예를 들어 NodePort가 30080이라면 접근 가능한 노드의 `노드IP:30080`으로 접속한다. LoadBalancer에는 할당된 IP나 호스트 이름의 80번 포트로 접속한다. 로컬 클러스터에서 `EXTERNAL-IP`가 계속 `<pending>`이면 로드 밸런서를 제공하는 구성요소가 있는지 살펴본다. 기존 ClusterIP Service까지 모두 같은 selector를 사용하므로 각 EndpointSlice의 백엔드 목록도 함께 비교할 수 있다.
+
 #### Volume의 수명과 접근 범위
 
 | 방식 | 데이터가 놓이는 곳 | 사용 예 |
@@ -178,6 +243,33 @@ spec:
     requests:
       storage: 1Gi
 ```
+
+##### 파일이 실제로 남는 위치를 확인하기
+
+`shared-files` Pod를 실행한 뒤 `kubectl exec shared-files -c reader -- cat /read/time.txt`를 실행하면 writer가 남긴 파일이 출력된다. 앱 두 개가 서로 다른 경로를 사용해도 Pod 명세에서 같은 볼륨 이름을 지정하면 파일을 공유한다. Pod를 다시 만들면 새 writer가 새 `emptyDir`에 현재 시각을 기록하므로 파일의 존재 여부와 함께 내용도 비교한다.
+
+다음 예시를 `persistent-writer.yaml`로 저장하고 앞의 `web-data` PVC와 같은 네임스페이스에 적용한다. PVC가 `WaitForFirstConsumer`인 클래스를 사용한다면 이 Pod가 생긴 뒤에 바인딩이 시작될 수 있다.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: persistent-writer
+spec:
+  containers:
+    - name: writer
+      image: busybox:1.37
+      command: ["sh", "-c", "date >> /data/starts.txt; exec sleep 3600"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: web-data
+```
+
+실습 네임스페이스에서 `kubectl exec persistent-writer -- cat /data/starts.txt`로 기록을 본다. Pod만 교체한 뒤 동일한 PVC에 연결하면 이전 기록에 새 시각이 추가된다. PVC를 삭제할 때는 PV 회수 정책과 백엔드에 따라 데이터의 존속 여부가 달라진다.
 
 #### ConfigMap과 Secret을 전달하는 방식
 

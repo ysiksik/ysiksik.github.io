@@ -247,6 +247,82 @@ flowchart TD
 
 `kubectl get all -n objects-middle`의 `all`에는 PVC나 ConfigMap 같은 리소스가 전부 포함되지 않는다. 볼륨을 추적할 때는 `kubectl -n objects-middle get pvc`와 `kubectl get pv,storageclass`로 각각 조회한다.
 
+##### 로컬 디스크의 위치를 고려해 바인딩하기
+
+로컬 PV의 경로는 특정 워커 노드에 존재한다. 이 경우 `kubernetes.io/no-provisioner`와 `WaitForFirstConsumer`를 가진 StorageClass를 만들어 두면 PVC 바인딩 시점에 스케줄러가 사용할 노드와 로컬 PV의 위치를 함께 고려한다. StorageClass는 이 예시의 디스크나 디렉터리를 생성하지 않으므로 관리자가 로컬 경로와 PV를 준비한다.
+
+아래 `local-volume.yaml`에서 `worker-lab-1`을 실습 노드의 `kubernetes.io/hostname` 라벨 값으로 바꾸고, 그 노드에 Pod가 읽을 수 있는 `/var/local/pv-demo` 경로를 준비한다.
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: lab-local
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: lab-local-pv
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes: ["ReadWriteOnce"]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: lab-local
+  local:
+    path: /var/local/pv-demo
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: ["worker-lab-1"]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: lab-local-claim
+  namespace: objects-middle
+spec:
+  storageClassName: lab-local
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: local-volume-reader
+  namespace: objects-middle
+spec:
+  containers:
+    - name: reader
+      image: busybox:1.37
+      command: ["sleep", "3600"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+          readOnly: true
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: lab-local-claim
+```
+
+```bash
+kubectl apply -f local-volume.yaml
+kubectl get pv lab-local-pv
+kubectl -n objects-middle get pvc lab-local-claim
+kubectl -n objects-middle get pod local-volume-reader -o wide
+kubectl -n objects-middle exec local-volume-reader -- ls -la /data
+```
+
+Pod가 `Pending`이면 `kubectl describe pod`의 스케줄링 이벤트에서 노드 라벨과 PV의 node affinity를 점검한다. 이 예제의 로컬 디스크가 있는 워커가 사라지면 데이터를 남긴 위치도 그 워커에 묶인다. NFS나 CSI 원격 볼륨에서 새 노드에 연결할 수 있는 경우와 장애 복구 절차가 다르다. [Storage Classes](https://kubernetes.io/docs/concepts/storage/storage-classes/) · [Persistent Volumes](https://kubernetes.io/docs/concepts/storage/persistent-volumes/)
+
 #### API 요청의 인증, 인가, 어드미션
 
 `kubectl`은 API 서버에 접근할 네트워크 경로와 kubeconfig가 있다면 개발자의 PC에서도 사용할 수 있다. 제어 평면에서 실행하는 명령과 마찬가지로 서버 주소, 클러스터의 인증서 검증 설정, 사용자 자격 증명부터 확인한다.
@@ -353,6 +429,41 @@ kubectl auth can-i list pods -n default   --as=system:serviceaccount:objects-mid
 ```
 
 `--as`를 사용하는 계정에는 impersonation 권한이 필요하다. 다른 바인딩이 추가되어 있지 않은 실습 환경의 예상 결과는 `yes`, `no`, `no`다. 클러스터 전체에서 노드를 조회해야 한다면 `nodes`에 대한 읽기 규칙을 별도의 ClusterRole로 만들고 그 권한이 필요한 주체에 연결한다. Pod 본문에 대한 조회와 로그 조회(`pods/log`)도 RBAC에서 별도로 지정한다. [Using RBAC Authorization](https://kubernetes.io/docs/reference/access-authn-authz/rbac/)
+
+##### 같은 ServiceAccount로 Pod 안에서 API 호출하기
+
+앞의 `pod-reader` RoleBinding을 생성한 네임스페이스에 아래 `api-reader.yaml`을 적용한다. Pod가 사용하려는 계정은 `serviceAccountName`에 적는다. 앞 절에서 `--as`로 확인한 권한을 실제 Pod에서도 재현한다. Pod에 투영된 자격 증명과 CA로 API 요청을 보낸다.
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api-reader
+  namespace: objects-middle
+spec:
+  serviceAccountName: pod-reader
+  containers:
+    - name: curl
+      image: curlimages/curl:8.12.1
+      command: ["sleep", "3600"]
+```
+
+```bash
+kubectl apply -f api-reader.yaml
+kubectl -n objects-middle wait --for=condition=Ready pod/api-reader --timeout=120s
+kubectl -n objects-middle exec api-reader -- sh -c '
+  account=/var/run/secrets/kubernetes.io/serviceaccount
+  for namespace in objects-middle default; do
+    printf "%s " "$namespace"
+    printf "Authorization: Bearer %s\n" "$(cat "$account/token")" |
+      curl --silent --show-error --output /dev/null --write-out "%{http_code}\n" \
+        --cacert "$account/ca.crt" --header @- \
+        "https://kubernetes.default.svc/api/v1/namespaces/$namespace/pods"
+  done
+'
+```
+
+추가 바인딩이 없는 실습 환경에서는 `objects-middle`에서 `200`, `default`에서 `403`이 예상된다. TLS 오류는 서버 신뢰 설정, `401`은 Pod의 자격 증명, `403`은 인증된 주체의 권한을 조사한다. 학습용 요청은 응답 코드만 출력한다. [Pod에서 Kubernetes API에 접근하기](https://kubernetes.io/docs/tasks/run-application/access-api-from-pod/)
 
 ##### 권한 범위를 잘못 넓히지 않으면서 진단하기
 

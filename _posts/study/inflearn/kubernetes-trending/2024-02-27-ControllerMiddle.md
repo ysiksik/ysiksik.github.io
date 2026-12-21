@@ -45,6 +45,51 @@ flowchart TD
 
 기본 RollingUpdate는 큰 ordinal의 Pod부터 작은 ordinal 방향으로 교체하며, `partition`으로 업데이트할 번호의 범위를 제한할 수 있다. `Parallel` 정책은 스케일 변경 시 개별 Pod의 준비를 기다리는 제약을 줄인다. 기본 PVC 보존 정책은 `Retain`이며, `persistentVolumeClaimRetentionPolicy`로 StatefulSet 삭제나 축소 시의 정책을 조절할 수 있다. PVC를 삭제하는 정책과 PV 백엔드의 회수 정책은 각각 확인한다. [StatefulSets](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/)
 
+##### ReplicaSet에서 PVC 하나를 참조하는 구성
+
+다음 `shared-claim-demo.yaml`에서는 Redis나 데이터베이스를 올리기 전에, 일반 ReplicaSet 템플릿에서 `claimName`으로 PVC를 고정했을 때 어떤 일이 생기는지 확인한다. 실습에는 동적 프로비저닝을 지원하는 기본 StorageClass가 필요하다.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shared-claim-demo
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  name: shared-claim-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: shared-claim-demo
+  template:
+    metadata:
+      labels:
+        app: shared-claim-demo
+    spec:
+      containers:
+        - name: reader
+          image: busybox:1.37
+          command: ["sleep", "3600"]
+          volumeMounts:
+            - name: shared
+              mountPath: /data
+              readOnly: true
+      volumes:
+        - name: shared
+          persistentVolumeClaim:
+            claimName: shared-claim-demo
+```
+
+`kubectl apply -f shared-claim-demo.yaml`을 실행하고 `kubectl get rs shared-claim-demo`, `kubectl get pods -l app=shared-claim-demo -o wide`, `kubectl get pvc shared-claim-demo`를 실행해 복제본, 배치 노드, 바인딩 상태를 확인한다. 격리된 실습에서 ReplicaSet의 복제본을 두 개로 올려도 템플릿의 `claimName`은 동일하고 새 PVC는 생기지 않는다. `ReadWriteOnce` 볼륨을 같은 노드의 두 Pod에서 사용할 수 있는 드라이버도 있고, 다른 노드에 배치되면 볼륨 연결 제약으로 대기할 수 있다. 아래 StatefulSet 실습에서는 두 번째 복제본에도 별도의 클레임이 생기는 것을 비교한다.
+
 ##### 복제본마다 다른 PVC를 쓰는 실습
 
 `storage-demo.yaml`로 저장한다. 동적 볼륨을 지원하는 기본 StorageClass가 필요하다. 파일이 없는 경우에만 Pod 이름을 기록해서 같은 이름의 Pod를 다시 만들었을 때 파일이 남는지 확인할 수 있다. Headless Service의 selector와 StatefulSet의 labels, `serviceName`을 일치시킨다.

@@ -111,6 +111,19 @@ kubectl run net-check --rm -it --restart=Never --image=busybox:1.37 -- sh
 
 실습용 셸에서 `nslookup api`, `wget -T 5 -qO- http://api`를 차례로 실행한다. 같은 백엔드의 Pod IP와 실제 포트로도 요청해 두 경로를 비교한다. DNS 조회만 실패하면 DNS 주소와 네임스페이스를, Pod IP 접속까지 실패하면 네트워크 정책, 노드 간 경로, 프로세스 수신 포트를 조사한다.
 
+##### 동일 노드와 다른 노드에서 통신 경로 비교하기
+
+먼저 `kubectl get pods -o wide`로 백엔드 Pod와 검사용 Pod가 어느 노드에 있는지 확인한다. 실행 중인 검사용 Pod 두 개가 서로 다른 노드에 있다면 각 Pod에서 같은 백엔드 IP와 포트로 요청하고, Service 이름으로 재시도한다. 모든 요청은 해당 실습 애플리케이션을 대상으로 한다.
+
+| 관찰 결과 | 뒤이어 확인할 위치 |
+| --- | --- |
+| 같은 노드의 Pod 통신은 성공하고 다른 노드에서만 실패 | Calico의 Pod CIDR 경로, 캡슐화 방식, 노드 간 방화벽과 MTU |
+| 두 노드에서 Pod IP로 성공하지만 Service를 통해 실패 | Service selector와 EndpointSlice, kube-proxy 또는 대체 구현의 전달 규칙 |
+| Service IP로 성공하지만 DNS 이름만 실패 | CoreDNS 상태, 검색 도메인, 조회한 Service의 네임스페이스 |
+| 한 Pod 안의 두 컨테이너는 서로 호출되지만 다른 Pod에서 모두 실패 | 앱이 루프백 주소에만 바인딩했는지, Pod 네트워크 정책이 적용되는지 |
+
+Service의 NodePort로 들어오는 외부 요청도 백엔드가 원격 노드에 있으면 Pod 네트워크를 거칠 수 있다. `externalTrafficPolicy: Local`인 경우에는 요청이 들어온 노드의 백엔드 상태부터 확인한다.
+
 #### NFS 파일 스토리지와 Longhorn 블록 스토리지
 
 | 유형 | 접근 경로 | 주로 확인할 조건 |
@@ -210,6 +223,19 @@ CRI 기반 환경에서는 kubelet의 `containerLogMaxSize`와 `containerLogMaxF
 - 수집 사이드카는 볼륨의 로그를 중앙 저장소에 직접 전송한다. 워크로드별 파싱 규칙을 적용할 수 있는 대신 Pod마다 수집기의 자원을 사용한다.
 
 실패 원인을 짧게 기록할 때는 `/dev/termination-log`를 사용할 수 있다. kubelet이 내용을 컨테이너 종료 상태의 메시지로 올린다. 재시작 이유와 당시 애플리케이션 로그를 함께 보는 것이 좋다. [Kubernetes Logging Architecture](https://kubernetes.io/docs/concepts/cluster-administration/logging/)
+
+##### 컨테이너가 다시 시작된 시점의 기록 확인하기
+
+하나의 Pod에 애플리케이션과 사이드카가 있으면 `-c`로 컨테이너를 지정한다. 현재 인스턴스의 로그와 이전 인스턴스의 로그를 비교하고, 같은 시각의 Pod 이벤트를 확인한다. 아래 명령은 각각 실습 환경의 Pod와 컨테이너 이름으로 바꾼 뒤 사용한다.
+
+```bash
+kubectl describe pod api-pod
+kubectl logs api-pod -c app --timestamps --tail=100
+kubectl logs api-pod -c app --previous --timestamps --tail=100
+kubectl get events --field-selector involvedObject.name=api-pod
+```
+
+`--previous`는 같은 Pod에서 재시작하기 전 컨테이너 인스턴스의 기록을 읽는다. Deployment에서 Pod가 교체되어 이름이나 UID가 바뀌었다면 오래된 Pod를 대상으로 수집된 중앙 로그에서 시각, 컨테이너, Pod 이름을 함께 조회한다. 장애 시점을 애플리케이션 로그에서 확인할 수 없을 때는 종료 코드와 `lastState`, `/dev/termination-log`에 남은 메시지도 확인한다.
 
 ##### 로그 파이프라인의 구성요소 비교
 
