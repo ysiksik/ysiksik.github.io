@@ -1,16 +1,16 @@
 ---
 layout: post
 bigtitle: 'Part 1. Docker 컨테이너 빌드업!'
-subtitle: Ch 0. 강의 개요
+subtitle: Ch 0. 강의 소개  강의 소개
 date: '2026-12-17 00:00:10 +0900'
 categories:
     - finish-docker-and-kubernetes
 comments: true
 ---
 
-# Ch 0. 강의 개요
+# Ch 0. 강의 소개
 
-# Ch 0. 강의 개요
+# Ch 0. 강의 소개
 * toc
 {:toc}
 
