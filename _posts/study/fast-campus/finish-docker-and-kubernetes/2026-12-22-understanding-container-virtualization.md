@@ -2285,3 +2285,1899 @@ Docker를 이해할 때 가장 중요한 것은 컨테이너가 별도의 운영
 #### 한 줄 요약
 
 > 컨테이너 가상화는 Linux Kernel의 Namespace와 Cgroups 등의 기능을 활용하여 애플리케이션을 격리된 프로세스로 실행하는 기술이다. VM과 달리 일반적인 Linux 컨테이너는 별도의 Guest OS Kernel을 부팅하지 않고 호스트의 Kernel을 공유한다. Docker는 이러한 기술을 기반으로 애플리케이션의 실행 환경을 이미지로 패키징하고, 컨테이너를 생성하고 실행하며 관리할 수 있도록 지원한다.
+
+## 02. docker 컨테이너 가상화와 VM 가상화 비교
+
+### Docker 컨테이너 가상화와 VM 가상화 비교
+
+애플리케이션을 서버에 배포하려면 실행에 필요한 컴퓨팅 자원을 확보해야 한다.
+
+대표적으로 CPU, Memory, Storage, Network가 필요하며, 애플리케이션이 사용할 운영체제와 런타임 환경도 구성해야 한다.
+
+과거에는 물리 서버에 운영체제를 설치하고 애플리케이션을 직접 배포하는 방식이 일반적이었다.
+
+하지만 하나의 물리 서버에서 여러 서비스를 실행하면 다음과 같은 문제가 발생할 수 있다.
+
+- 애플리케이션마다 필요한 런타임 버전이 다를 수 있다.
+- 하나의 애플리케이션에서 발생한 장애가 다른 애플리케이션에 영향을 줄 수 있다.
+- 특정 애플리케이션만 독립적으로 자원을 확장하거나 관리하기 어렵다.
+- 서버를 새로 구축할 때 운영체제와 실행 환경을 반복적으로 설정해야 한다.
+
+이러한 문제를 해결하기 위해 발전한 기술 중 하나가 가상화(Virtualization)이다.
+
+가상화는 물리적인 컴퓨팅 자원을 논리적으로 분리하여 여러 실행 환경을 구성할 수 있도록 지원한다.
+
+대표적인 가상화 방식에는 **VM 기반 가상화와 컨테이너 기반 가상화**가 있다.
+
+두 기술은 모두 애플리케이션의 실행 환경을 분리한다는 공통점이 있지만, 그 구조와 구현 방식에는 중요한 차이가 존재한다.
+
+가장 핵심적인 차이는 다음과 같다.
+
+**VM은 하드웨어를 가상화하고, 컨테이너는 운영체제 수준에서 프로세스 실행 환경을 격리한다.**
+
+이 차이를 이해하려면 먼저 가상화 기술이 어떻게 발전했는지 살펴볼 필요가 있다.
+
+---
+
+### 가상화 기술의 발전 과정
+
+컨테이너 기술은 Docker가 등장하면서 처음 만들어진 것이 아니다.
+
+운영체제에서 실행되는 프로세스를 격리하고, 자원 사용량을 제어하는 기술은 오랜 시간에 걸쳐 발전해 왔다.
+
+또한 서버 가상화 기술도 컨테이너와 별도로 발전하면서 현대적인 클라우드 인프라의 기반이 되었다.
+
+#### 주요 가상화 기술의 발전
+
+| 시기 | 기술 | 주요 특징 |
+|---|---|---|
+| 1979년 | `chroot` | 프로세스가 바라보는 루트 디렉터리 변경 |
+| 1990년대 | VMware 등 가상화 기술 발전 | 물리 하드웨어를 논리적으로 분리 |
+| 2000년 | FreeBSD Jail | 운영체제 수준의 격리 환경 제공 |
+| 2000년대 | Xen, KVM 등 | 서버 가상화 기술 발전 |
+| 2002년 이후 | Linux Namespace | 프로세스와 시스템 자원 격리 기능 발전 |
+| 2007~2008년 | Cgroups | 프로세스 그룹별 자원 관리 |
+| 2008년 | LXC | Linux Namespace와 Cgroups 기반 컨테이너 관리 |
+| 2013년 | Docker 공개 | 컨테이너 이미지의 생성·배포·실행 방식 대중화 |
+| 2014년 | Docker libcontainer | LXC 의존성을 줄이고 Linux Kernel 기능 직접 활용 |
+| 2014년 | Kubernetes 공개 | 컨테이너 오케스트레이션 기술 발전 |
+| 2015년 이후 | OCI, runc, containerd | 컨테이너 이미지와 실행 환경의 표준화 |
+
+이러한 흐름에서 중요한 점은 **Linux Kernel의 격리 기능이 먼저 발전했고, Docker가 이를 개발자가 쉽게 활용할 수 있는 플랫폼으로 만들었다는 것**이다.
+
+Docker가 등장하기 전에도 LXC 등의 기술을 사용하여 컨테이너 환경을 구성할 수 있었다.
+
+하지만 초기 컨테이너 기술은 설정과 관리가 비교적 복잡했다.
+
+예를 들어 프로세스를 격리하려면 파일 시스템과 네트워크, 사용자 권한, CPU 및 Memory 제한 등을 각각 설정해야 했다.
+
+Docker는 이러한 작업을 이미지와 명령어 중심으로 추상화했다.
+
+```bash
+docker run nginx
+```
+
+이제 개발자는 하나의 명령어로 필요한 이미지를 다운로드하고, 격리된 환경에서 애플리케이션을 실행할 수 있다.
+
+물론 내부적으로는 다양한 작업이 수행된다.
+
+Docker Engine은 이미지 파일 시스템을 준비하고, 네트워크와 프로세스 환경을 구성한 다음, Linux Kernel의 기능을 이용하여 애플리케이션을 실행한다.
+
+따라서 Docker의 중요한 가치는 컨테이너 기술을 처음 발명했다는 것이 아니라 **기존의 격리 기술을 애플리케이션 중심의 개발·배포 플랫폼으로 발전시켰다는 것**에 있다.
+
+---
+
+### 가상화(Virtualization)란?
+
+가상화는 물리적인 하드웨어 자원을 논리적인 자원으로 추상화하는 기술이다.
+
+예를 들어 하나의 물리 서버에 다음과 같은 자원이 있다고 가정하자.
+
+```text
+Physical Server
+├── CPU: 16 Core
+├── Memory: 64GB
+├── Storage: 2TB
+└── Network Interface
+```
+
+하나의 애플리케이션이 이 서버의 모든 자원을 사용하지 않는다면 남는 자원이 발생할 수 있다.
+
+또한 여러 애플리케이션을 직접 설치하면 실행 환경과 자원 관리가 복잡해질 수 있다.
+
+가상화를 이용하면 이러한 물리 자원을 여러 실행 환경에 나누어 제공할 수 있다.
+
+```mermaid
+flowchart TD
+    A["Physical Server"] --> B["Virtualization Layer"]
+
+    B --> C["Environment A"]
+    B --> D["Environment B"]
+    B --> E["Environment C"]
+
+    C --> F["Application A"]
+    D --> G["Application B"]
+    E --> H["Application C"]
+```
+
+가상화는 서버에만 적용되는 개념은 아니다.
+
+대표적으로 다음 영역에서 사용된다.
+
+| 가상화 영역 | 설명 |
+|---|---|
+| Server Virtualization | 물리 서버를 여러 가상 서버로 분리 |
+| Storage Virtualization | 여러 저장 장치를 논리적으로 통합하거나 분리 |
+| Network Virtualization | 가상 네트워크와 가상 네트워크 장치 구성 |
+| Desktop Virtualization | 사용자별 가상 데스크톱 제공 |
+| Application Virtualization | 애플리케이션 실행 환경의 분리 및 추상화 |
+| Container Virtualization | 운영체제 수준에서 프로세스 실행 환경 격리 |
+
+이러한 가상화 기술의 공통적인 목적은 물리 자원을 효율적으로 활용하고, 서로 다른 실행 환경을 독립적으로 관리할 수 있도록 하는 것이다.
+
+이번에는 이 중 VM 가상화와 Docker 컨테이너 가상화를 비교해 보자.
+
+---
+
+### VM 가상화란?
+
+VM은 Virtual Machine의 약자이다.
+
+VM 가상화는 물리 서버의 하드웨어를 가상화하여 여러 개의 독립적인 가상 컴퓨터를 생성하는 기술이다.
+
+각 VM은 가상의 CPU, Memory, Disk, Network Interface 등을 제공받는다.
+
+그리고 각 VM 내부에서는 별도의 운영체제를 실행한다.
+
+예를 들어 하나의 서버에 Ubuntu VM을 세 개 생성할 수 있다.
+
+```text
+Physical Server
+├── Ubuntu VM 1
+│   └── Spring Boot Application
+│
+├── Ubuntu VM 2
+│   └── Nginx
+│
+└── Ubuntu VM 3
+    └── PostgreSQL
+```
+
+각 VM은 서로 다른 운영체제 인스턴스를 가진다.
+
+따라서 VM 1에 설치된 Java Runtime을 변경하더라도 VM 2의 실행 환경이 자동으로 변경되지는 않는다.
+
+또한 각 VM에 독립적인 CPU와 Memory 할당 정책을 적용할 수 있다.
+
+이러한 VM 환경을 제공하기 위해 사용되는 핵심 기술이 **Hypervisor**이다.
+
+---
+
+### Hypervisor란?
+
+Hypervisor는 물리 하드웨어를 가상화하고 여러 Virtual Machine의 실행을 관리하는 소프트웨어 계층이다.
+
+Hypervisor는 VM에 가상 하드웨어를 제공한다.
+
+대표적으로 다음과 같은 자원을 관리한다.
+
+- vCPU
+- Virtual Memory
+- Virtual Disk
+- Virtual Network Interface
+- Virtual Device
+
+VM은 이러한 가상 하드웨어를 실제 컴퓨터의 하드웨어처럼 인식할 수 있다.
+
+전체적인 구조를 살펴보자.
+
+```mermaid
+flowchart TD
+    A["Physical Hardware"] --> B["Hypervisor"]
+
+    B --> C["Virtual Machine A"]
+    B --> D["Virtual Machine B"]
+
+    C --> E["Guest OS A"]
+    D --> F["Guest OS B"]
+
+    E --> G["Application A"]
+    F --> H["Application B"]
+```
+
+VM에서는 각 Guest OS가 독립적인 Kernel을 실행한다.
+
+따라서 물리 서버에서 하나의 Kernel만 실행되는 것이 아니라 VM별로 각각의 Kernel이 존재한다.
+
+이러한 점이 컨테이너와 구별되는 중요한 특징이다.
+
+#### Hypervisor의 종류
+
+Hypervisor는 일반적으로 Type 1과 Type 2로 구분한다.
+
+| 구분 | Type 1 | Type 2 |
+|---|---|---|
+| 구조 | 하드웨어 위에서 직접 실행 | 호스트 운영체제 위에서 실행 |
+| 특징 | 서버 가상화에 적합 | 개인 개발 및 테스트 환경에 적합 |
+| 대표 기술 | VMware ESXi, Xen 등 | VirtualBox, VMware Workstation 등 |
+| 활용 | 데이터센터, 클라우드 | 개발 환경, 가상 OS 테스트 |
+
+Type 1 Hypervisor는 물리 하드웨어 위에서 직접 가상 머신을 관리하는 구조이다.
+
+반면 Type 2 Hypervisor는 일반적인 호스트 운영체제 위에서 실행되는 형태이다.
+
+예를 들어 개인 PC에 VirtualBox를 설치하고 Ubuntu VM을 실행한다면 다음과 같은 구조로 이해할 수 있다.
+
+```mermaid
+flowchart TD
+    A["Physical Hardware"] --> B["Host Operating System"]
+
+    B --> C["VirtualBox"]
+
+    C --> D["Ubuntu VM"]
+
+    D --> E["Ubuntu Kernel"]
+
+    E --> F["Application"]
+```
+
+여기서 Ubuntu VM은 별도의 운영체제 Kernel을 실행한다.
+
+따라서 호스트 운영체제와 VM 내부의 운영체제는 서로 다른 Kernel을 사용한다.
+
+---
+
+### 컨테이너 가상화란?
+
+컨테이너 가상화는 VM과 달리 일반적으로 하드웨어를 가상화하지 않는다.
+
+대신 운영체제에서 실행되는 프로세스의 환경을 격리한다.
+
+Linux 컨테이너는 Linux Kernel을 공유하면서 서로 다른 애플리케이션을 실행할 수 있다.
+
+```mermaid
+flowchart TD
+    A["Physical Hardware"] --> B["Host Operating System"]
+
+    B --> C["Linux Kernel"]
+
+    C --> D["Container Runtime"]
+
+    D --> E["Container A"]
+    D --> F["Container B"]
+    D --> G["Container C"]
+
+    E --> H["Nginx"]
+    F --> I["Spring Boot"]
+    G --> J["Redis"]
+```
+
+여기서 각 컨테이너는 별도의 Guest OS Kernel을 실행하지 않는다.
+
+Nginx, Spring Boot, Redis는 모두 호스트의 Linux Kernel을 사용한다.
+
+하지만 각 컨테이너는 독립적인 실행 환경을 가진 것처럼 동작한다.
+
+예를 들어 Nginx 컨테이너에서는 Nginx 프로세스가 실행된다.
+
+Spring Boot 컨테이너에서는 Java 프로세스가 실행된다.
+
+Redis 컨테이너에서는 Redis 프로세스가 실행된다.
+
+이러한 프로세스들은 각각의 Namespace와 파일 시스템, 네트워크 구성을 사용할 수 있다.
+
+즉 **컨테이너는 Linux Kernel을 공유하지만 프로세스가 바라보는 실행 환경은 분리할 수 있는 구조**이다.
+
+---
+
+### VM과 Docker 컨테이너의 아키텍처 비교
+
+VM과 컨테이너의 차이를 가장 명확하게 이해하는 방법은 전체 아키텍처를 비교하는 것이다.
+
+#### 일반적인 물리 서버
+
+먼저 가상화가 없는 물리 서버를 생각해보자.
+
+```mermaid
+flowchart TD
+    A["Physical Hardware"] --> B["Host OS"]
+
+    B --> C["Application A"]
+    B --> D["Application B"]
+    B --> E["Application C"]
+```
+
+모든 애플리케이션이 동일한 운영체제 환경에서 실행된다.
+
+애플리케이션마다 서로 다른 런타임을 사용할 수는 있지만 OS 환경을 공유한다.
+
+#### VM 기반 가상화
+
+VM 환경에서는 Hypervisor가 가상 하드웨어를 제공한다.
+
+```mermaid
+flowchart TD
+    A["Physical Hardware"] --> B["Hypervisor"]
+
+    B --> C["VM 1"]
+    B --> D["VM 2"]
+    B --> E["VM 3"]
+
+    C --> F["Guest OS + Kernel"]
+    D --> G["Guest OS + Kernel"]
+    E --> H["Guest OS + Kernel"]
+
+    F --> I["Application A"]
+    G --> J["Application B"]
+    H --> K["Application C"]
+```
+
+각 VM에서는 독립적인 Guest OS를 실행한다.
+
+따라서 VM이 세 개라면 일반적으로 세 개의 Guest OS 인스턴스가 존재한다.
+
+#### Docker 컨테이너 기반 가상화
+
+Docker에서는 하나의 Linux Kernel을 공유한다.
+
+```mermaid
+flowchart TD
+    A["Physical Hardware"] --> B["Host OS"]
+
+    B --> C["Shared Linux Kernel"]
+
+    C --> D["Docker Engine"]
+
+    D --> E["Container A"]
+    D --> F["Container B"]
+    D --> G["Container C"]
+
+    E --> H["Application A"]
+    F --> I["Application B"]
+    G --> J["Application C"]
+```
+
+컨테이너별로 별도의 Guest OS Kernel을 실행하지 않는다.
+
+대신 애플리케이션에 필요한 라이브러리와 Runtime 등을 이미지에 포함하여 사용한다.
+
+이러한 구조적 차이가 실행 시간과 이미지 크기, 자원 사용량 등의 차이로 이어진다.
+
+---
+
+### VM 가상화와 컨테이너 가상화의 주요 차이
+
+두 기술을 비교하면 다음과 같다.
+
+| 비교 항목 | VM 가상화 | Docker 컨테이너 가상화 |
+|---|---|---|
+| 가상화 대상 | 하드웨어 | 운영체제 수준의 실행 환경 |
+| 핵심 기술 | Hypervisor | Namespace, Cgroups 등 |
+| 실행 단위 | Virtual Machine | Container |
+| 운영체제 | Guest OS 실행 | 호스트 Kernel 공유 |
+| Kernel | VM별 독립 Kernel | 일반적으로 공유 Kernel |
+| 실행 방식 | Guest OS 부팅 | 프로세스 실행 |
+| 실행 준비 시간 | OS 부팅 비용 발생 | 별도 Guest OS 부팅 불필요 |
+| 이미지 크기 | OS 전체를 포함할 수 있음 | 필요한 파일만 패키징 가능 |
+| 자원 오버헤드 | Guest OS 자원 사용 | Guest OS Kernel 실행 비용 없음 |
+| 격리 경계 | Hypervisor 기반 | Kernel 격리 기능 기반 |
+| OS 호환성 | 다른 OS Kernel 실행 가능 | 공유 Kernel과 호환되어야 함 |
+| 주요 사용 환경 | 서버 가상화, 클라우드 VM | 애플리케이션 배포 및 실행 |
+| 배포 단위 | VM Image | Container Image |
+| 대표 기술 | VMware, KVM, VirtualBox | Docker, containerd 기반 환경 |
+
+이 표에서 특히 중요한 부분은 Kernel과 실행 방식이다.
+
+VM은 가상 컴퓨터를 생성하고 해당 컴퓨터에서 운영체제를 실행한다.
+
+컨테이너는 이미 실행 중인 Linux Kernel 위에서 애플리케이션 프로세스를 실행한다.
+
+따라서 컨테이너는 일반적으로 VM보다 가볍게 실행 환경을 구성할 수 있다.
+
+하지만 이것이 VM보다 컨테이너가 모든 상황에서 우수하다는 의미는 아니다.
+
+두 기술은 서로 다른 격리 요구사항과 운영 목적을 가지고 있다.
+
+---
+
+### VM은 Boot, 컨테이너는 Run
+
+VM과 컨테이너를 비교할 때 자주 사용하는 표현이 있다.
+
+**VM은 Boot하고, 컨테이너는 Run한다.**
+
+이 표현은 두 기술의 실행 구조를 이해하는 데 도움이 된다.
+
+#### VM의 부팅 과정
+
+일반적인 VM을 처음 실행하면 Guest OS를 부팅해야 한다.
+
+개념적으로 다음과 같은 과정을 거친다.
+
+```text
+Virtual Machine Start
+        ↓
+Virtual Firmware
+        ↓
+Bootloader
+        ↓
+Guest OS Kernel Loading
+        ↓
+System Initialization
+        ↓
+System Services
+        ↓
+Application Start
+```
+
+VM에서는 별도의 운영체제 Kernel을 초기화한다.
+
+또한 시스템 서비스와 필요한 프로세스를 실행해야 한다.
+
+따라서 애플리케이션을 실행하기 전에 운영체제 초기화 과정이 필요하다.
+
+물론 VM의 종류와 부팅 방식, Snapshot, Resume 기능 등에 따라 실제 시작 시간은 달라질 수 있다.
+
+#### Docker 컨테이너의 실행 과정
+
+Docker에서는 일반적으로 이미 실행 중인 Linux Kernel을 활용한다.
+
+```text
+docker run
+    ↓
+Docker Engine
+    ↓
+Container Runtime
+    ↓
+Container Execution Environment
+    ↓
+Application Process Start
+```
+
+이 과정에서는 별도의 Guest OS Kernel을 부팅하지 않는다.
+
+따라서 운영체제 부팅에 필요한 작업을 생략할 수 있다.
+
+하지만 컨테이너 시작 시간이 항상 몇 초 이내라고 보장되는 것은 아니다.
+
+예를 들어 다음 상황에서는 컨테이너 실행에 시간이 더 필요할 수 있다.
+
+- 이미지가 로컬에 없어 다운로드해야 하는 경우
+- 컨테이너 시작 시 대량의 초기화 작업이 수행되는 경우
+- 애플리케이션 자체의 시작 시간이 긴 경우
+- 외부 Database 연결을 기다리는 경우
+- CPU 또는 Memory 자원이 부족한 경우
+
+특히 Spring Boot 애플리케이션은 JVM 초기화와 Spring Context 생성, Bean 초기화 등의 작업을 수행해야 한다.
+
+따라서 컨테이너 자체의 생성 시간과 애플리케이션이 요청을 처리할 수 있는 상태가 되는 시간은 구분해야 한다.
+
+---
+
+### 컨테이너는 어떻게 Kernel을 공유할 수 있을까?
+
+일반적인 Linux 시스템에서는 여러 애플리케이션이 동일한 Kernel을 사용한다.
+
+예를 들어 하나의 서버에서 다음 프로세스들이 실행되고 있다고 가정하자.
+
+```text
+Linux Host
+├── Nginx Process
+├── Java Process
+├── Redis Process
+└── PostgreSQL Process
+```
+
+각 프로세스는 System Call을 통해 Linux Kernel의 기능을 이용한다.
+
+```mermaid
+flowchart TD
+    A["User Space"] --> B["Nginx"]
+    A --> C["Java"]
+    A --> D["Redis"]
+
+    B --> E["System Call Interface"]
+    C --> E
+    D --> E
+
+    E --> F["Linux Kernel"]
+
+    F --> G["CPU Scheduler"]
+    F --> H["Memory Management"]
+    F --> I["Network Stack"]
+    F --> J["File System"]
+```
+
+컨테이너에서도 이러한 원리는 동일하다.
+
+차이점은 프로세스의 실행 환경이 격리된다는 것이다.
+
+Docker는 Linux Kernel에서 제공하는 Namespace와 Cgroups 등의 기능을 활용한다.
+
+Namespace는 프로세스가 바라보는 시스템 자원을 분리한다.
+
+Cgroups는 프로세스가 사용할 수 있는 자원을 관리한다.
+
+따라서 동일한 Kernel을 사용하면서도 서로 다른 실행 환경을 구성할 수 있다.
+
+---
+
+### Linux Namespace의 역할
+
+Namespace는 프로세스가 시스템 자원을 독립적으로 사용하는 것처럼 보이도록 격리하는 기술이다.
+
+대표적인 Namespace는 다음과 같다.
+
+| Namespace | 격리 대상 |
+|---|---|
+| PID | 프로세스 ID 공간 |
+| NET | 네트워크 인터페이스, IP, Routing 등 |
+| MNT | 파일 시스템 Mount 정보 |
+| UTS | Hostname, Domain Name |
+| IPC | 프로세스 간 통신 자원 |
+| USER | 사용자 및 그룹 ID Mapping |
+| CGROUP | Cgroup 계층 정보에 대한 표시 범위 |
+| TIME | 일부 시스템 시간 관련 정보 |
+
+예를 들어 PID Namespace를 이용하면 각 컨테이너 내부에서 PID 1을 사용할 수 있다.
+
+```text
+Host Linux
+├── PID 1000: Container A Main Process
+└── PID 2000: Container B Main Process
+```
+
+하지만 각 컨테이너 내부에서는 다음과 같이 보일 수 있다.
+
+```text
+Container A
+└── PID 1: Nginx
+```
+
+```text
+Container B
+└── PID 1: Java
+```
+
+호스트에서는 서로 다른 PID를 가진 프로세스들이지만 컨테이너 내부에서는 각각 PID 1로 보이는 것이다.
+
+이것이 PID Namespace의 격리 기능이다.
+
+다만 Namespace는 모든 자원을 완전히 분리하는 보안 경계가 아니다.
+
+설정에 따라 Namespace를 공유할 수도 있으며, 파일 시스템이나 네트워크를 외부와 연결할 수도 있다.
+
+따라서 실제 운영 환경에서는 Namespace뿐 아니라 권한 및 보안 설정도 함께 고려해야 한다.
+
+---
+
+### chroot와 Namespace의 차이
+
+컨테이너 기술의 발전 과정에서 자주 등장하는 기능이 `chroot`이다.
+
+`chroot`는 Change Root Directory를 의미한다.
+
+프로세스가 바라보는 파일 시스템의 루트 디렉터리를 변경하는 기능이다.
+
+예를 들어 일반적인 Linux 파일 시스템은 다음과 같다.
+
+```text
+/
+├── bin/
+├── etc/
+├── home/
+├── usr/
+└── var/
+```
+
+특정 프로세스의 루트 디렉터리를 `/sandbox`로 변경하면 해당 프로세스에서는 `/sandbox`를 `/`처럼 사용할 수 있다.
+
+```text
+Host File System
+/
+└── sandbox/
+    ├── bin/
+    ├── etc/
+    └── usr/
+```
+
+하지만 여기서 중요한 점이 있다.
+
+**chroot 자체는 새로운 PID Namespace를 생성하지 않는다.**
+
+따라서 `chroot`를 실행한다고 해서 새로운 PID 1이 생성되는 것은 아니다.
+
+`chroot`가 변경하는 것은 파일 시스템 경로 해석의 기준이 되는 루트 디렉터리이다.
+
+반면 PID Namespace는 프로세스 ID 공간을 격리한다.
+
+| 기술 | 역할 |
+|---|---|
+| `chroot` | 프로세스의 루트 디렉터리 변경 |
+| PID Namespace | 프로세스 ID 공간 격리 |
+| Mount Namespace | Mount 정보 격리 |
+| Cgroups | 프로세스 그룹의 자원 사용량 관리 |
+
+또한 `chroot`만으로 완전한 보안 격리를 제공할 수는 없다.
+
+Linux의 `chroot(2)` 문서에서도 이를 완전한 보안 메커니즘으로 간주해서는 안 된다고 설명한다.
+
+따라서 현대적인 컨테이너는 단일 `chroot` 기능만 사용하는 것이 아니라 여러 Linux Kernel 기능을 결합하여 격리 환경을 구성한다.
+
+---
+
+### Linux Cgroups의 역할
+
+Cgroups는 Control Groups의 약자이다.
+
+프로세스 그룹의 CPU, Memory, I/O 등의 자원 사용량을 관리하는 Linux Kernel 기능이다.
+
+예를 들어 하나의 서버에서 Spring Boot와 Redis를 실행한다고 가정하자.
+
+두 애플리케이션을 컨테이너로 실행하더라도 CPU와 Memory는 동일한 물리 서버의 자원을 사용한다.
+
+```mermaid
+flowchart TD
+    A["Physical Server"] --> B["Linux Kernel"]
+
+    B --> C["Cgroups"]
+
+    C --> D["Spring Boot Container"]
+    C --> E["Redis Container"]
+
+    D --> F["CPU: 1 Core"]
+    D --> G["Memory: 512MiB"]
+
+    E --> H["CPU: 0.5 Core"]
+    E --> I["Memory: 256MiB"]
+```
+
+Cgroups를 이용하면 각 프로세스 그룹의 자원 사용량을 제한할 수 있다.
+
+예를 들어 Docker CLI에서는 다음과 같은 옵션을 제공한다.
+
+```bash
+docker run -d \
+  --name limited-nginx \
+  --cpus="0.5" \
+  --memory="256m" \
+  nginx:stable-alpine
+```
+
+각 옵션의 의미는 다음과 같다.
+
+| 옵션 | 의미 |
+|---|---|
+| `--cpus="0.5"` | CPU 0.5개에 해당하는 사용량 제한 |
+| `--memory="256m"` | 메모리 사용량 제한 |
+| `--name` | 컨테이너 이름 |
+| `-d` | 백그라운드 실행 |
+
+실제 Docker Engine은 이러한 설정을 Linux의 자원 관리 기능과 연결한다.
+
+CPU 사용량이 제한을 초과하면 CPU 실행 시간이 조절될 수 있다.
+
+반면 메모리 사용량이 제한을 초과하면 OOM이 발생할 수 있다.
+
+이러한 차이를 이해해야 애플리케이션에 적절한 자원을 할당할 수 있다.
+
+---
+
+### Docker는 LXC에서 어떻게 발전했을까?
+
+초기 Docker는 Linux Container 기술인 LXC를 활용했다.
+
+LXC는 Linux Namespace와 Cgroups 등의 기능을 활용하여 컨테이너를 생성하고 관리하는 기술이다.
+
+Docker가 등장하기 전에도 LXC를 이용하면 격리된 Linux 실행 환경을 구성할 수 있었다.
+
+하지만 LXC를 직접 사용하려면 컨테이너의 설정과 실행 환경을 비교적 상세하게 관리해야 했다.
+
+Docker는 이러한 작업을 이미지와 CLI 중심으로 추상화했다.
+
+이후 Docker는 LXC에 의존하는 대신 Linux Kernel의 컨테이너 기능을 직접 활용하는 방향으로 발전했다.
+
+#### Docker 실행 기술의 발전
+
+```mermaid
+flowchart TD
+    A["Linux Kernel"] --> B["Namespaces / Cgroups"]
+
+    B --> C["LXC"]
+
+    C --> D["Early Docker"]
+
+    D --> E["libcontainer"]
+
+    E --> F["OCI Runtime: runc"]
+
+    F --> G["containerd"]
+
+    G --> H["Modern Docker Engine"]
+```
+
+이 그림은 기술의 발전 방향을 개념적으로 표현한 것이다.
+
+실제 실행 구조에서는 `containerd`가 `runc` 등의 OCI Runtime을 호출하는 관계이며, 위 그림처럼 모든 구성 요소가 단순하게 교체되는 것은 아니다.
+
+초기 Docker는 LXC를 활용했다.
+
+2014년 Docker 0.9에서는 `libcontainer` 기반 실행 드라이버가 도입되었다.
+
+이후 OCI 표준화와 함께 `runc` 등의 실행 기술이 발전했다.
+
+현재 Docker Engine은 `containerd`와 OCI Runtime 등을 이용하여 컨테이너를 실행할 수 있다.
+
+여기서 중요한 것은 구현에 사용되는 컴포넌트가 변화했더라도 **Linux Kernel의 격리 기능을 활용한다는 기본 원리는 유지되었다는 점**이다.
+
+---
+
+### Docker Engine의 내부 아키텍처
+
+현재 Docker Engine의 주요 구성 요소를 살펴보자.
+
+Docker를 사용하면서 일반적으로 가장 많이 접하는 명령어는 다음과 같다.
+
+```bash
+docker run
+```
+
+하지만 이 명령어를 실행한다고 해서 Docker CLI가 직접 Linux Kernel에 컨테이너를 생성하는 것은 아니다.
+
+내부적으로 여러 구성 요소가 협력한다.
+
+대표적인 구성 요소는 다음과 같다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| Docker CLI | 사용자 명령어 전달 |
+| Docker API | Docker Client와 Daemon 사이의 인터페이스 |
+| dockerd | Docker 객체와 실행 환경 관리 |
+| containerd | 컨테이너 생명주기 관리 |
+| containerd-shim | 실행 중인 컨테이너 프로세스 관리 지원 |
+| runc | OCI 규격에 따라 컨테이너 생성 및 시작 |
+| Linux Kernel | 실제 프로세스 실행과 Namespace, Cgroups 처리 |
+
+전체 구조는 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["Docker CLI"] --> B["Docker Engine API"]
+
+    B --> C["dockerd"]
+
+    C --> D["containerd"]
+
+    D --> E["containerd-shim"]
+
+    E --> F["runc"]
+
+    F --> G["Linux Kernel"]
+
+    G --> H["Namespaces"]
+    G --> I["Cgroups"]
+    G --> J["Filesystem"]
+    G --> K["Networking"]
+
+    H --> L["Container Process"]
+    I --> L
+    J --> L
+    K --> L
+```
+
+실제 구현에서는 Docker Engine 버전과 런타임 설정에 따라 세부 구성과 프로세스의 호출 관계가 달라질 수 있다.
+
+위 그림은 일반적인 Linux Docker Engine의 컨테이너 실행 경로를 이해하기 위한 구조이다.
+
+이제 각 구성 요소가 어떤 역할을 수행하는지 살펴보자.
+
+---
+
+### Docker CLI
+
+Docker CLI는 사용자가 Docker Engine에 명령을 전달하기 위한 Client이다.
+
+대표적으로 다음 명령어를 사용한다.
+
+```bash
+docker run nginx
+```
+
+```bash
+docker ps
+```
+
+```bash
+docker image ls
+```
+
+```bash
+docker network ls
+```
+
+Docker CLI는 이러한 명령어를 해석하여 Docker Engine API에 요청을 전달한다.
+
+일반적인 Linux 환경에서는 Unix Domain Socket을 이용하여 Docker Daemon과 통신할 수 있다.
+
+대표적인 Socket 경로는 다음과 같다.
+
+```text
+/var/run/docker.sock
+```
+
+다만 Rootless Docker나 Docker Desktop, Remote Docker Context를 사용하는 환경에서는 실제 연결 경로가 달라질 수 있다.
+
+중요한 점은 `docker.sock`이 Linux Kernel과 직접 통신하는 Socket이 아니라 **Docker Client가 Docker Daemon API에 접근하기 위한 인터페이스**라는 사실이다.
+
+---
+
+### Docker Daemon: dockerd
+
+`dockerd`는 Docker Engine의 주요 관리 프로세스이다.
+
+Docker Daemon은 Docker API 요청을 처리하고 다양한 Docker 객체를 관리한다.
+
+대표적인 관리 대상은 다음과 같다.
+
+- Container
+- Image
+- Network
+- Volume
+- Docker Service
+- Logging
+- Runtime 설정
+
+예를 들어 사용자가 다음 명령어를 실행한다고 가정하자.
+
+```bash
+docker run -d nginx
+```
+
+Docker CLI는 요청을 Docker Daemon에 전달한다.
+
+Docker Daemon은 필요한 이미지가 존재하는지 확인한다.
+
+이미지가 없다면 Registry에서 다운로드할 수 있다.
+
+그다음 컨테이너의 실행 설정을 준비하고 하위 런타임을 이용하여 컨테이너를 실행한다.
+
+Docker Daemon 자체가 모든 저수준 실행 작업을 직접 수행하는 것은 아니다.
+
+컨테이너 실행과 관련된 일부 작업은 `containerd`, `runc` 등의 구성 요소에 위임한다.
+
+---
+
+### containerd
+
+`containerd`는 컨테이너의 생명주기를 관리하는 런타임이다.
+
+대표적으로 다음 기능과 관련된다.
+
+- Container 생성
+- Container 시작
+- Container 종료
+- Container 삭제
+- Container 상태 관리
+- Container Image 관리
+
+Docker Engine은 containerd를 통해 컨테이너의 실행을 관리할 수 있다.
+
+containerd는 Docker에만 종속된 기술이 아니다.
+
+다른 컨테이너 플랫폼에서도 사용할 수 있는 독립적인 프로젝트이다.
+
+예를 들어 Kubernetes에서도 containerd를 Container Runtime으로 사용할 수 있다.
+
+다만 Kubernetes가 containerd를 사용하는 것과 Docker Engine이 containerd를 사용하는 것은 상위 관리 인터페이스가 다르다.
+
+Docker Engine은 Docker API를 제공한다.
+
+Kubernetes는 CRI(Container Runtime Interface)를 통해 호환되는 컨테이너 런타임과 통신할 수 있다.
+
+---
+
+### containerd-shim
+
+`containerd-shim`은 containerd와 실제 컨테이너 프로세스 사이에서 동작하는 구성 요소이다.
+
+컨테이너의 실행 상태를 관리하고 표준 입출력 및 종료 상태 등의 처리를 지원한다.
+
+중요한 역할 중 하나는 컨테이너를 실행한 이후에도 컨테이너 프로세스의 생명주기를 관리할 수 있도록 지원하는 것이다.
+
+예를 들어 `runc`는 컨테이너를 생성하고 시작한 뒤 종료될 수 있다.
+
+하지만 컨테이너 내부의 애플리케이션은 계속 실행된다.
+
+이러한 구조에서 shim은 컨테이너의 실행 상태를 관리하는 역할을 수행한다.
+
+---
+
+### runc
+
+`runc`는 OCI Runtime Specification을 기반으로 컨테이너를 생성하고 실행하는 저수준 런타임이다.
+
+대표적으로 다음 작업과 관련된다.
+
+- Container Namespace 구성
+- Cgroups 설정
+- Root Filesystem 구성
+- Container Process 실행
+- OCI Runtime 설정 처리
+
+`runc`는 Linux Kernel의 기능을 이용하여 실제 컨테이너 실행 환경을 구성한다.
+
+따라서 Docker CLI에서 단순하게 보이는 `docker run` 명령어는 내부적으로 여러 단계의 실행 작업을 거치게 된다.
+
+---
+
+### docker run 명령어의 내부 동작 과정
+
+이제 실제 컨테이너 실행 흐름을 순서대로 살펴보자.
+
+다음 명령어를 실행한다고 가정한다.
+
+```bash
+docker run -d \
+  --name my-nginx \
+  nginx:stable-alpine
+```
+
+내부에서는 개념적으로 다음 과정이 수행된다.
+
+```mermaid
+sequenceDiagram
+    participant User as User
+    participant CLI as Docker CLI
+    participant Daemon as dockerd
+    participant Containerd as containerd
+    participant Shim as containerd-shim
+    participant Runtime as runc
+    participant Kernel as Linux Kernel
+
+    User->>CLI: docker run nginx
+
+    CLI->>Daemon: Docker API Request
+
+    Daemon->>Daemon: Image 및 실행 설정 확인
+
+    Daemon->>Containerd: Container 생성 요청
+
+    Containerd->>Shim: Container 실행 준비
+
+    Shim->>Runtime: OCI Container 실행
+
+    Runtime->>Kernel: Namespace / Cgroups 설정
+
+    Kernel-->>Runtime: 실행 환경 구성
+
+    Runtime->>Kernel: Application Process 시작
+
+    Kernel-->>Shim: Container Process 실행
+
+    Shim-->>Containerd: 실행 상태 전달
+
+    Containerd-->>Daemon: Container 상태 전달
+
+    Daemon-->>CLI: Container ID 반환
+```
+
+이 흐름에서 중요한 점을 정리해보자.
+
+첫째, 사용자는 Docker CLI를 통해 명령어를 실행한다.
+
+둘째, Docker CLI는 Docker Daemon에 API 요청을 전달한다.
+
+셋째, Docker Daemon은 이미지와 컨테이너 실행 설정을 관리한다.
+
+넷째, containerd와 하위 Runtime이 컨테이너 실행을 처리한다.
+
+다섯째, 실제 프로세스의 실행과 격리는 Linux Kernel에서 이루어진다.
+
+이러한 구조 때문에 Docker는 Linux Kernel의 기능을 직접 구현하지 않고도 컨테이너를 관리할 수 있다.
+
+---
+
+### Docker Engine이 제공하는 주요 기능
+
+Docker Engine은 단순히 컨테이너를 실행하는 역할만 수행하지 않는다.
+
+Docker Daemon은 컨테이너 실행을 중심으로 여러 관리 기능을 제공한다.
+
+| 기능 | 설명 |
+|---|---|
+| Container Management | 컨테이너 생성, 실행, 중지, 삭제 |
+| Image Management | 이미지 다운로드, 저장 및 관리 |
+| Network Management | Bridge, Overlay 등의 네트워크 구성 |
+| Volume Management | 컨테이너 데이터 저장소 관리 |
+| Logging | 컨테이너 표준 출력 및 오류 로그 관리 |
+| Build | BuildKit 등을 이용한 이미지 빌드 |
+| Swarm | Docker Swarm 기반 서비스 관리 |
+| Resource Management | CPU 및 Memory 제한 설정 |
+| Security | Capabilities, Seccomp 등 보안 기능 연계 |
+
+각 기능을 간단하게 살펴보자.
+
+#### Image Management
+
+Docker는 이미지를 다운로드하고 로컬 저장소에 관리한다.
+
+```bash
+docker image ls
+```
+
+#### Network Management
+
+Docker는 사용자 정의 네트워크를 생성할 수 있다.
+
+```bash
+docker network create my-network
+```
+
+#### Volume Management
+
+Docker는 컨테이너와 별도로 데이터를 저장할 수 있는 Volume을 제공한다.
+
+```bash
+docker volume create my-volume
+```
+
+#### Container Logging
+
+컨테이너의 표준 출력과 표준 오류를 조회할 수 있다.
+
+```bash
+docker logs my-nginx
+```
+
+#### Image Build
+
+Dockerfile을 이용하여 이미지를 생성할 수 있다.
+
+```bash
+docker build -t myapp:1.0.0 .
+```
+
+현재 Docker에서는 일반적으로 Buildx와 BuildKit을 활용하여 이미지 빌드를 수행한다.
+
+즉 Docker Engine은 컨테이너 실행뿐 아니라 이미지의 생성과 저장, 네트워크, 볼륨, 로그 등 컨테이너 운영에 필요한 다양한 기능을 제공한다.
+
+---
+
+### Docker의 이미지 저장 방식 변화
+
+Docker의 이미지 저장 구조는 버전에 따라 달라질 수 있다.
+
+기존 Docker Engine에서는 `overlay2`와 같은 Storage Driver를 사용하여 이미지와 컨테이너 파일 시스템을 관리하는 방식이 널리 사용되었다.
+
+하지만 현재는 containerd 기반 이미지 저장 방식이 도입되어 사용되고 있다.
+
+특히 **Docker Engine 29.0 이상을 새로 설치한 환경에서는 containerd image store가 기본 저장 방식**이다.
+
+반면 이전 버전에서 업그레이드한 환경은 기존 Storage Driver를 계속 사용할 수 있다.
+
+따라서 Docker의 실제 저장 방식을 설명할 때는 버전을 함께 고려해야 한다.
+
+| 구분 | 기존 Storage Driver 기반 | containerd Image Store 기반 |
+|---|---|---|
+| 이미지 저장 | Docker Storage Driver | containerd Image Store |
+| 주요 기술 | overlay2 등 | containerd Snapshotter |
+| 이미지 관리 | Docker의 기존 이미지 저장 구조 | containerd 기반 관리 |
+| 적용 환경 | 기존 Docker Engine 및 일부 설정 | Docker Engine 29 신규 설치 등 |
+
+현재 환경에서 Storage Driver 관련 정보를 확인하려면 다음 명령어를 사용할 수 있다.
+
+```bash
+docker info
+```
+
+출력 내용에서 Storage Driver와 containerd Image Store 관련 정보를 확인할 수 있다.
+
+실제 저장 방식은 Docker Engine의 버전과 설치 형태에 따라 달라진다.
+
+따라서 특정 버전의 동작을 모든 Docker 환경에 동일하게 적용해서는 안 된다.
+
+---
+
+### Docker Content Trust와 이미지 보안
+
+Docker는 컨테이너 이미지의 신뢰성을 검증하기 위한 기술도 제공해 왔다.
+
+대표적인 기능 중 하나가 Docker Content Trust(DCT)이다.
+
+Docker Content Trust는 이미지 서명을 통해 배포자의 신원과 이미지의 무결성을 검증하는 데 사용되었다.
+
+하지만 현재는 버전과 서비스 지원 상태를 주의해서 구분해야 한다.
+
+Docker 공식 문서에 따르면 기존 Docker Content Trust와 Docker Hub의 Notary v1 서비스는 종료 절차를 거쳤으며, **Notary v1 서비스는 2026년 12월 8일 종료되었다.**
+
+따라서 새로운 시스템을 구축하면서 기존 DCT 기반 구성을 그대로 사용하는 것은 적절하지 않을 수 있다.
+
+현재는 Sigstore/Cosign, Notation 등과 같은 대안을 검토할 수 있다.
+
+여기서 중요한 것은 이미지 저장소와 이미지 신뢰성 검증이 서로 다른 문제라는 사실이다.
+
+Registry는 이미지를 저장하고 배포한다.
+
+이미지 서명 및 검증 기술은 이미지의 출처와 무결성을 확인하는 데 사용한다.
+
+따라서 운영 환경에서는 두 기능을 함께 고려해야 한다.
+
+---
+
+### Docker 컨테이너와 VM의 자원 사용량 비교
+
+VM과 컨테이너는 모두 CPU와 Memory를 사용한다.
+
+하지만 자원을 사용하는 방식에는 차이가 있다.
+
+#### VM의 자원 사용
+
+VM은 Guest OS를 실행한다.
+
+따라서 실제 애플리케이션이 사용하는 자원 외에도 운영체제를 유지하기 위한 자원이 필요하다.
+
+예를 들어 Ubuntu VM을 실행하면 Kernel과 시스템 서비스, 백그라운드 프로세스 등이 자원을 사용한다.
+
+```text
+Virtual Machine
+├── Guest OS Kernel
+├── System Services
+├── Background Processes
+├── Runtime
+└── Application
+```
+
+#### 컨테이너의 자원 사용
+
+컨테이너에서는 일반적으로 별도의 Guest OS Kernel을 실행하지 않는다.
+
+따라서 VM과 비교했을 때 Guest OS의 실행 비용을 줄일 수 있다.
+
+```text
+Docker Container
+├── Application Runtime
+├── Required Libraries
+└── Application Process
+```
+
+다만 컨테이너에서도 파일 시스템, 네트워크, 런타임 및 프로세스 실행을 위한 자원이 필요하다.
+
+따라서 컨테이너의 자원 사용량이 반드시 매우 작다고 단정할 수는 없다.
+
+예를 들어 JVM 기반 애플리케이션을 컨테이너에서 실행한다면 Java Heap, Thread Stack, Metaspace, Native Memory 등이 필요하다.
+
+이러한 자원 사용량은 Docker를 사용한다고 해서 자동으로 감소하지 않는다.
+
+---
+
+### VM과 컨테이너의 격리 수준 비교
+
+VM과 컨테이너는 모두 서로 다른 실행 환경을 분리할 수 있다.
+
+하지만 격리 경계는 다르다.
+
+VM은 Hypervisor를 기반으로 서로 다른 Guest OS를 실행한다.
+
+따라서 각 VM은 독립적인 Kernel을 사용한다.
+
+반면 Linux 컨테이너는 호스트 Kernel을 공유한다.
+
+이 차이는 보안 측면에서도 중요하다.
+
+예를 들어 컨테이너 내부에서 Linux Kernel 취약점을 악용할 수 있다면 호스트 시스템에 영향을 줄 가능성이 있다.
+
+VM 역시 보안 취약점이 없는 것은 아니다.
+
+Hypervisor 취약점이나 VM Escape와 같은 문제가 발생할 수 있다.
+
+따라서 어느 한쪽이 절대적으로 안전하다고 말할 수는 없다.
+
+일반적으로 VM은 컨테이너보다 강한 격리 경계를 제공하는 경우가 많지만, 실제 보안 수준은 설정과 구현에 따라 달라진다.
+
+#### 보안 비교
+
+| 항목 | VM | Docker Container |
+|---|---|---|
+| Kernel | 독립적인 Guest Kernel | 공유 Kernel |
+| 격리 경계 | Hypervisor | Namespace 등 Kernel 기능 |
+| 주요 위험 | VM Escape, Hypervisor 취약점 | Container Escape, Kernel 취약점 |
+| 권한 관리 | Guest OS 및 Hypervisor 설정 | Linux Capabilities, User Namespace 등 |
+| 보안 정책 | VM별 정책 구성 | Seccomp, AppArmor, SELinux 등 활용 |
+| 권장 방식 | Guest OS와 Hypervisor 보안 관리 | 이미지 및 Runtime 보안 정책 적용 |
+
+컨테이너를 운영할 때는 다음과 같은 설정을 고려할 수 있다.
+
+- Rootless Container
+- Non-root User
+- Linux Capabilities 제한
+- Seccomp
+- AppArmor
+- SELinux
+- Read-only Root Filesystem
+- 불필요한 Host Mount 제한
+
+또한 다음과 같은 옵션은 특별한 이유가 없다면 사용하지 않는 것이 좋다.
+
+```bash
+docker run --privileged ...
+```
+
+`--privileged`는 컨테이너에 높은 수준의 권한을 부여하기 때문이다.
+
+---
+
+### VM과 컨테이너는 서로 대체하는 기술일까?
+
+VM과 Docker 컨테이너는 서로 다른 실행 환경을 제공하지만 실제 시스템에서는 함께 사용되는 경우가 많다.
+
+예를 들어 AWS EC2 인스턴스는 가상 머신 기반의 컴퓨팅 환경을 제공한다.
+
+해당 EC2 인스턴스에 Docker Engine을 설치하여 컨테이너를 실행할 수 있다.
+
+```mermaid
+flowchart TD
+    A["Physical Server"] --> B["Hypervisor"]
+
+    B --> C["Virtual Machine"]
+
+    C --> D["Guest Linux Kernel"]
+
+    D --> E["Docker Engine"]
+
+    E --> F["Spring Boot Container"]
+    E --> G["Redis Container"]
+    E --> H["Nginx Container"]
+```
+
+이 구조에서는 두 종류의 가상화가 동시에 사용된다.
+
+Hypervisor는 VM을 제공한다.
+
+VM 내부에서는 Linux Kernel이 실행된다.
+
+Docker Engine은 해당 Kernel을 이용하여 컨테이너를 실행한다.
+
+이러한 구성은 매우 일반적이다.
+
+특히 클라우드 환경에서는 VM을 인프라 격리 단위로 사용하고 컨테이너를 애플리케이션 배포 단위로 사용하는 방식이 활용된다.
+
+따라서 VM과 컨테이너를 반드시 하나만 선택해야 하는 기술로 생각할 필요는 없다.
+
+---
+
+### Apple Silicon Mac에서 Docker가 실행되는 구조
+
+Apple Silicon 기반 Mac에서는 일반적인 Linux 서버와 Docker 실행 구조가 다르다.
+
+macOS는 Linux Kernel을 사용하지 않는다.
+
+하지만 일반적인 Linux 컨테이너는 Linux Kernel의 기능을 필요로 한다.
+
+그렇다면 macOS에서는 어떻게 Linux 컨테이너를 실행할 수 있을까?
+
+Docker Desktop은 Linux VM을 이용하여 Linux 컨테이너 실행 환경을 제공한다.
+
+```mermaid
+flowchart TD
+    A["Apple Silicon Mac"] --> B["macOS"]
+
+    B --> C["Docker Desktop"]
+
+    C --> D["Linux Virtual Machine"]
+
+    D --> E["Linux Kernel"]
+
+    E --> F["Docker Engine"]
+
+    F --> G["Container A"]
+    F --> H["Container B"]
+```
+
+여기서 컨테이너는 macOS Kernel을 직접 공유하는 것이 아니다.
+
+Docker Desktop이 관리하는 Linux VM 내부에서 실행되며, 해당 VM의 Linux Kernel을 공유한다.
+
+이러한 구조 때문에 macOS에서 확인하는 프로세스와 컨테이너 내부의 프로세스 정보가 서로 다를 수 있다.
+
+#### UTM 환경
+
+UTM을 이용하여 Ubuntu VM을 직접 생성했다면 다음과 같은 구조가 된다.
+
+```mermaid
+flowchart TD
+    A["Apple Silicon Hardware"] --> B["macOS"]
+
+    B --> C["UTM"]
+
+    C --> D["Ubuntu ARM64 VM"]
+
+    D --> E["Linux Kernel"]
+
+    E --> F["Docker Engine"]
+
+    F --> G["Container"]
+```
+
+이 환경에서는 Ubuntu VM 내부에 Docker Engine을 직접 설치한다.
+
+따라서 컨테이너는 Ubuntu VM의 Linux Kernel을 공유한다.
+
+이러한 방식은 Docker Engine과 Linux Kernel의 내부 동작을 확인하는 데 유용하다.
+
+단, Apple Silicon에서는 ARM64와 AMD64 아키텍처의 호환성을 고려해야 한다.
+
+컨테이너 이미지가 해당 아키텍처를 지원하는지 확인하는 것이 좋다.
+
+---
+
+### VM과 Docker 컨테이너의 구조를 직접 확인하기
+
+이제 실제 Docker 명령어로 컨테이너의 실행 구조를 확인해보자.
+
+이번에는 다음 내용을 확인한다.
+
+1. Docker Engine이 사용하는 운영체제와 Kernel
+2. 컨테이너 내부의 운영체제 정보
+3. 컨테이너 내부 PID
+4. 호스트 측 PID
+5. Namespace
+6. CPU 및 Memory 제한
+
+Docker Engine이 준비된 Linux 환경을 기준으로 설명한다.
+
+macOS Docker Desktop에서는 Linux VM 내부에서 실행되므로 호스트 측 PID 확인 결과를 해석할 때 차이가 있다.
+
+#### 1. Docker 실행 환경 확인
+
+먼저 Docker Engine이 실행 중인지 확인한다.
+
+```bash
+docker version
+```
+
+Docker Client와 Server 버전 정보가 출력된다.
+
+다음으로 Docker Engine의 환경 정보를 확인한다.
+
+```bash
+docker info
+```
+
+출력 결과에서 다음 정보를 확인할 수 있다.
+
+- Server Version
+- Operating System
+- OSType
+- Architecture
+- Cgroup Version
+- Storage Driver
+- Logging Driver
+- Runtimes
+
+이러한 정보는 현재 Docker가 어떤 환경에서 실행되고 있는지 파악하는 데 도움이 된다.
+
+#### 2. Linux Kernel 정보 확인
+
+Linux Docker Host에서 다음 명령어를 실행한다.
+
+```bash
+uname -r
+```
+
+출력 예시:
+
+```text
+6.x.x-generic
+```
+
+이 명령어는 현재 실행 중인 Linux Kernel의 Release 정보를 출력한다.
+
+실제 결과는 운영체제와 Kernel 버전에 따라 달라진다.
+
+#### 3. Alpine Container 실행
+
+이제 Alpine Linux 이미지를 이용하여 컨테이너를 실행한다.
+
+```bash
+docker run -d \
+  --name vm-compare \
+  --hostname sandbox01 \
+  --cpus="0.5" \
+  --memory="256m" \
+  alpine:3.21 \
+  sleep 3600
+```
+
+각 옵션을 살펴보자.
+
+| 옵션 | 의미 |
+|---|---|
+| `-d` | 백그라운드 실행 |
+| `--name vm-compare` | 컨테이너 이름 |
+| `--hostname sandbox01` | 컨테이너 Hostname |
+| `--cpus="0.5"` | CPU 사용량 제한 |
+| `--memory="256m"` | 메모리 사용량 제한 |
+| `alpine:3.21` | 사용할 컨테이너 이미지 |
+| `sleep 3600` | 3600초 동안 실행할 프로세스 |
+
+이 명령어를 실행하면 Alpine Linux 기반의 컨테이너가 생성된다.
+
+하지만 Alpine Linux의 Kernel이 새로 부팅되는 것은 아니다.
+
+컨테이너는 호스트의 Linux Kernel을 사용한다.
+
+#### 4. 컨테이너 내부 운영체제 확인
+
+다음 명령어를 실행한다.
+
+```bash
+docker exec vm-compare cat /etc/os-release
+```
+
+출력 예시:
+
+```text
+NAME="Alpine Linux"
+ID=alpine
+VERSION_ID=3.21
+```
+
+이 정보는 컨테이너 이미지에 포함된 User Space 운영체제 정보를 나타낸다.
+
+즉 컨테이너의 파일 시스템은 Alpine Linux 기반이다.
+
+하지만 이것이 컨테이너가 Alpine Linux Kernel을 독립적으로 실행한다는 의미는 아니다.
+
+#### 5. 컨테이너 Kernel 확인
+
+다음 명령어를 실행한다.
+
+```bash
+docker exec vm-compare uname -r
+```
+
+Linux Docker Host에서 실행하는 경우 일반적으로 호스트에서 확인한 Kernel Version과 동일한 값이 출력된다.
+
+그 이유는 컨테이너가 호스트의 Linux Kernel을 공유하기 때문이다.
+
+따라서 다음 두 가지 정보를 구분해야 한다.
+
+| 명령어 | 확인 대상 |
+|---|---|
+| `cat /etc/os-release` | 컨테이너 파일 시스템의 배포판 정보 |
+| `uname -r` | 컨테이너가 사용하는 Linux Kernel |
+
+컨테이너의 배포판 정보와 Kernel 정보가 서로 다른 출처에서 제공될 수 있다는 점이 중요하다.
+
+---
+
+### PID Namespace 직접 확인하기
+
+이제 컨테이너 내부의 프로세스를 확인해보자.
+
+```bash
+docker exec vm-compare ps
+```
+
+출력 예시:
+
+```text
+PID   USER     TIME  COMMAND
+1     root     0:00  sleep 3600
+7     root     0:00  ps
+```
+
+여기서 `sleep 3600` 프로세스가 PID 1로 실행되고 있다.
+
+하지만 호스트에서는 다른 PID를 가진다.
+
+Linux Docker Host에서 다음 명령어를 실행해보자.
+
+```bash
+docker inspect vm-compare \
+  --format '{{.State.Pid}}'
+```
+
+출력 예시:
+
+```text
+24581
+```
+
+실제 PID는 환경마다 달라진다.
+
+컨테이너 내부에서는 PID 1이지만 호스트에서는 PID 24581처럼 다른 번호로 식별될 수 있다.
+
+이것이 PID Namespace의 핵심적인 동작이다.
+
+#### Namespace 정보 확인
+
+컨테이너 내부의 PID Namespace를 확인한다.
+
+```bash
+docker exec vm-compare \
+  readlink /proc/1/ns/pid
+```
+
+출력 예시:
+
+```text
+pid:[402653xxxx]
+```
+
+이 값은 프로세스가 속한 PID Namespace를 식별하는 데 사용할 수 있다.
+
+Linux 호스트에서는 다음 명령어로 호스트 PID 1의 Namespace를 확인할 수 있다.
+
+```bash
+sudo readlink /proc/1/ns/pid
+```
+
+일반적인 격리 구성이라면 컨테이너와 호스트의 PID Namespace가 서로 다르게 나타난다.
+
+이러한 방식으로 컨테이너가 별도의 PID Namespace를 사용한다는 사실을 확인할 수 있다.
+
+---
+
+### Cgroups 자원 제한 확인하기
+
+앞서 컨테이너를 생성할 때 다음 옵션을 지정했다.
+
+```bash
+--cpus="0.5"
+```
+
+```bash
+--memory="256m"
+```
+
+이 설정이 Docker에 어떻게 반영되었는지 확인해보자.
+
+다음 명령어를 실행한다.
+
+```bash
+docker inspect vm-compare \
+  --format 'Memory={{.HostConfig.Memory}} NanoCpus={{.HostConfig.NanoCpus}}'
+```
+
+출력 예시:
+
+```text
+Memory=268435456 NanoCpus=500000000
+```
+
+여기서 `Memory`는 Byte 단위이다.
+
+268435456 Byte는 256MiB에 해당한다.
+
+`NanoCpus`는 CPU 사용량 제한을 표현하는 설정값이다.
+
+500000000은 CPU 0.5개에 해당한다.
+
+Cgroup v2를 사용하는 Linux 환경에서는 다음 명령어로 컨테이너가 바라보는 메모리 제한 정보를 확인할 수도 있다.
+
+```bash
+docker exec vm-compare \
+  cat /sys/fs/cgroup/memory.max
+```
+
+출력 예시:
+
+```text
+268435456
+```
+
+다만 이 경로와 결과는 Cgroup 버전 및 Namespace 설정에 따라 달라질 수 있다.
+
+따라서 모든 Docker 환경에서 동일한 출력이 나타난다고 가정해서는 안 된다.
+
+#### 실제 자원 사용량 확인
+
+다음 명령어를 실행한다.
+
+```bash
+docker stats vm-compare
+```
+
+출력 예시:
+
+```text
+CONTAINER ID   NAME         CPU %   MEM USAGE / LIMIT
+abc123         vm-compare   0.00%   1MiB / 256MiB
+```
+
+실제 사용량은 환경에 따라 달라진다.
+
+이 결과를 통해 Docker가 컨테이너별 자원 사용량을 추적하고 제한할 수 있다는 사실을 확인할 수 있다.
+
+---
+
+### VM과 컨테이너의 실행 시간 비교
+
+VM과 컨테이너의 실행 시간을 비교할 때는 측정 조건을 명확하게 구분해야 한다.
+
+VM의 시작 시간은 Guest OS 부팅 시간을 포함할 수 있다.
+
+반면 컨테이너의 시작 시간은 이미지가 준비된 상태에서 프로세스를 실행하는 시간을 측정할 수 있다.
+
+따라서 두 측정값은 완전히 동일한 조건이 아니다.
+
+특히 Docker에서 처음 컨테이너를 실행할 때는 이미지 다운로드 시간이 포함될 수 있다.
+
+따라서 비교할 때는 이미지를 먼저 다운로드하는 것이 좋다.
+
+```bash
+docker pull alpine:3.21
+```
+
+이후 다음 명령어로 컨테이너 실행 시간을 측정할 수 있다.
+
+```bash
+time docker run --rm \
+  --pull=never \
+  alpine:3.21 \
+  true
+```
+
+여기서 `true` 명령어는 즉시 정상 종료하는 간단한 프로그램이다.
+
+따라서 애플리케이션 초기화 작업이 거의 없는 컨테이너의 실행 과정을 관찰할 수 있다.
+
+다만 이 결과에는 Docker CLI와 Daemon 사이의 통신, 컨테이너 생성 및 종료에 필요한 작업이 포함된다.
+
+또한 VM의 전체 운영체제 부팅 시간과 직접 비교하면 측정 대상이 다르다는 점을 고려해야 한다.
+
+정확한 성능 비교를 위해서는 동일한 하드웨어와 운영 환경에서 측정 조건을 통일해야 한다.
+
+---
+
+### VM과 Docker 컨테이너는 언제 사용해야 할까?
+
+두 기술은 목적에 따라 선택할 수 있다.
+
+#### VM이 적합한 경우
+
+VM은 다음 상황에서 유용하다.
+
+- 서로 다른 운영체제 Kernel을 실행해야 하는 경우
+- 강한 격리 경계가 중요한 경우
+- 기존 운영체제 전체를 유지해야 하는 경우
+- 특정 OS 또는 Kernel 버전이 필요한 경우
+- 운영체제 수준의 설정을 독립적으로 관리해야 하는 경우
+
+예를 들어 Windows Server와 Linux Server를 동일한 물리 인프라에서 실행해야 한다면 VM이 적합할 수 있다.
+
+#### Docker 컨테이너가 적합한 경우
+
+Docker는 다음 상황에서 유용하다.
+
+- 애플리케이션을 독립적으로 배포해야 하는 경우
+- 개발과 운영 환경을 표준화해야 하는 경우
+- CI/CD 기반의 빠른 배포가 필요한 경우
+- 여러 마이크로서비스를 독립적으로 실행해야 하는 경우
+- 동일한 애플리케이션을 여러 인스턴스로 확장해야 하는 경우
+
+예를 들어 Spring Boot 기반의 주문 서비스, 결제 서비스, 알림 서비스를 독립적으로 배포한다면 컨테이너가 유용할 수 있다.
+
+다만 서비스별 격리 요구사항과 운영 환경에 따라 VM과 컨테이너를 함께 사용하는 구조가 더 적합할 수도 있다.
+
+---
+
+### 실무에서 고려할 12가지 아키텍처 설계 포인트
+
+VM과 컨테이너의 구조적 차이를 이해했다면 실제 시스템을 설계할 때 다음 사항들을 고려할 수 있다.
+
+#### 1. VM과 컨테이너의 역할을 분리한다
+
+VM은 인프라 격리 단위로 활용하고 컨테이너는 애플리케이션 배포 단위로 활용할 수 있다.
+
+이러한 구조는 온프레미스와 퍼블릭 클라우드 환경 모두에서 사용될 수 있다.
+
+#### 2. Kernel 공유에 따른 보안 위험을 고려한다
+
+컨테이너는 호스트 Kernel을 공유한다.
+
+따라서 컨테이너 이미지뿐 아니라 호스트 Kernel과 Container Runtime의 보안 업데이트도 중요하다.
+
+#### 3. 컨테이너의 자원 제한을 명시한다
+
+컨테이너에 CPU와 Memory 제한을 지정하지 않으면 다른 애플리케이션에 영향을 줄 수 있다.
+
+따라서 실제 사용량을 기반으로 적절한 자원 제한을 설정해야 한다.
+
+#### 4. JVM의 전체 메모리 사용량을 고려한다
+
+Spring Boot 애플리케이션은 Java Heap뿐 아니라 Thread Stack, Metaspace, Direct Memory 등의 자원을 사용한다.
+
+따라서 Docker Memory Limit을 JVM Heap 크기와 동일하게 설정하는 것은 위험할 수 있다.
+
+#### 5. 이미지와 컨테이너의 생명주기를 분리한다
+
+이미지는 배포 가능한 산출물이다.
+
+컨테이너는 이미지를 기반으로 생성되는 실행 인스턴스이다.
+
+따라서 컨테이너 내부를 직접 수정하기보다 이미지를 새로 빌드하여 배포하는 방식이 적절하다.
+
+#### 6. 데이터 저장소의 생명주기를 분리한다
+
+컨테이너의 Writable Layer는 컨테이너 삭제와 함께 제거될 수 있다.
+
+따라서 데이터베이스와 업로드 파일 등 중요한 데이터는 Volume이나 별도 저장소를 사용해야 한다.
+
+#### 7. 컨테이너의 종료 처리를 고려한다
+
+컨테이너의 메인 프로세스가 종료되면 컨테이너도 종료될 수 있다.
+
+따라서 애플리케이션은 종료 Signal을 적절하게 처리해야 한다.
+
+Spring Boot에서는 Graceful Shutdown 설정을 고려할 수 있다.
+
+#### 8. 이미지의 CPU 아키텍처를 확인한다
+
+Apple Silicon 기반 Mac은 ARM64 아키텍처를 사용한다.
+
+반면 기존 서버 환경에서는 AMD64 아키텍처가 널리 사용된다.
+
+따라서 동일한 이미지를 여러 환경에서 사용하려면 Multi-Platform 지원 여부를 확인해야 한다.
+
+#### 9. Docker Engine과 Container Runtime을 구분한다
+
+Docker Engine은 이미지와 컨테이너, 네트워크, 볼륨 등을 관리하는 상위 플랫폼이다.
+
+반면 containerd와 runc는 컨테이너 실행에 필요한 하위 기능을 제공한다.
+
+이러한 역할을 구분하면 컨테이너 실행 과정에서 발생하는 문제를 더 정확하게 분석할 수 있다.
+
+#### 10. Docker의 저장 방식과 버전을 확인한다
+
+기존 Docker Engine과 최신 Docker Engine의 이미지 저장 방식은 다를 수 있다.
+
+따라서 특정 Storage Driver를 사용한다고 가정하기보다 현재 환경의 설정을 확인해야 한다.
+
+#### 11. VM과 컨테이너의 성능을 동일한 조건에서 비교한다
+
+VM Boot Time과 Container Process Startup Time은 서로 다른 측정 대상이다.
+
+따라서 성능을 비교할 때는 이미지 다운로드와 애플리케이션 초기화 등 측정 범위를 명확하게 구분해야 한다.
+
+#### 12. 인프라와 애플리케이션의 책임을 분리한다
+
+VM은 인프라 환경을 제공할 수 있다.
+
+Docker는 애플리케이션의 실행 환경을 패키징하고 관리할 수 있다.
+
+Kubernetes나 Docker Swarm 등의 기술은 여러 컨테이너의 배포와 운영을 관리한다.
+
+이처럼 각 기술의 책임을 명확하게 구분하면 시스템의 구조를 더 쉽게 이해하고 운영할 수 있다.
+
+---
+
+### Docker와 Kubernetes의 관계
+
+Docker와 Kubernetes는 모두 컨테이너 기술과 관련되어 있지만 역할은 다르다.
+
+Docker는 컨테이너 이미지를 빌드하고 실행하는 데 사용될 수 있다.
+
+반면 Kubernetes는 컨테이너화된 애플리케이션의 배포와 상태를 관리하는 오케스트레이션 플랫폼이다.
+
+Kubernetes가 반드시 Docker Engine을 직접 사용해야 하는 것은 아니다.
+
+현대적인 Kubernetes에서는 containerd나 CRI-O와 같은 CRI 호환 Container Runtime을 사용할 수 있다.
+
+```mermaid
+flowchart TD
+    A["Application Source"] --> B["Dockerfile"]
+
+    B --> C["Container Image"]
+
+    C --> D["Container Registry"]
+
+    D --> E["Kubernetes Cluster"]
+
+    E --> F["Container Runtime"]
+
+    F --> G["Linux Kernel"]
+
+    G --> H["Container Process"]
+```
+
+이러한 구조에서 Docker로 생성한 OCI 호환 이미지를 Kubernetes에서 사용할 수 있다.
+
+다만 Kubernetes의 컨테이너 실행은 Node에 구성된 Container Runtime이 담당한다.
+
+따라서 Docker와 Kubernetes를 동일한 기술로 이해해서는 안 된다.
+
+또한 Kubernetes는 Google의 Borg와 Omega 등의 시스템에서 얻은 경험을 바탕으로 발전했다.
+
+Borg의 이름을 단순히 Kubernetes로 변경한 것은 아니다.
+
+Kubernetes는 이러한 운영 경험과 설계 원칙에서 영향을 받아 만들어진 별도의 오픈소스 프로젝트이다.
+
+---
+
+### 실습 소스 코드
+
+Docker와 Kubernetes 관련 예제는 다음 GitHub Repository를 참고할 수 있다.
+
+#### Docker 및 CI/CD
+
+[hylee-kevin/fastcampus GitHub](https://github.com/hylee-kevin/fastcampus/tree/main?utm_source=chatgpt.com)
+
+이 Repository에서는 Dockerfile과 컨테이너 기반 애플리케이션 예제 등을 확인할 수 있다.
+
+특히 `ch02/Dockerfile`에는 Nginx 이미지를 기반으로 사용자 정의 이미지를 생성하는 코드가 포함되어 있다.
+
+#### Kubernetes 및 DevOps
+
+[Fastcampus Kubernetes DevOps GitHub](https://github.com/orgs/Fastcampus-Kubernetes-Devops/repositories?utm_source=chatgpt.com)
+
+이 GitHub 조직에는 Kubernetes와 DevOps 관련 Repository들이 존재한다.
+
+Docker에서 이해한 이미지와 Container Runtime 개념을 Kubernetes의 Pod와 Deployment 구조로 확장하여 살펴볼 때 참고할 수 있다.
+
+---
+
+### 정리
+
+가상화는 물리적인 컴퓨팅 자원을 논리적으로 분리하고 효율적으로 활용하기 위한 기술이다.
+
+대표적인 방식으로 VM 가상화와 컨테이너 가상화가 있다.
+
+VM 가상화는 Hypervisor를 이용하여 가상 하드웨어를 제공한다.
+
+그리고 각 VM에서 독립적인 Guest OS와 Kernel을 실행한다.
+
+반면 일반적인 Linux 컨테이너는 호스트의 Linux Kernel을 공유한다.
+
+따라서 별도의 Guest OS Kernel을 부팅하지 않고 애플리케이션을 격리된 프로세스로 실행할 수 있다.
+
+이러한 컨테이너 격리를 구현하기 위해 Linux Kernel은 Namespace와 Cgroups 등의 기능을 제공한다.
+
+Namespace는 프로세스가 바라보는 실행 환경을 격리한다.
+
+Cgroups는 CPU와 Memory 등의 자원 사용량을 관리한다.
+
+Docker는 이러한 기술을 바탕으로 컨테이너 실행 환경을 구성한다.
+
+초기 Docker는 LXC 기술을 활용했지만 이후 libcontainer를 거쳐 OCI Runtime 기반 구조로 발전했다.
+
+현재 Docker Engine에서는 dockerd, containerd, runc 등의 구성 요소가 협력하여 컨테이너를 관리하고 실행한다.
+
+대표적인 실행 흐름은 다음과 같다.
+
+```text
+Docker CLI
+    ↓
+Docker Engine API
+    ↓
+dockerd
+    ↓
+containerd
+    ↓
+containerd-shim
+    ↓
+runc
+    ↓
+Linux Kernel
+    ↓
+Namespace / Cgroups
+    ↓
+Application Process
+```
+
+이러한 구조를 이해하면 `docker run`이라는 단순한 명령어가 내부적으로 어떤 작업을 수행하는지 파악할 수 있다.
+
+또한 VM과 컨테이너는 반드시 경쟁하거나 서로 대체해야 하는 기술은 아니다.
+
+실제 클라우드 환경에서는 VM을 생성한 뒤 해당 VM에서 Docker 컨테이너를 실행하는 구조가 일반적으로 활용된다.
+
+따라서 VM은 인프라 격리 환경을 제공하고, 컨테이너는 애플리케이션 실행 환경을 분리하는 방식으로 함께 사용할 수 있다.
+
+실무에서는 이러한 차이를 기반으로 실행 환경의 격리 수준과 자원 효율성, 보안 정책, 배포 자동화, 운영 복잡성 등을 종합적으로 고려해야 한다.
+
+**컨테이너 가상화의 핵심은 별도의 운영체제 Kernel을 생성하는 것이 아니라, 기존 Linux Kernel의 기능을 활용하여 애플리케이션을 격리된 프로세스로 실행한다는 점이다.**
+
+#### 한 줄 요약
+
+> VM 가상화는 Hypervisor를 통해 가상 하드웨어를 제공하고 각 VM에서 독립적인 Guest OS와 Kernel을 실행하는 방식이다. 반면 Docker 컨테이너 가상화는 Linux Kernel의 Namespace와 Cgroups 등의 기능을 활용하여 프로세스 실행 환경을 격리한다. Docker Engine은 dockerd, containerd, runc 등의 구성 요소를 통해 이러한 컨테이너 실행 과정을 관리하며, VM과 컨테이너는 실제 인프라 환경에서 함께 활용될 수 있다.
