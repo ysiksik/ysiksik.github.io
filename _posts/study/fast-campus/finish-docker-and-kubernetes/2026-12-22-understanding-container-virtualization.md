@@ -4181,3 +4181,2194 @@ Application Process
 #### 한 줄 요약
 
 > VM 가상화는 Hypervisor를 통해 가상 하드웨어를 제공하고 각 VM에서 독립적인 Guest OS와 Kernel을 실행하는 방식이다. 반면 Docker 컨테이너 가상화는 Linux Kernel의 Namespace와 Cgroups 등의 기능을 활용하여 프로세스 실행 환경을 격리한다. Docker Engine은 dockerd, containerd, runc 등의 구성 요소를 통해 이러한 컨테이너 실행 과정을 관리하며, VM과 컨테이너는 실제 인프라 환경에서 함께 활용될 수 있다.
+
+## 03. Play with Docker (web docker instance)
+
+### Play with Docker(PWD): Docker 설치 없이 컨테이너를 실행하는 환경
+
+Docker를 활용하여 애플리케이션을 배포하려면 일반적으로 Docker Engine이 실행되는 환경이 필요하다.
+
+예를 들어 Ubuntu Linux에서 Docker를 사용하려면 Docker Engine을 설치하고 Docker Daemon이 정상적으로 실행되는지 확인해야 한다.
+
+또한 Docker Engine을 설치하는 과정에서는 운영체제 버전과 CPU 아키텍처, 패키지 저장소, 사용자 권한 등을 고려해야 한다.
+
+이러한 작업은 Docker를 처음 접하는 사용자에게 다소 복잡할 수 있다.
+
+하지만 Docker의 핵심 기능을 이해하기 위해 반드시 처음부터 별도의 Linux 서버를 구축해야 하는 것은 아니다.
+
+기존에는 Docker를 직접 설치하지 않고도 웹 브라우저에서 Docker를 사용할 수 있는 **Play with Docker(PWD)**라는 환경이 제공되었다.
+
+Play with Docker는 웹 브라우저에서 임시 Docker 실행 환경을 생성하고, Docker CLI를 통해 컨테이너를 실행할 수 있도록 지원하던 서비스이다.
+
+사용자는 웹사이트에 접속하여 Docker가 준비된 인스턴스를 생성한 다음 Docker 명령어를 실행할 수 있었다.
+
+대표적으로 다음 작업을 수행할 수 있었다.
+
+- Docker 이미지 다운로드
+- Docker 컨테이너 생성 및 실행
+- 컨테이너 실행 상태 확인
+- 호스트와 컨테이너 사이의 포트 매핑
+- Nginx 웹 서버 실행 및 외부 접속
+- 컨테이너 중지 및 삭제
+- 여러 인스턴스를 이용한 Docker Swarm 구성
+
+이번에는 Play with Docker가 어떤 구조로 동작했는지 알아보고, 실제 Docker CLI를 이용하여 Nginx 웹 서버를 배포하는 과정을 살펴본다.
+
+또한 Docker CLI의 기본 동작과 네트워크 구조를 함께 이해하고, 현재 사용 가능한 Docker 환경에서 동일한 결과를 확인하는 방법까지 알아본다.
+
+---
+
+### Play with Docker란?
+
+Play with Docker는 흔히 PWD라고 부른다.
+
+PWD는 웹 브라우저를 통해 Docker 환경을 사용할 수 있도록 제공되었던 온라인 실습 서비스이다.
+
+일반적으로 Docker를 사용하려면 다음과 같은 환경을 준비해야 한다.
+
+```text
+Physical Server 또는 Virtual Machine
+    ↓
+Operating System
+    ↓
+Docker Engine 설치
+    ↓
+Docker Daemon 실행
+    ↓
+Docker CLI 사용
+    ↓
+Container 실행
+```
+
+반면 PWD에서는 Docker가 준비된 임시 실행 환경을 제공했다.
+
+사용자는 별도의 서버를 구축하거나 Docker Engine을 직접 설치하지 않고도 Docker CLI를 사용할 수 있었다.
+
+```text
+Web Browser
+    ↓
+Play with Docker
+    ↓
+Docker 실행 환경 생성
+    ↓
+Docker CLI
+    ↓
+Docker Container
+```
+
+이러한 방식은 Docker의 기본 명령어를 빠르게 확인하거나 컨테이너 실행 결과를 테스트하는 데 유용했다.
+
+예를 들어 Nginx 웹 서버를 실행한다고 가정하자.
+
+일반적인 Linux 환경에서는 Docker Engine이 설치되어 있어야 한다.
+
+하지만 PWD에서는 이미 Docker가 준비된 환경을 제공했기 때문에 다음 명령어를 바로 실행할 수 있었다.
+
+```bash
+docker run -d \
+  -p 8001:80 \
+  --name webserver1 \
+  nginx:1.23.1-alpine
+```
+
+이 명령어는 Nginx 컨테이너를 백그라운드에서 실행하고, 호스트의 8001번 포트를 컨테이너의 80번 포트에 연결한다.
+
+이후 PWD에서 제공하는 포트 접근 기능을 이용하면 웹 브라우저에서 Nginx 화면을 확인할 수 있었다.
+
+즉, PWD를 통해 Docker 이미지 다운로드부터 컨테이너 실행과 네트워크 연결까지 한 번에 테스트할 수 있었다.
+
+---
+
+### Play with Docker를 사용하는 이유
+
+Play with Docker의 가장 큰 특징은 별도의 설치 과정 없이 Docker 환경을 사용할 수 있었다는 점이다.
+
+Docker를 처음 사용할 때는 다음과 같은 작업이 필요할 수 있다.
+
+1. 가상 머신 생성
+2. Ubuntu 설치
+3. 네트워크 구성
+4. Docker Engine 설치
+5. Docker Daemon 실행
+6. Docker CLI 명령어 실행
+
+이러한 과정은 Docker를 제대로 이해하는 데 도움이 된다.
+
+하지만 단순히 `docker pull`, `docker run`, `docker ps` 등의 명령어를 확인하려는 목적이라면 환경 구축 과정이 부담스러울 수 있다.
+
+PWD는 이러한 문제를 줄이기 위해 제공되었다.
+
+#### 주요 특징
+
+| 특징 | 설명 |
+|---|---|
+| 웹 기반 환경 | 브라우저에서 Docker CLI 사용 |
+| 설치 과정 생략 | 별도의 로컬 Docker Engine 설치 불필요 |
+| 임시 인스턴스 | 제한된 시간 동안 실행 환경 제공 |
+| Docker CLI | 일반적인 Docker 명령어 사용 가능 |
+| 웹 서비스 테스트 | 컨테이너에서 실행한 웹 서비스에 접근 가능 |
+| 이미지 관리 | Docker Hub에서 이미지 다운로드 |
+| 컨테이너 관리 | 컨테이너 생성, 시작, 중지, 삭제 |
+| Docker Swarm | 여러 인스턴스를 이용한 클러스터 구성 가능 |
+
+기존 PWD에서는 인스턴스를 약 4시간 동안 사용할 수 있었다.
+
+세션이 종료되면 해당 임시 실행 환경도 정리될 수 있었다.
+
+따라서 PWD는 중요한 데이터를 장기간 보관하는 서버보다는 임시 테스트 환경에 가까웠다.
+
+#### 현재 Play with Docker의 서비스 상태
+
+기존 Play with Docker 호스팅 서비스는 2026년 3월 1일을 기준으로 종료되었다.
+
+따라서 과거에 제공되던 로그인, `Start`, `ADD NEW INSTANCE` 방식의 환경을 현재도 동일하게 사용할 수 있다고 가정해서는 안 된다.
+
+그러나 PWD에서 사용하던 Docker 명령어와 컨테이너 실행 원리는 그대로 유효하다.
+
+현재는 Docker Desktop, Linux Docker Engine 또는 별도의 브라우저 기반 Docker 실행 환경에서 동일한 명령어를 사용할 수 있다.
+
+---
+
+### Play with Docker의 내부 구조
+
+PWD는 웹 브라우저에서 Docker CLI를 사용할 수 있는 환경을 제공했다.
+
+여기서 중요한 점은 Docker가 실제로 웹 브라우저 내부에서 실행되는 것은 아니라는 사실이다.
+
+브라우저는 사용자가 명령어를 입력하고 결과를 확인하기 위한 인터페이스이다.
+
+실제 Docker Engine은 PWD에서 제공하는 원격 실행 환경에서 동작했다.
+
+개념적인 구조는 다음과 같다.
+
+```mermaid
+flowchart TD
+    A["사용자 웹 브라우저"] --> B["Play with Docker 웹 인터페이스"]
+
+    B --> C["원격 Docker 실행 환경"]
+
+    C --> D["Docker CLI"]
+
+    D --> E["Docker Engine"]
+
+    E --> F["Docker Container"]
+
+    F --> G["Nginx 웹 서버"]
+```
+
+사용자가 브라우저에서 다음 명령어를 실행한다고 가정하자.
+
+```bash
+docker run nginx
+```
+
+이 명령어는 사용자의 PC에 설치된 Docker Engine에서 실행되는 것이 아니다.
+
+PWD가 제공하는 원격 실행 환경의 Docker Engine에서 처리된다.
+
+따라서 실제 컨테이너도 원격 실행 환경에 생성된다.
+
+이 구조를 이해해야 이후 포트 매핑과 외부 접속 과정을 올바르게 이해할 수 있다.
+
+---
+
+### Play with Docker에 접속하는 방법
+
+기존 PWD 환경은 Docker 웹사이트를 통해 접근할 수 있었다.
+
+접속 주소는 다음과 같았다.
+
+`https://www.docker.com/play-with-docker/`
+
+기존 웹사이트에서는 다음과 같은 메뉴를 제공했다.
+
+```text
+Play with Docker
+├── Tutorials
+├── Lab Environment
+└── Community Training
+```
+
+여기서 Docker 실행 환경을 생성하기 위해 사용했던 메뉴는 `Lab Environment`이다.
+
+#### 1. Docker 계정 생성
+
+PWD를 사용하려면 Docker 계정이 필요했다.
+
+Docker Hub에서 사용하는 계정을 이용하여 로그인할 수 있었다.
+
+Docker Hub는 컨테이너 이미지를 검색하고 다운로드하거나 업로드할 수 있는 서비스이다.
+
+예를 들어 다음과 같은 이미지들이 Docker Hub에 등록되어 있다.
+
+```text
+nginx
+redis
+mysql
+postgres
+ubuntu
+alpine
+```
+
+PWD에서는 Docker 계정으로 로그인한 다음 임시 실행 환경을 생성할 수 있었다.
+
+#### 2. Lab Environment 선택
+
+Docker 웹사이트에서 `Lab Environment` 메뉴를 선택하면 PWD 실행 페이지로 이동했다.
+
+해당 화면에서 `Get Started`를 선택하는 방식이었다.
+
+#### 3. PWD 로그인
+
+`Get Started`를 선택하면 Docker 계정으로 로그인할 수 있었다.
+
+로그인이 완료되면 PWD를 실행하기 위한 `Start` 버튼을 확인할 수 있었다.
+
+#### 4. Start 선택
+
+`Start` 버튼을 선택하면 새로운 세션이 생성되었다.
+
+이 세션은 일정 시간 동안 사용할 수 있는 임시 환경이었다.
+
+#### 5. ADD NEW INSTANCE 선택
+
+세션을 시작하면 `ADD NEW INSTANCE` 버튼을 확인할 수 있었다.
+
+이 버튼을 선택하면 Docker Engine이 준비된 새로운 실행 인스턴스를 생성할 수 있었다.
+
+```text
+PWD Session
+    ↓
+ADD NEW INSTANCE
+    ↓
+Docker Host 생성
+    ↓
+웹 기반 Terminal 제공
+```
+
+인스턴스가 생성되면 웹 화면에 Terminal이 제공되었다.
+
+이 Terminal에서 Docker CLI를 직접 실행할 수 있었다.
+
+기존 PWD에서는 여러 인스턴스를 생성하여 Docker Swarm을 구성하는 것도 가능했다.
+
+이제 이러한 환경에서 어떤 명령어를 사용했는지 알아보자.
+
+---
+
+### Docker 이미지의 개념
+
+컨테이너를 실행하려면 먼저 Docker Image가 필요하다.
+
+Docker Image는 애플리케이션을 실행하기 위한 파일과 라이브러리, 설정 등을 포함하는 패키지이다.
+
+예를 들어 Nginx 이미지는 Nginx 웹 서버를 실행하기 위해 필요한 파일과 설정을 포함한다.
+
+Docker에서는 이미지를 기반으로 컨테이너를 생성한다.
+
+```mermaid
+flowchart TD
+    A["Docker Hub"] --> B["Docker Image"]
+
+    B --> C["docker run"]
+
+    C --> D["Docker Container"]
+
+    D --> E["Nginx Process"]
+```
+
+여기서 중요한 개념은 다음 두 가지이다.
+
+**Docker Image는 컨테이너를 생성하기 위한 패키지이다.**
+
+**Docker Container는 이미지를 기반으로 실행되는 인스턴스이다.**
+
+하나의 이미지로 여러 컨테이너를 생성할 수도 있다.
+
+```mermaid
+flowchart TD
+    A["nginx Image"] --> B["Nginx Container A"]
+    A --> C["Nginx Container B"]
+    A --> D["Nginx Container C"]
+```
+
+세 컨테이너는 동일한 이미지를 사용하지만 서로 독립적으로 실행될 수 있다.
+
+---
+
+### Docker 이미지 목록 확인하기
+
+새로운 Docker 실행 환경을 생성했다면 가장 먼저 로컬에 어떤 이미지가 저장되어 있는지 확인할 수 있다.
+
+다음 명령어를 실행한다.
+
+```bash
+docker images
+```
+
+또는 다음과 같이 사용할 수도 있다.
+
+```bash
+docker image ls
+```
+
+두 명령어 모두 로컬 Docker Image 목록을 확인하는 데 사용한다.
+
+새로운 환경이라면 다음과 같이 이미지가 존재하지 않을 수 있다.
+
+```text
+REPOSITORY   TAG       IMAGE ID   CREATED   SIZE
+```
+
+이 출력은 현재 Docker Engine이 관리하는 로컬 이미지 목록이 비어 있다는 의미이다.
+
+하지만 Docker가 설치되지 않았다는 뜻은 아니다.
+
+Docker Engine은 정상적으로 실행 중이지만 아직 이미지를 다운로드하지 않은 상태일 수 있다.
+
+이제 Nginx 이미지를 다운로드해 보자.
+
+---
+
+### Docker 이미지 다운로드: docker pull
+
+Docker Hub와 같은 Container Registry에서 이미지를 다운로드할 때는 `docker pull` 명령어를 사용한다.
+
+기본 문법은 다음과 같다.
+
+```bash
+docker pull <IMAGE_NAME>:<TAG>
+```
+
+`IMAGE_NAME`은 다운로드할 이미지의 이름이다.
+
+`TAG`는 이미지의 특정 버전이나 변형을 식별하기 위해 사용하는 값이다.
+
+예를 들어 다음과 같다.
+
+```text
+nginx:1.23.1-alpine
+```
+
+이 이미지 이름은 다음과 같이 구분할 수 있다.
+
+| 구성 | 의미 |
+|---|---|
+| `nginx` | 이미지 Repository 이름 |
+| `1.23.1-alpine` | 이미지 Tag |
+| `1.23.1` | Nginx 버전 정보 |
+| `alpine` | Alpine Linux 기반 이미지 변형 |
+
+여기서 Tag를 반드시 소프트웨어 버전이라고 생각해서는 안 된다.
+
+Tag는 `latest`, `stable`, `alpine`처럼 버전 이외의 의미를 가질 수도 있다.
+
+또한 동일한 Tag가 시간이 지나면서 다른 이미지 Digest를 가리킬 수도 있다.
+
+따라서 이미지의 정확한 내용을 식별해야 한다면 Digest를 활용할 수 있다.
+
+#### Nginx 이미지 다운로드
+
+기존 PWD에서는 다음 이미지를 사용했다.
+
+```bash
+docker pull nginx:1.23.1-alpine
+```
+
+이 명령어는 Docker Hub에서 해당 Nginx 이미지를 다운로드한다.
+
+다운로드 과정에서는 다음과 유사한 출력이 나타날 수 있다.
+
+```text
+Pulling from library/nginx
+
+...
+Pull complete
+...
+Status: Downloaded newer image
+```
+
+실제 출력에는 여러 Layer의 다운로드 상태가 포함된다.
+
+이미지의 구성과 Docker 버전에 따라 출력 형식은 달라질 수 있다.
+
+여기서 중요한 점은 Docker가 이미지를 하나의 단일 파일로만 관리하는 것이 아니라 여러 Layer로 구성할 수 있다는 것이다.
+
+이러한 Layer 구조는 이미지 재사용과 저장 공간 관리에 도움이 된다.
+
+다만 `nginx:1.23.1-alpine`은 오래된 Nginx 버전이다.
+
+새로운 환경에서 테스트할 때는 유지보수 중인 이미지를 사용하는 것이 적절하다.
+
+예를 들어 다음과 같이 실행할 수 있다.
+
+```bash
+docker pull nginx:stable-alpine
+```
+
+이후 설명에서는 기존 실습의 명령어를 먼저 살펴보고, 현재 재현 가능한 명령어도 함께 구분한다.
+
+---
+
+### 다운로드한 이미지 확인하기
+
+이미지를 다운로드한 다음 다시 다음 명령어를 실행한다.
+
+```bash
+docker images
+```
+
+출력 예시:
+
+```text
+REPOSITORY   TAG             IMAGE ID       CREATED      SIZE
+nginx        1.23.1-alpine   abc123def456   ...          ...
+```
+
+기존 환경에서는 이미지 크기가 약 23.5MB 수준으로 표시되었다.
+
+다만 이 값은 이미지의 플랫폼과 빌드 버전, Docker의 이미지 크기 표시 방식에 따라 달라질 수 있다.
+
+따라서 모든 환경에서 동일한 크기가 출력된다고 가정해서는 안 된다.
+
+#### Alpine 기반 이미지가 작은 이유
+
+Alpine Linux는 비교적 작은 크기의 Linux 배포판이다.
+
+컨테이너 이미지의 Base Image로 자주 사용된다.
+
+일반적인 Ubuntu 기반 이미지보다 적은 패키지를 포함할 수 있으므로 이미지 크기를 줄이는 데 유리하다.
+
+하지만 이미지 크기가 작다는 사실만으로 모든 애플리케이션에 적합하다고 판단해서는 안 된다.
+
+Alpine Linux는 일반적인 glibc 기반 배포판과 달리 musl libc를 사용한다.
+
+따라서 일부 Native Library나 바이너리와 호환성 문제가 발생할 수 있다.
+
+특히 Java 애플리케이션을 컨테이너화할 때는 Runtime과 Native Library의 호환성을 함께 확인해야 한다.
+
+---
+
+### Docker 컨테이너 실행: docker run
+
+이제 다운로드한 Nginx 이미지를 컨테이너로 실행해보자.
+
+Docker에서 이미지를 기반으로 새로운 컨테이너를 생성하고 실행할 때는 `docker run`을 사용한다.
+
+기본 문법은 다음과 같다.
+
+```bash
+docker run [OPTIONS] IMAGE [COMMAND] [ARG...]
+```
+
+`OPTIONS`에는 컨테이너 이름과 포트 매핑, 실행 방식 등을 지정할 수 있다.
+
+`IMAGE`에는 실행할 이미지 이름을 입력한다.
+
+필요하다면 이미지의 기본 실행 명령을 대체할 명령어도 지정할 수 있다.
+
+#### Nginx 컨테이너 실행
+
+기존 환경에서는 다음과 같은 명령어를 사용했다.
+
+```bash
+docker run -d \
+  -p 8001:80 \
+  --name webserver1 \
+  nginx:1.23.1-alpine
+```
+
+각 옵션의 의미를 살펴보자.
+
+| 옵션 | 의미 |
+|---|---|
+| `docker run` | 새로운 컨테이너 생성 및 실행 |
+| `-d` | Detached Mode로 백그라운드 실행 |
+| `-p 8001:80` | 호스트의 8001번 포트를 컨테이너의 80번 포트에 연결 |
+| `--name webserver1` | 컨테이너 이름 지정 |
+| `nginx:1.23.1-alpine` | 사용할 이미지 |
+
+이 명령어가 정상적으로 실행되면 Docker는 컨테이너 ID를 출력한다.
+
+출력 예시:
+
+```text
+b6f4d8a91c2e...
+```
+
+이 값은 생성된 컨테이너를 식별하기 위한 ID이다.
+
+컨테이너 ID는 환경마다 다르게 생성된다.
+
+여기서 `-d` 옵션은 컨테이너를 백그라운드에서 실행한다는 의미이다.
+
+따라서 Nginx가 실행되는 동안에도 Terminal에서 다른 명령어를 사용할 수 있다.
+
+---
+
+### Docker의 Detached Mode란?
+
+컨테이너를 실행할 때 `-d` 옵션을 사용하지 않으면 기본적으로 컨테이너의 표준 출력이 현재 Terminal에 연결된다.
+
+예를 들어 다음 명령어를 실행해보자.
+
+```bash
+docker run nginx:stable-alpine
+```
+
+이 명령어는 Nginx 컨테이너를 실행하고 해당 프로세스의 출력과 Terminal을 연결한다.
+
+Nginx가 계속 실행되는 동안 Terminal은 해당 실행과 연결되어 있을 수 있다.
+
+반면 다음과 같이 `-d` 옵션을 사용하면,
+
+```bash
+docker run -d nginx:stable-alpine
+```
+
+컨테이너가 백그라운드에서 실행된다.
+
+따라서 Terminal을 계속 사용할 수 있다.
+
+두 방식의 차이를 정리하면 다음과 같다.
+
+| 구분 | Foreground | Detached |
+|---|---|---|
+| 실행 방식 | Terminal에 연결 | 백그라운드 실행 |
+| 옵션 | 기본 실행 방식 | `-d` |
+| 로그 확인 | Terminal 출력 | `docker logs` |
+| 대표 용도 | 직접 실행 및 디버깅 | 서버 애플리케이션 실행 |
+
+여기서 Detached Mode는 애플리케이션이 반드시 Daemon 프로세스로 실행된다는 의미는 아니다.
+
+Docker 컨테이너의 메인 프로세스는 계속 실행되고, Docker CLI가 해당 프로세스의 입출력에 직접 연결되지 않는 것이다.
+
+이 차이는 컨테이너의 프로세스 생명주기를 이해할 때 중요하다.
+
+---
+
+### Docker Port Publishing의 개념
+
+앞서 Nginx 컨테이너를 실행할 때 다음 옵션을 사용했다.
+
+```bash
+-p 8001:80
+```
+
+이 옵션은 Docker의 Port Publishing 기능이다.
+
+컨테이너 내부에서 실행되는 서비스를 호스트의 네트워크 포트를 통해 접근할 수 있도록 연결한다.
+
+기본 문법은 다음과 같다.
+
+```bash
+-p <HOST_PORT>:<CONTAINER_PORT>
+```
+
+각 포트의 의미를 살펴보자.
+
+| 구분 | 포트 | 의미 |
+|---|---:|---|
+| Host Port | 8001 | Docker Host에서 요청을 받는 포트 |
+| Container Port | 80 | 컨테이너 내부의 Nginx가 사용하는 포트 |
+
+즉 사용자가 호스트의 8001번 포트로 요청을 보내면 해당 요청이 Nginx 컨테이너의 80번 포트로 전달될 수 있다.
+
+전체 구조는 다음과 같다.
+
+```mermaid
+flowchart LR
+    A["Web Browser"] -->|"HTTP :8001"| B["Docker Host"]
+
+    B -->|"Port Publishing"| C["Container :80"]
+
+    C --> D["Nginx Web Server"]
+
+    D -->|"HTTP Response"| A
+```
+
+이 구조에서 사용자는 컨테이너의 내부 IP 주소를 직접 알 필요가 없다.
+
+호스트의 IP 주소와 공개된 포트 번호를 이용해 서비스에 접근할 수 있다.
+
+---
+
+### 호스트 포트와 컨테이너 포트는 왜 다를까?
+
+호스트 포트와 컨테이너 포트가 반드시 같은 번호일 필요는 없다.
+
+예를 들어 Nginx는 일반적으로 컨테이너 내부에서 80번 포트를 사용한다.
+
+하지만 하나의 Docker Host에서 Nginx 컨테이너를 여러 개 실행한다고 가정하자.
+
+모든 컨테이너를 호스트의 80번 포트에 직접 연결할 수는 없다.
+
+동일한 호스트 IP와 프로토콜에 대해 같은 포트를 여러 컨테이너가 동시에 사용할 수 없기 때문이다.
+
+이때 서로 다른 Host Port를 사용하면 된다.
+
+예를 들어 다음과 같이 구성할 수 있다.
+
+```text
+Docker Host
+├── 8001 → Nginx Container A:80
+├── 8002 → Nginx Container B:80
+└── 8003 → Nginx Container C:80
+```
+
+각 Nginx 컨테이너는 내부적으로 동일한 80번 포트를 사용한다.
+
+하지만 외부에서는 서로 다른 Host Port로 접근한다.
+
+이를 실제 명령어로 표현하면 다음과 같다.
+
+```bash
+docker run -d \
+  --name nginx-a \
+  -p 8001:80 \
+  nginx:stable-alpine
+```
+
+```bash
+docker run -d \
+  --name nginx-b \
+  -p 8002:80 \
+  nginx:stable-alpine
+```
+
+```bash
+docker run -d \
+  --name nginx-c \
+  -p 8003:80 \
+  nginx:stable-alpine
+```
+
+이제 각각의 컨테이너는 다음 주소로 접근할 수 있다.
+
+```text
+http://localhost:8001
+http://localhost:8002
+http://localhost:8003
+```
+
+이처럼 Host Port와 Container Port를 구분하면 하나의 서버에서 여러 웹 서비스를 실행할 수 있다.
+
+---
+
+### Docker 컨테이너 실행 상태 확인: docker ps
+
+컨테이너를 실행한 다음에는 정상적으로 생성되었는지 확인해야 한다.
+
+Docker에서는 `docker ps` 명령어를 사용한다.
+
+```bash
+docker ps
+```
+
+출력 예시:
+
+```text
+CONTAINER ID   IMAGE                 STATUS       PORTS                 NAMES
+abc123def456   nginx:1.23.1-alpine   Up 17 sec    0.0.0.0:8001->80/tcp  webserver1
+```
+
+각 항목을 살펴보자.
+
+| 항목 | 의미 |
+|---|---|
+| `CONTAINER ID` | 컨테이너 식별자 |
+| `IMAGE` | 컨테이너 생성에 사용된 이미지 |
+| `COMMAND` | 컨테이너에서 실행하는 기본 명령 |
+| `CREATED` | 컨테이너 생성 시점 |
+| `STATUS` | 컨테이너 실행 상태 |
+| `PORTS` | 포트 노출 및 매핑 정보 |
+| `NAMES` | 컨테이너 이름 |
+
+여기서 가장 중요한 부분은 다음과 같다.
+
+```text
+0.0.0.0:8001->80/tcp
+```
+
+이 값은 Docker Host의 8001번 포트를 컨테이너의 80번 포트에 연결했다는 의미이다.
+
+`0.0.0.0`은 기본적인 IPv4 구성에서 모든 호스트 네트워크 인터페이스를 대상으로 바인딩했다는 의미이다.
+
+따라서 외부 접근을 제한하려면 Docker Port Publishing 설정과 호스트 네트워크, 방화벽 정책을 함께 고려해야 한다.
+
+Docker 공식 문서에서도 호스트 IP를 지정하지 않고 포트를 게시하면 기본적으로 모든 인터페이스에 바인딩할 수 있다고 설명한다.
+
+---
+
+### Nginx 웹 서버 접속 확인하기
+
+Nginx 컨테이너가 정상적으로 실행되었다면 웹 브라우저를 통해 접근할 수 있다.
+
+기존 PWD에서는 포트를 공개하면 해당 포트에 연결되는 웹 주소를 제공했다.
+
+예를 들어 8001번 포트를 사용했다면 PWD의 `OPEN PORT` 기능을 통해 접속 주소를 생성할 수 있었다.
+
+사용자가 해당 주소에 접근하면 다음과 같은 화면을 확인할 수 있었다.
+
+```text
+Welcome to nginx!
+```
+
+이 문구는 Nginx 기본 웹페이지에 표시되는 내용이다.
+
+즉 Docker 컨테이너 안에서 실행한 Nginx가 HTTP 요청을 처리하고 있다는 의미이다.
+
+#### 내부에서 확인하는 방법
+
+Docker Host에서 다음 명령어를 실행할 수 있다.
+
+```bash
+curl http://localhost:8001
+```
+
+정상적으로 실행되었다면 Nginx의 기본 HTML 문서가 출력된다.
+
+출력 예시:
+
+```html
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Welcome to nginx!</title>
+</head>
+<body>
+    <h1>Welcome to nginx!</h1>
+</body>
+</html>
+```
+
+실제 HTML 내용은 Nginx 이미지 버전에 따라 달라질 수 있다.
+
+여기서 `localhost:8001`은 Docker Host의 8001번 포트를 의미한다.
+
+컨테이너 내부에서는 Nginx가 80번 포트에서 실행되므로 요청 경로를 구분해야 한다.
+
+```text
+Docker Host → localhost:8001
+
+Nginx Container → localhost:80
+```
+
+동일한 Nginx 웹 서버에 접근하더라도 요청을 보내는 위치에 따라 사용해야 하는 주소와 포트가 달라질 수 있다.
+
+---
+
+### Docker Port Publishing의 내부 동작 원리
+
+Docker에서 다음 옵션을 사용했다고 가정하자.
+
+```bash
+-p 8001:80
+```
+
+이 설정은 단순히 두 포트 번호를 연결하는 문자열이 아니다.
+
+Docker Engine은 해당 설정을 바탕으로 호스트의 네트워크 구성을 관리한다.
+
+일반적인 Linux Bridge Network에서는 NAT 및 방화벽 규칙 등을 이용하여 포트 연결을 구현할 수 있다.
+
+#### NAT란?
+
+NAT는 Network Address Translation의 약자이다.
+
+네트워크 패킷의 IP 주소나 포트 정보를 변환하는 기술이다.
+
+Docker의 일반적인 Bridge Network 구성에서는 NAT를 이용해 호스트 포트로 들어온 요청을 컨테이너에 전달할 수 있다.
+
+예를 들어 다음과 같은 환경을 생각해보자.
+
+```text
+Docker Host IP: 192.168.0.10
+Host Port: 8001
+
+Container IP: 172.17.0.2
+Container Port: 80
+```
+
+사용자는 다음 주소로 요청한다.
+
+```text
+http://192.168.0.10:8001
+```
+
+Docker의 네트워크 구성에 따라 요청은 다음과 같이 전달될 수 있다.
+
+```mermaid
+sequenceDiagram
+    participant Client as Client
+    participant Host as Docker Host
+    participant Network as NAT / Port Publishing
+    participant Container as Nginx Container
+
+    Client->>Host: 192.168.0.10:8001
+
+    Host->>Network: TCP 요청 전달
+
+    Network->>Container: 172.17.0.2:80
+
+    Container-->>Network: HTTP Response
+
+    Network-->>Host: 응답 전달
+
+    Host-->>Client: HTTP Response
+```
+
+이 과정에서 중요한 부분은 Host Port와 Container Port가 서로 다르다는 사실이다.
+
+호스트의 8001번 포트로 들어온 요청이 컨테이너의 80번 포트로 전달된다.
+
+#### iptables의 역할
+
+Linux에서는 `iptables`를 이용하여 패킷 필터링과 NAT 규칙을 관리할 수 있다.
+
+Docker Engine은 Bridge Network와 Port Publishing을 구현하기 위해 방화벽 규칙을 생성하고 관리한다.
+
+기존 환경에서는 다음 명령어로 NAT 관련 규칙을 확인할 수 있었다.
+
+```bash
+sudo iptables -t nat -L -n -v
+```
+
+각 옵션의 의미는 다음과 같다.
+
+| 옵션 | 의미 |
+|---|---|
+| `-t nat` | NAT Table 선택 |
+| `-L` | 규칙 목록 출력 |
+| `-n` | IP와 Port를 숫자로 표시 |
+| `-v` | 상세 정보 표시 |
+
+Docker가 iptables 기반 방화벽을 사용하는 경우 Docker 관련 Chain에서 포트 매핑 규칙을 확인할 수 있다.
+
+다만 모든 Docker 환경에서 동일한 iptables 규칙이 존재하는 것은 아니다.
+
+현재 Docker Engine은 설정에 따라 nftables 기반 방화벽 기능도 사용할 수 있다.
+
+또한 네트워크 모드와 플랫폼에 따라 Port Publishing 구현 방식이 달라질 수 있다.
+
+따라서 Docker 포트 매핑을 이해할 때는 **Docker가 네트워크와 방화벽 규칙을 관리한다는 사실**이 핵심이며, 모든 환경에서 반드시 동일한 iptables 명령 결과가 나온다고 생각해서는 안 된다.
+
+---
+
+### Docker 컨테이너 중지하기: docker stop
+
+이제 실행 중인 Nginx 컨테이너를 중지해보자.
+
+Docker에서는 `docker stop` 명령어를 사용한다.
+
+```bash
+docker stop webserver1
+```
+
+정상적으로 실행되면 중지된 컨테이너 이름이 출력될 수 있다.
+
+```text
+webserver1
+```
+
+`docker stop`은 실행 중인 컨테이너에 종료 요청을 전달한다.
+
+일반적으로 컨테이너의 메인 프로세스에 종료 Signal을 전달하고, 지정된 시간 안에 종료되지 않으면 강제 종료할 수 있다.
+
+여기서 중요한 점은 `docker stop`이 컨테이너를 삭제하는 명령어가 아니라는 사실이다.
+
+**docker stop은 컨테이너의 실행을 중지한다.**
+
+**컨테이너 객체와 설정은 남아 있을 수 있다.**
+
+이 차이를 이해하면 컨테이너의 생명주기를 더 쉽게 파악할 수 있다.
+
+---
+
+### docker ps와 docker ps -a의 차이
+
+컨테이너를 중지한 다음 다음 명령어를 실행한다.
+
+```bash
+docker ps
+```
+
+중지된 컨테이너는 기본 목록에 나타나지 않는다.
+
+`docker ps`는 기본적으로 현재 실행 중인 컨테이너를 보여주기 때문이다.
+
+하지만 컨테이너가 삭제된 것은 아니다.
+
+중지된 컨테이너까지 확인하려면 다음 명령어를 사용한다.
+
+```bash
+docker ps -a
+```
+
+`-a`는 `--all`의 약자이다.
+
+모든 컨테이너를 조회한다는 의미이다.
+
+출력 예시:
+
+```text
+CONTAINER ID   IMAGE                 STATUS                     NAMES
+abc123def456   nginx:1.23.1-alpine   Exited (0) 10 seconds ago  webserver1
+```
+
+여기서 다음 부분을 살펴보자.
+
+```text
+Exited (0)
+```
+
+이는 컨테이너의 메인 프로세스가 종료 코드 0으로 종료되었다는 의미이다.
+
+일반적으로 종료 코드 0은 정상적인 프로그램 종료를 나타낸다.
+
+다만 종료 코드가 0이라는 사실만으로 Graceful Shutdown의 모든 과정이 성공했다고 보장할 수는 없다.
+
+Graceful Shutdown은 애플리케이션이 종료 요청을 받았을 때 진행 중인 작업을 적절하게 마무리하고 자원을 정리하는 과정을 의미한다.
+
+따라서 실제 애플리케이션이 정상적으로 종료되었는지는 종료 코드뿐 아니라 로그와 애플리케이션의 종료 처리 방식도 함께 확인해야 한다.
+
+#### docker ps와 docker ps -a 비교
+
+| 명령어 | 조회 대상 |
+|---|---|
+| `docker ps` | 실행 중인 컨테이너 |
+| `docker ps -a` | 실행 중이거나 종료된 모든 컨테이너 |
+| `docker container ls` | 실행 중인 컨테이너 |
+| `docker container ls -a` | 모든 컨테이너 |
+
+이처럼 Docker CLI는 동일한 기능을 여러 명령어 형태로 제공하기도 한다.
+
+---
+
+### 중지한 컨테이너 다시 실행하기: docker start
+
+중지한 컨테이너는 삭제되지 않았다면 다시 실행할 수 있다.
+
+다음 명령어를 사용한다.
+
+```bash
+docker start webserver1
+```
+
+정상적으로 실행되면 컨테이너 이름이 출력된다.
+
+```text
+webserver1
+```
+
+이제 다시 실행 중인 컨테이너 목록을 확인한다.
+
+```bash
+docker ps
+```
+
+출력 예시:
+
+```text
+CONTAINER ID   IMAGE                 STATUS      NAMES
+abc123def456   nginx:1.23.1-alpine   Up 3 sec    webserver1
+```
+
+여기서 중요한 차이를 이해해야 한다.
+
+`docker run`은 새로운 컨테이너를 생성하고 실행한다.
+
+반면 `docker start`는 기존에 생성되어 있던 컨테이너를 다시 실행한다.
+
+| 명령어 | 역할 |
+|---|---|
+| `docker run` | 새로운 컨테이너 생성 및 실행 |
+| `docker stop` | 실행 중인 컨테이너 중지 |
+| `docker start` | 중지된 컨테이너 재실행 |
+| `docker restart` | 컨테이너 재시작 |
+
+예를 들어 `docker stop` 이후 `docker start`를 실행한다면 기존 컨테이너의 설정을 사용하여 다시 실행할 수 있다.
+
+반면 `docker run`으로 새 컨테이너를 생성하면 새로운 컨테이너 ID와 쓰기 가능한 파일 시스템 계층이 생성될 수 있다.
+
+이러한 차이는 컨테이너에 저장된 데이터와 설정을 관리할 때 중요하다.
+
+---
+
+### Docker 컨테이너 삭제하기: docker rm
+
+컨테이너가 더 이상 필요하지 않다면 삭제할 수 있다.
+
+다음 명령어를 사용한다.
+
+```bash
+docker stop webserver1
+```
+
+컨테이너를 중지한 뒤 삭제한다.
+
+```bash
+docker rm webserver1
+```
+
+이 명령어는 `webserver1` 컨테이너를 삭제한다.
+
+컨테이너가 삭제되면 해당 컨테이너의 설정과 쓰기 가능한 파일 시스템 계층도 제거된다.
+
+하지만 이미지까지 자동으로 삭제되는 것은 아니다.
+
+#### 컨테이너와 이미지의 차이
+
+컨테이너를 삭제한 다음 다음 명령어를 실행해보자.
+
+```bash
+docker images
+```
+
+출력 예시:
+
+```text
+REPOSITORY   TAG
+nginx        1.23.1-alpine
+```
+
+이미지는 여전히 존재할 수 있다.
+
+따라서 동일한 이미지를 이용하여 새로운 컨테이너를 실행할 수 있다.
+
+```bash
+docker run -d \
+  --name webserver2 \
+  nginx:1.23.1-alpine
+```
+
+컨테이너와 이미지의 생명주기는 서로 다르다.
+
+```mermaid
+flowchart TD
+    A["Docker Image"] --> B["Container A"]
+    A --> C["Container B"]
+
+    B --> D["docker rm"]
+
+    D --> E["Container A 삭제"]
+
+    A --> F["Docker Image 유지"]
+
+    C --> G["Container B 실행 유지"]
+```
+
+이미지 자체를 삭제하려면 별도의 명령어를 사용해야 한다.
+
+```bash
+docker rmi nginx:1.23.1-alpine
+```
+
+다만 해당 이미지를 사용하는 컨테이너가 남아 있다면 삭제가 제한될 수 있다.
+
+#### docker rm과 docker rmi 비교
+
+| 명령어 | 삭제 대상 |
+|---|---|
+| `docker rm` | 컨테이너 |
+| `docker rmi` | 이미지 |
+| `docker container rm` | 컨테이너 |
+| `docker image rm` | 이미지 |
+
+따라서 컨테이너를 정리할 때는 무엇을 삭제하려는지 명확하게 구분해야 한다.
+
+---
+
+### Docker 컨테이너의 생명주기
+
+지금까지 실행한 명령어를 바탕으로 컨테이너의 생명주기를 정리해보자.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Created: docker create
+
+    Created --> Running: docker start
+
+    Running --> Exited: docker stop
+
+    Exited --> Running: docker start
+
+    Running --> Exited: Process Exit
+
+    Exited --> Removed: docker rm
+
+    Removed --> [*]
+```
+
+대표적인 상태는 다음과 같다.
+
+| 상태 | 설명 |
+|---|---|
+| Created | 컨테이너가 생성되었지만 실행되지 않은 상태 |
+| Running | 컨테이너의 메인 프로세스가 실행 중인 상태 |
+| Exited | 컨테이너의 메인 프로세스가 종료된 상태 |
+| Removed | 컨테이너가 삭제된 상태 |
+
+실제로 Docker에는 Paused, Restarting, Dead 등의 상태도 존재할 수 있다.
+
+하지만 기본적인 컨테이너 관리에서는 생성, 실행, 중지, 삭제의 흐름을 먼저 이해하는 것이 중요하다.
+
+여기서 핵심은 컨테이너를 독립적인 가상 머신이 아니라 **실행 상태를 가진 프로세스 환경**으로 이해하는 것이다.
+
+컨테이너는 반드시 운영체제를 다시 부팅해야만 실행되는 구조가 아니다.
+
+기존의 Linux Kernel을 이용하여 애플리케이션 프로세스를 실행한다.
+
+---
+
+### Docker 이미지를 미리 다운로드하지 않아도 실행할 수 있을까?
+
+앞에서는 Nginx 이미지를 다음과 같이 먼저 다운로드했다.
+
+```bash
+docker pull nginx:1.23.1-alpine
+```
+
+이후 `docker run`으로 컨테이너를 실행했다.
+
+하지만 이미지를 반드시 먼저 다운로드해야만 하는 것은 아니다.
+
+Docker는 `docker run`을 실행할 때 필요한 이미지가 로컬에 존재하는지 확인한다.
+
+로컬에 이미지가 없으면 기본 설정에서는 Registry에서 해당 이미지를 다운로드하려고 시도한다.
+
+즉 다음 명령어만으로도 이미지를 다운로드하고 컨테이너를 실행할 수 있다.
+
+```bash
+docker run -d \
+  --name nginx-auto \
+  nginx:stable-alpine
+```
+
+이 명령어는 다음과 같은 흐름으로 처리된다.
+
+```mermaid
+flowchart TD
+    A["docker run 실행"] --> B{"로컬 이미지 존재?"}
+
+    B -->|"Yes"| C["기존 이미지 사용"]
+
+    B -->|"No"| D["Registry에서 이미지 다운로드"]
+
+    D --> E["Image Layer 저장"]
+
+    C --> F["Container 생성"]
+    E --> F
+
+    F --> G["Container 실행"]
+```
+
+이 동작은 Docker의 기본 이미지 Pull 정책과 관련된다.
+
+현재 `docker run`에서는 다음과 같은 Pull 정책을 사용할 수 있다.
+
+| 옵션 | 동작 |
+|---|---|
+| `--pull=missing` | 로컬에 이미지가 없으면 다운로드 |
+| `--pull=always` | 실행 전에 이미지 다운로드 시도 |
+| `--pull=never` | 로컬 이미지만 사용 |
+
+기본적인 동작은 `missing` 정책이다.
+
+따라서 이미지가 로컬에 존재한다면 해당 이미지를 사용할 수 있다.
+
+반대로 로컬에 이미지가 없다면 Registry에서 다운로드를 시도한다.
+
+---
+
+### Docker 샘플 애플리케이션 실행하기
+
+Docker에서는 컨테이너 사용 방법을 이해하기 위한 샘플 애플리케이션도 제공해 왔다.
+
+대표적인 예제가 `docker/getting-started` 이미지이다.
+
+이 이미지는 Docker의 기본적인 사용 방법을 웹페이지 형태로 제공한다.
+
+기존 PWD에서는 다음과 같은 이미지를 사용했다.
+
+```text
+docker/getting-started:pwd
+```
+
+이미지 이름을 구분하면 다음과 같다.
+
+| 구성 | 의미 |
+|---|---|
+| `docker` | Docker Hub의 Namespace |
+| `getting-started` | 이미지 Repository |
+| `pwd` | 이미지 Tag |
+
+#### 샘플 컨테이너 실행
+
+기존 환경에서 사용한 명령어는 다음과 같은 형태이다.
+
+```bash
+docker run -d \
+  -p 80:80 \
+  --name pwd-container \
+  docker/getting-started:pwd
+```
+
+각 옵션의 의미는 다음과 같다.
+
+| 옵션 | 의미 |
+|---|---|
+| `-d` | 백그라운드 실행 |
+| `-p 80:80` | 호스트 80번 포트를 컨테이너 80번 포트에 연결 |
+| `--name pwd-container` | 컨테이너 이름 지정 |
+| `docker/getting-started:pwd` | 사용할 Docker 샘플 이미지 |
+
+이 명령어를 실행하면 로컬에 해당 이미지가 있는지 확인한다.
+
+이미지가 없다면 Docker Hub에서 다운로드하려고 시도한다.
+
+다운로드가 완료되면 컨테이너를 생성하고 실행한다.
+
+이때 Docker Hub에서 이미지가 제공되지 않거나 실행 환경과 호환되지 않으면 실행에 실패할 수 있다.
+
+`pwd` Tag는 기존 PWD 환경에서 사용하던 예제이므로 새로운 환경에서는 이미지의 지원 상태를 확인해야 한다.
+
+#### Docker 샘플 웹페이지 확인
+
+컨테이너가 실행되었다면 다음 명령어로 상태를 확인한다.
+
+```bash
+docker ps
+```
+
+출력 예시:
+
+```text
+CONTAINER ID   IMAGE                        PORTS               NAMES
+abc123         docker/getting-started:pwd   0.0.0.0:80->80/tcp  pwd-container
+```
+
+Docker Host에서 다음 주소로 접근할 수 있다.
+
+```text
+http://localhost
+```
+
+또는 다음 명령어로 확인할 수 있다.
+
+```bash
+curl http://localhost:80
+```
+
+정상적으로 실행되면 Docker 사용 방법을 설명하는 웹페이지의 HTML을 확인할 수 있다.
+
+단, 이 주소는 Docker Host에서 접속하는 경우의 예시이다.
+
+다른 컴퓨터에서 원격 Docker Host에 접속하려면 해당 호스트의 IP 주소와 네트워크 설정을 확인해야 한다.
+
+---
+
+### Docker의 Getting Started 샘플은 무엇을 보여줄까?
+
+Getting Started 샘플은 Docker의 기본적인 기능을 설명하기 위한 애플리케이션이다.
+
+대표적으로 다음 개념을 확인할 수 있다.
+
+- Docker Image
+- Docker Container
+- Detached Mode
+- Port Publishing
+- 이미지 다운로드
+- 컨테이너 실행
+- Docker CLI
+
+예를 들어 다음 명령어를 살펴보자.
+
+```bash
+docker run -d \
+  -p 80:80 \
+  docker/getting-started
+```
+
+이 명령어는 Docker Getting Started 이미지를 기반으로 웹 애플리케이션을 실행한다.
+
+호스트의 80번 포트와 컨테이너의 80번 포트를 연결한다.
+
+정상적으로 실행되었다면 브라우저에서 다음 주소에 접근할 수 있다.
+
+```text
+http://localhost
+```
+
+현재 Docker Hub에는 `docker/getting-started` 이미지가 등록되어 있지만, 해당 이미지는 오래전에 업데이트된 예제이다.
+
+따라서 Docker의 기본 구조를 이해하기 위한 참고 대상으로 활용하고, 실제 애플리케이션 배포에는 유지보수되는 최신 이미지를 선택하는 것이 좋다.
+
+---
+
+### Docker Port Publishing에서 -p와 -P의 차이
+
+Docker의 Port Publishing에서는 소문자 `-p`와 대문자 `-P`를 구분해야 한다.
+
+두 옵션은 서로 다른 의미를 가진다.
+
+#### -p 옵션
+
+`-p`는 호스트 포트와 컨테이너 포트를 명시적으로 연결한다.
+
+예를 들어 다음과 같다.
+
+```bash
+docker run -d \
+  -p 8001:80 \
+  nginx:stable-alpine
+```
+
+이 명령어는 호스트의 8001번 포트를 컨테이너의 80번 포트에 연결한다.
+
+#### -P 옵션
+
+반면 `-P`는 이미지에서 노출 대상으로 선언된 포트를 호스트의 사용 가능한 포트에 자동으로 게시한다.
+
+```bash
+docker run -d \
+  -P \
+  nginx:stable-alpine
+```
+
+이 경우 Docker가 호스트 포트를 자동으로 할당할 수 있다.
+
+예를 들어 다음과 같은 결과가 나타날 수 있다.
+
+```text
+0.0.0.0:32768->80/tcp
+```
+
+호스트 포트 번호는 환경에 따라 달라진다.
+
+#### 비교
+
+| 옵션 | 의미 | Host Port |
+|---|---|---|
+| `-p 8001:80` | 명시적인 포트 매핑 | 8001 |
+| `-P` | 선언된 포트를 자동 게시 | 자동 할당 |
+
+여기서 `-P`는 모든 컨테이너 내부 포트를 무조건 공개한다는 뜻이 아니다.
+
+Dockerfile의 `EXPOSE` 또는 실행 옵션으로 노출 대상으로 선언된 포트를 기준으로 동작한다.
+
+또한 `EXPOSE` 자체는 호스트 포트를 게시하지 않는다.
+
+이 차이를 이해하면 실제 서비스의 외부 접근 설정을 더 정확하게 구성할 수 있다.
+
+---
+
+### Play with Docker Swarm이란?
+
+PWD에서는 단일 Docker 컨테이너뿐 아니라 여러 Docker Host를 이용한 클러스터 구성도 테스트할 수 있었다.
+
+여기서 사용하는 대표적인 기술이 Docker Swarm이다.
+
+Docker Swarm은 여러 Docker Host를 하나의 클러스터로 구성하여 컨테이너 서비스를 배포하고 관리하는 기능이다.
+
+일반적인 Docker CLI에서는 하나의 Docker Host에 컨테이너를 생성한다.
+
+하지만 Docker Swarm에서는 여러 Node를 이용하여 서비스를 실행할 수 있다.
+
+```mermaid
+flowchart TD
+    A["Docker Swarm Cluster"] --> B["Manager Node"]
+
+    B --> C["Worker Node 1"]
+    B --> D["Worker Node 2"]
+
+    C --> E["Container A"]
+    C --> F["Container B"]
+
+    D --> G["Container C"]
+    D --> H["Container D"]
+```
+
+Manager Node는 클러스터의 상태를 관리하고 서비스 실행을 조정한다.
+
+Worker Node는 할당된 Task를 실행할 수 있다.
+
+이러한 구조를 통해 여러 서버에 컨테이너를 분산 배포할 수 있다.
+
+#### 기존 PWD에서 제공하던 Swarm 환경
+
+PWD에서는 여러 인스턴스를 생성하여 Swarm을 구성할 수 있었다.
+
+예를 들어 다음과 같이 두 개의 인스턴스를 생성한다고 가정하자.
+
+```text
+PWD Session
+├── Instance 1
+└── Instance 2
+```
+
+각 인스턴스에는 Docker 실행 환경이 제공되었다.
+
+따라서 Instance 1을 Manager Node로 사용하고 Instance 2를 Worker Node로 연결하는 구성을 테스트할 수 있었다.
+
+```mermaid
+flowchart TD
+    A["PWD Session"] --> B["Instance 1"]
+    A --> C["Instance 2"]
+
+    B --> D["Swarm Manager"]
+    C --> E["Swarm Worker"]
+
+    D --> F["Swarm Cluster"]
+    E --> F
+```
+
+이러한 환경에서는 여러 서버를 직접 구축하지 않고도 Docker Swarm의 기본 동작을 확인할 수 있었다.
+
+---
+
+### Docker Swarm의 주요 기능
+
+Docker Swarm은 여러 Docker Host를 관리하기 위한 기능을 제공한다.
+
+대표적으로 다음과 같다.
+
+| 기능 | 설명 |
+|---|---|
+| Cluster Management | 여러 Docker Host를 하나의 클러스터로 관리 |
+| Service Deployment | 서비스 단위로 컨테이너 실행 |
+| Replica Management | 원하는 컨테이너 수 유지 |
+| Scheduling | 실행할 Node 결정 |
+| Rolling Update | 서비스 버전의 점진적인 교체 |
+| Service Discovery | 서비스 이름 기반 접근 |
+| Overlay Network | 여러 Docker Host 사이의 컨테이너 네트워크 |
+| Desired State | 선언한 서비스 상태 유지 |
+
+예를 들어 Nginx 서비스를 Replica 3개로 실행한다고 가정하자.
+
+```bash
+docker service create \
+  --name nginx-service \
+  --replicas 3 \
+  nginx:stable-alpine
+```
+
+이 명령어는 Swarm에 Nginx 서비스의 Replica를 3개 유지하도록 요청한다.
+
+Docker Swarm은 해당 서비스를 클러스터의 Node에 배치한다.
+
+단, `docker service create`는 Docker Engine이 Swarm Mode에 참여하고 있어야 사용할 수 있다.
+
+또한 Replica가 3개라고 해서 반드시 서로 다른 세 개의 Node에 하나씩 배치된다는 의미는 아니다.
+
+실제 배치는 Node의 가용 상태와 Scheduling 조건에 따라 달라진다.
+
+---
+
+### Docker Swarm 클러스터 구성 흐름
+
+Docker Swarm을 구성하려면 먼저 Manager Node를 생성해야 한다.
+
+Docker Engine이 설치된 Linux Host에서 다음 명령어를 실행할 수 있다.
+
+```bash
+docker swarm init
+```
+
+여러 네트워크 인터페이스가 존재한다면 광고할 주소를 명시해야 할 수 있다.
+
+```bash
+docker swarm init \
+  --advertise-addr <MANAGER_IP>
+```
+
+이 명령어를 실행하면 해당 Docker Engine이 Swarm Manager로 초기화된다.
+
+이후 Worker Node를 추가하려면 Join Token을 확인한다.
+
+```bash
+docker swarm join-token worker
+```
+
+출력되는 Join 명령어는 다음과 같은 형태이다.
+
+```bash
+docker swarm join \
+  --token <WORKER_JOIN_TOKEN> \
+  <MANAGER_IP>:2377
+```
+
+다른 Docker Host에서 이 명령어를 실행하면 해당 Host가 Swarm에 참여할 수 있다.
+
+Join Token은 클러스터에 참여할 수 있는 권한과 관련되므로 외부에 공개하지 않아야 한다.
+
+클러스터에 참여한 Node 목록은 Manager에서 다음 명령어로 확인할 수 있다.
+
+```bash
+docker node ls
+```
+
+출력 예시:
+
+```text
+ID        HOSTNAME    STATUS   AVAILABILITY   MANAGER STATUS
+abc123    manager     Ready    Active         Leader
+def456    worker1     Ready    Active
+```
+
+실제 Node ID와 Hostname은 환경에 따라 달라진다.
+
+이렇게 여러 Docker Host를 연결하면 하나의 Swarm Cluster를 구성할 수 있다.
+
+다만 실제 클러스터 환경에서는 Node 간 통신을 위한 네트워크 포트와 방화벽 설정도 필요하다.
+
+특히 신뢰할 수 없는 네트워크에 Swarm 관리 포트를 무분별하게 공개해서는 안 된다.
+
+---
+
+### 현재 환경에서 동일한 실습을 재현하는 방법
+
+기존 PWD의 호스팅 서비스는 종료되었지만 Docker CLI와 컨테이너 실행 기능은 그대로 사용할 수 있다.
+
+따라서 현재는 Docker Desktop이나 Ubuntu Linux 환경에서 동일한 실습을 재현할 수 있다.
+
+#### Docker Desktop 환경
+
+macOS나 Windows에서는 Docker Desktop을 사용할 수 있다.
+
+Docker Desktop은 Docker Engine을 실행하기 위한 환경과 관리 도구를 제공한다.
+
+특히 macOS에서는 Linux 컨테이너 실행을 위해 내부적으로 Linux VM을 사용할 수 있다.
+
+개념적으로 다음과 같은 구조이다.
+
+```mermaid
+flowchart TD
+    A["Mac"] --> B["macOS"]
+
+    B --> C["Docker Desktop"]
+
+    C --> D["Linux VM"]
+
+    D --> E["Docker Engine"]
+
+    E --> F["Nginx Container"]
+```
+
+사용자는 macOS Terminal에서 Docker CLI를 실행할 수 있다.
+
+하지만 실제 Linux Container는 Docker Desktop이 관리하는 Linux 실행 환경에서 동작한다.
+
+#### Ubuntu Linux 환경
+
+Ubuntu에 Docker Engine을 직접 설치했다면 다음과 같은 구조가 된다.
+
+```mermaid
+flowchart TD
+    A["Physical Server 또는 VM"] --> B["Ubuntu Linux"]
+
+    B --> C["Linux Kernel"]
+
+    C --> D["Docker Engine"]
+
+    D --> E["Nginx Container"]
+```
+
+이 환경에서는 Docker Engine이 Ubuntu의 Linux Kernel을 사용하여 컨테이너를 실행한다.
+
+두 환경 모두 동일한 Docker CLI 명령어를 사용할 수 있다.
+
+---
+
+### 현재 Docker 환경에서 Nginx 실행하기
+
+기존 PWD에서 수행했던 작업을 현재 Docker 환경에서 다시 실행해보자.
+
+이번에는 유지보수되는 Nginx 이미지 계열을 사용한다.
+
+#### 1. Docker 실행 상태 확인
+
+먼저 다음 명령어를 실행한다.
+
+```bash
+docker version
+```
+
+정상적으로 연결되었다면 Docker Client와 Server의 버전 정보를 확인할 수 있다.
+
+Docker Engine이 실행되지 않는다면 Server 정보 조회 과정에서 오류가 발생할 수 있다.
+
+#### 2. Docker 이미지 목록 확인
+
+```bash
+docker images
+```
+
+현재 로컬에 저장된 이미지 목록을 확인한다.
+
+#### 3. Nginx 이미지 다운로드
+
+```bash
+docker pull nginx:stable-alpine
+```
+
+정상적으로 다운로드되면 해당 이미지를 사용할 수 있다.
+
+#### 4. Nginx 컨테이너 실행
+
+```bash
+docker run -d \
+  --name webserver1 \
+  -p 127.0.0.1:8001:80 \
+  nginx:stable-alpine
+```
+
+여기서는 기존 실습과 달리 다음과 같이 명시했다.
+
+```text
+127.0.0.1:8001:80
+```
+
+이 설정은 호스트의 Loopback Interface에 포트를 바인딩하기 위한 것이다.
+
+로컬 환경에서 간단하게 웹 서비스를 확인하는 목적이라면 모든 네트워크 인터페이스에 공개하는 것보다 적절하다.
+
+다만 VM 내부에 Docker를 설치했다면 호스트 PC에서의 접근 방식은 VM 네트워크 설정에 따라 달라질 수 있다.
+
+#### 5. 컨테이너 실행 상태 확인
+
+```bash
+docker ps
+```
+
+출력 예시:
+
+```text
+CONTAINER ID   IMAGE                 PORTS
+abc123def456   nginx:stable-alpine   127.0.0.1:8001->80/tcp
+```
+
+#### 6. 웹 서버 접속 확인
+
+```bash
+curl -I http://127.0.0.1:8001
+```
+
+정상적인 경우 다음과 유사한 결과를 확인할 수 있다.
+
+```text
+HTTP/1.1 200 OK
+Server: nginx
+Content-Type: text/html
+```
+
+이 결과는 Nginx가 HTTP 요청을 정상적으로 처리하고 있다는 의미이다.
+
+브라우저에서는 다음 주소에 접근한다.
+
+```text
+http://127.0.0.1:8001
+```
+
+정상적으로 접속된다면 Nginx 기본 화면이 표시된다.
+
+#### 7. 컨테이너 로그 확인
+
+```bash
+docker logs webserver1
+```
+
+이 명령어는 컨테이너의 표준 출력 및 오류 로그를 조회한다.
+
+Nginx에 요청을 보낸 기록 등이 표시될 수 있다.
+
+로그를 실시간으로 확인하려면 다음 명령어를 사용할 수 있다.
+
+```bash
+docker logs -f webserver1
+```
+
+`-f`는 로그를 계속 따라가며 출력하는 옵션이다.
+
+#### 8. 컨테이너 중지
+
+```bash
+docker stop webserver1
+```
+
+#### 9. 모든 컨테이너 조회
+
+```bash
+docker ps -a
+```
+
+#### 10. 컨테이너 삭제
+
+```bash
+docker rm webserver1
+```
+
+이 과정을 통해 기존 PWD에서 수행했던 주요 명령어를 로컬 Docker 환경에서도 동일하게 확인할 수 있다.
+
+---
+
+### UTM 환경에서 실습할 때 주의할 점
+
+Apple Silicon 기반 Mac에서 UTM을 이용하여 Ubuntu VM을 구성했다면 Docker Engine은 VM 내부에서 실행된다.
+
+따라서 macOS와 Ubuntu VM은 서로 다른 네트워크 환경을 가질 수 있다.
+
+예를 들어 다음 구조를 생각해보자.
+
+```mermaid
+flowchart TD
+    A["Mac Browser"] --> B["macOS Network"]
+
+    B --> C["UTM Virtual Network"]
+
+    C --> D["Ubuntu VM"]
+
+    D --> E["Docker Host Port 8001"]
+
+    E --> F["Nginx Container Port 80"]
+```
+
+Ubuntu VM 내부에서 다음 명령어를 실행했다고 가정하자.
+
+```bash
+docker run -d \
+  -p 8001:80 \
+  --name webserver1 \
+  nginx:stable-alpine
+```
+
+Ubuntu VM 내부에서는 다음 명령어로 접속을 확인할 수 있다.
+
+```bash
+curl http://localhost:8001
+```
+
+하지만 macOS 브라우저에서 다음 주소를 입력한다고 해서 항상 Ubuntu VM의 Nginx에 접근할 수 있는 것은 아니다.
+
+```text
+http://localhost:8001
+```
+
+macOS의 `localhost`와 Ubuntu VM의 `localhost`는 서로 다른 네트워크 환경을 가리키기 때문이다.
+
+따라서 macOS에서 접근하려면 UTM의 네트워크 설정을 확인해야 한다.
+
+대표적인 방식은 다음과 같다.
+
+| 네트워크 방식 | 특징 |
+|---|---|
+| Shared Network | NAT 기반 가상 네트워크 사용 |
+| Bridged Network | VM이 물리 네트워크에 직접 연결되는 방식 |
+| Port Forwarding | 호스트의 특정 포트를 VM으로 전달 |
+
+예를 들어 Bridged Network를 사용하고 네트워크에서 직접 연결을 허용한다면 Ubuntu VM의 IP 주소를 이용하여 접근할 수 있다.
+
+```text
+http://<UBUNTU_VM_IP>:8001
+```
+
+이때 Docker 컨테이너의 포트가 VM의 외부 인터페이스에서 접근 가능한 상태여야 한다.
+
+또한 Ubuntu의 방화벽과 VM 네트워크 설정을 함께 확인해야 한다.
+
+이러한 과정은 기존 PWD에서 `OPEN PORT` 기능이 처리해 주던 외부 접속 흐름을 이해하는 데도 도움이 된다.
+
+---
+
+### Docker 컨테이너 실행 과정에서 자주 발생하는 문제
+
+#### 1. 이미지가 존재하지 않는 경우
+
+`docker run`을 실행했는데 로컬에 이미지가 없을 수 있다.
+
+기본 설정에서는 Docker가 Registry에서 이미지를 다운로드하려고 시도한다.
+
+다만 이미지 이름이 잘못되었거나 Registry에서 제공되지 않는다면 오류가 발생할 수 있다.
+
+이때는 다음 명령어로 이미지 이름과 태그를 확인한다.
+
+```bash
+docker pull nginx:stable-alpine
+```
+
+#### 2. Host Port가 이미 사용 중인 경우
+
+이미 다른 애플리케이션이 8001번 포트를 사용하고 있다면 새로운 컨테이너의 포트 게시가 실패할 수 있다.
+
+Linux 환경에서는 다음 명령어로 포트 사용 상태를 확인할 수 있다.
+
+```bash
+sudo ss -lntp
+```
+
+또는 Docker 컨테이너 목록에서 포트 매핑을 확인할 수 있다.
+
+```bash
+docker ps
+```
+
+필요하다면 다른 Host Port를 사용한다.
+
+```bash
+docker run -d \
+  -p 8002:80 \
+  --name nginx-test \
+  nginx:stable-alpine
+```
+
+#### 3. 컨테이너는 실행되지만 웹페이지가 열리지 않는 경우
+
+다음 항목을 확인해야 한다.
+
+- 컨테이너가 실제로 실행 중인지
+- 애플리케이션이 올바른 Container Port에서 Listen하고 있는지
+- Host Port와 Container Port가 올바르게 연결되었는지
+- 호스트 방화벽에서 해당 포트를 허용하는지
+- VM의 네트워크가 외부 접근을 허용하는지
+
+먼저 다음 명령어로 컨테이너를 확인한다.
+
+```bash
+docker ps
+```
+
+그다음 포트 매핑을 확인한다.
+
+```bash
+docker port webserver1
+```
+
+출력 예시:
+
+```text
+80/tcp -> 127.0.0.1:8001
+```
+
+해당 결과는 컨테이너의 80번 포트가 호스트의 8001번 포트에 연결되어 있다는 의미이다.
+
+#### 4. docker ps에 컨테이너가 나타나지 않는 경우
+
+컨테이너가 종료되었을 수 있다.
+
+다음 명령어를 사용한다.
+
+```bash
+docker ps -a
+```
+
+종료된 컨테이너가 있다면 로그를 확인한다.
+
+```bash
+docker logs <CONTAINER_NAME>
+```
+
+필요한 경우 컨테이너를 다시 실행한다.
+
+```bash
+docker start <CONTAINER_NAME>
+```
+
+단, 애플리케이션 자체에 문제가 있어 종료되었다면 다시 시작해도 동일한 문제가 발생할 수 있다.
+
+따라서 종료 원인을 먼저 확인하는 것이 중요하다.
+
+#### 5. 컨테이너를 삭제했는데 이미지가 남아 있는 경우
+
+이는 정상적인 동작이다.
+
+컨테이너와 이미지는 서로 다른 Docker 객체이기 때문이다.
+
+```bash
+docker rm webserver1
+```
+
+이 명령어는 컨테이너를 삭제한다.
+
+이미지를 삭제하려면 별도의 명령어를 사용해야 한다.
+
+```bash
+docker image rm nginx:stable-alpine
+```
+
+---
+
+### 실무에서 활용할 수 있는 12가지 아이디어
+
+Play with Docker는 임시 Docker 환경이었지만 그 안에서 사용했던 명령어와 개념은 실제 운영 환경에서도 활용된다.
+
+특히 이미지, 컨테이너, 네트워크, 프로세스 생명주기를 이해하면 Docker를 이용한 서비스 운영에 도움이 된다.
+
+#### 1. 컨테이너 실행 환경을 일관되게 구성한다
+
+Docker 이미지를 이용하면 개발과 테스트 환경에서 동일한 애플리케이션 패키지를 사용할 수 있다.
+
+이러한 방식은 실행 환경 차이로 발생하는 문제를 줄이는 데 도움이 된다.
+
+#### 2. 컨테이너 생성과 이미지 다운로드를 구분한다
+
+`docker pull`은 이미지를 다운로드하는 명령어이다.
+
+반면 `docker run`은 이미지를 기반으로 컨테이너를 생성하고 실행한다.
+
+두 명령어의 책임을 구분하면 Docker의 이미지와 컨테이너 구조를 쉽게 이해할 수 있다.
+
+#### 3. 이미지 Tag를 명확하게 관리한다
+
+이미지 Tag를 사용하면 서로 다른 버전의 애플리케이션 이미지를 구분할 수 있다.
+
+다만 Tag는 변경될 수 있으므로 운영 환경에서는 필요에 따라 Digest를 이용하여 이미지 내용을 고정할 수 있다.
+
+#### 4. 애플리케이션별 Container Port를 명확하게 정의한다
+
+컨테이너 내부에서 사용하는 포트와 호스트에서 공개하는 포트는 서로 다를 수 있다.
+
+따라서 Dockerfile과 실행 설정에서 애플리케이션이 실제로 사용하는 포트를 명확하게 관리해야 한다.
+
+#### 5. 불필요한 포트 공개를 줄인다
+
+모든 컨테이너의 포트를 외부에 공개할 필요는 없다.
+
+예를 들어 Backend와 Database 사이의 내부 통신에 사용하는 포트를 외부에 직접 공개하면 보안 위험이 증가할 수 있다.
+
+따라서 외부에서 접근해야 하는 서비스만 필요한 범위에 공개하는 것이 좋다.
+
+#### 6. 컨테이너 로그를 활용하여 오류를 분석한다
+
+컨테이너가 정상적으로 시작되지 않는다면 `docker logs`를 이용하여 오류를 확인할 수 있다.
+
+실제 운영 환경에서는 이러한 로그를 중앙 로그 수집 시스템과 연결할 수도 있다.
+
+#### 7. 컨테이너의 종료 코드를 확인한다
+
+컨테이너가 종료되었다면 종료 코드와 로그를 확인해야 한다.
+
+종료 코드 0은 일반적으로 정상 종료를 의미하지만 애플리케이션의 모든 작업이 정상적으로 완료되었다는 보장은 아니다.
+
+#### 8. 컨테이너 재시작 정책을 활용한다
+
+운영 환경에서는 컨테이너가 예기치 않게 종료될 수 있다.
+
+이러한 경우 Docker의 Restart Policy를 이용하여 재시작 동작을 설정할 수 있다.
+
+다만 재시작 정책만으로 장애 원인을 해결할 수는 없으므로 로그와 모니터링을 함께 구성해야 한다.
+
+#### 9. 컨테이너와 데이터의 생명주기를 분리한다
+
+컨테이너는 삭제되거나 교체될 수 있다.
+
+따라서 지속적으로 유지해야 하는 데이터는 Docker Volume이나 외부 저장소에 저장하는 것이 적절하다.
+
+#### 10. Docker의 네트워크 구조를 이해한다
+
+Port Publishing은 컨테이너와 호스트 사이의 네트워크 연결을 구성하는 기능이다.
+
+이 구조를 이해하면 이후 Docker Bridge Network와 Overlay Network, Kubernetes Service 등의 개념도 쉽게 연결할 수 있다.
+
+#### 11. Docker Swarm과 단일 Docker Host의 차이를 이해한다
+
+단일 Docker Host에서는 하나의 서버에서 컨테이너를 실행한다.
+
+반면 Docker Swarm은 여러 Docker Host를 하나의 클러스터로 구성할 수 있다.
+
+이를 통해 서비스 배포와 Replica 관리, 장애 대응 등의 기능을 사용할 수 있다.
+
+#### 12. 로컬 테스트와 운영 환경을 구분한다
+
+로컬 테스트에서는 단순히 컨테이너가 실행되고 HTTP 응답이 반환되는지만 확인할 수 있다.
+
+하지만 운영 환경에서는 추가적인 고려 사항이 필요하다.
+
+예를 들어 다음과 같다.
+
+- 이미지 보안
+- CPU 및 Memory 제한
+- Health Check
+- 로그 수집
+- 모니터링
+- 네트워크 접근 제어
+- 데이터 지속성
+- 장애 복구
+- 배포 자동화
+
+따라서 Docker CLI를 이용하여 컨테이너를 실행하는 것은 서비스 운영의 시작 단계라고 이해해야 한다.
+
+---
+
+### Docker와 Kubernetes의 연결 관계
+
+Docker의 기본적인 사용 방법을 이해하면 Kubernetes를 이해하는 데도 도움이 된다.
+
+예를 들어 Docker에서는 다음 명령어로 컨테이너를 실행한다.
+
+```bash
+docker run -d nginx:stable-alpine
+```
+
+반면 Kubernetes에서는 Pod를 이용하여 컨테이너화된 애플리케이션을 실행할 수 있다.
+
+두 기술은 목적과 관리 방식이 다르지만 모두 컨테이너 이미지를 활용할 수 있다.
+
+```mermaid
+flowchart TD
+    A["Application Source"] --> B["Container Image"]
+
+    B --> C["Container Registry"]
+
+    C --> D["Docker Runtime Environment"]
+    C --> E["Kubernetes Cluster"]
+
+    D --> F["Docker Container"]
+
+    E --> G["Pod"]
+
+    G --> H["Application Container"]
+```
+
+Docker에서는 `docker run`을 이용하여 컨테이너를 실행한다.
+
+Kubernetes에서는 Pod와 Deployment 등의 리소스를 사용하여 애플리케이션의 실행 상태를 관리한다.
+
+또한 Docker의 Port Publishing과 Kubernetes의 Service는 모두 네트워크 연결에 관련된 개념이지만 구현 방식과 역할이 완전히 동일하지는 않다.
+
+Docker Port Publishing은 호스트와 컨테이너 사이의 포트 연결을 설정한다.
+
+Kubernetes Service는 Pod 집합에 대한 안정적인 네트워크 접근 지점을 제공한다.
+
+이러한 차이를 구분하면 Docker와 Kubernetes의 네트워크 구조를 더 정확하게 이해할 수 있다.
+
+---
+
+### 전체 명령어 정리
+
+이번에 사용한 Docker 명령어를 정리해보자.
+
+| 명령어 | 역할 |
+|---|---|
+| `docker version` | Docker Client 및 Server 버전 확인 |
+| `docker images` | 로컬 이미지 목록 조회 |
+| `docker image ls` | 로컬 이미지 목록 조회 |
+| `docker pull` | 이미지 다운로드 |
+| `docker run` | 컨테이너 생성 및 실행 |
+| `docker ps` | 실행 중인 컨테이너 조회 |
+| `docker ps -a` | 모든 컨테이너 조회 |
+| `docker stop` | 컨테이너 중지 |
+| `docker start` | 중지한 컨테이너 실행 |
+| `docker restart` | 컨테이너 재시작 |
+| `docker rm` | 컨테이너 삭제 |
+| `docker rmi` | 이미지 삭제 |
+| `docker logs` | 컨테이너 로그 조회 |
+| `docker port` | 컨테이너 포트 매핑 확인 |
+| `docker swarm init` | Swarm 초기화 |
+| `docker swarm join` | Swarm Cluster 참여 |
+| `docker node ls` | Swarm Node 목록 확인 |
+| `docker service create` | Swarm Service 생성 |
+
+Docker CLI의 명령어 구조를 이해할 때는 Linux 명령어와 유사한 부분이 있다는 점도 참고할 수 있다.
+
+예를 들어 Linux에서 `ps`는 프로세스 정보를 조회하는 명령어이다.
+
+Docker에서도 `docker ps`를 이용하여 컨테이너의 실행 상태를 확인한다.
+
+다만 Docker의 `ps`는 호스트의 모든 Linux 프로세스를 그대로 출력하는 것이 아니라 Docker Engine이 관리하는 컨테이너를 조회한다.
+
+이러한 차이를 이해하면 Docker CLI의 역할을 명확하게 파악할 수 있다.
+
+---
+
+### 정리
+
+Play with Docker(PWD)는 웹 브라우저에서 Docker를 사용할 수 있도록 제공되었던 온라인 실행 환경이다.
+
+사용자는 별도로 Docker Engine을 설치하지 않고도 임시 Docker 인스턴스를 생성하고 Docker CLI를 실행할 수 있었다.
+
+기존 PWD에서는 Docker 계정으로 로그인한 다음 `Start`와 `ADD NEW INSTANCE`를 이용하여 실행 환경을 생성했다.
+
+이후 Docker CLI를 사용하여 이미지를 다운로드하고 컨테이너를 실행할 수 있었다.
+
+대표적으로 다음 명령어를 사용했다.
+
+```bash
+docker pull nginx:1.23.1-alpine
+```
+
+이 명령어는 Docker Hub에서 Nginx 이미지를 다운로드한다.
+
+이후 다음 명령어를 이용하여 컨테이너를 실행했다.
+
+```bash
+docker run -d \
+  -p 8001:80 \
+  --name webserver1 \
+  nginx:1.23.1-alpine
+```
+
+여기서 `-d`는 컨테이너를 백그라운드에서 실행한다는 의미이다.
+
+`-p 8001:80`은 Docker Host의 8001번 포트와 컨테이너 내부의 80번 포트를 연결한다.
+
+`--name`은 컨테이너의 이름을 지정한다.
+
+컨테이너가 정상적으로 실행되었는지는 다음 명령어로 확인할 수 있다.
+
+```bash
+docker ps
+```
+
+이후 브라우저에서 해당 서비스에 접근하면 Nginx의 기본 웹페이지를 확인할 수 있다.
+
+컨테이너를 중지하려면 다음 명령어를 사용한다.
+
+```bash
+docker stop webserver1
+```
+
+중지된 컨테이너는 다음 명령어로 조회할 수 있다.
+
+```bash
+docker ps -a
+```
+
+컨테이너를 삭제하려면 다음 명령어를 사용한다.
+
+```bash
+docker rm webserver1
+```
+
+이러한 과정을 통해 Docker Image와 Container의 관계를 이해할 수 있다.
+
+Docker Image는 애플리케이션을 실행하기 위한 패키지이다.
+
+Docker Container는 이미지를 기반으로 실행되는 독립적인 인스턴스이다.
+
+컨테이너를 삭제하더라도 원본 이미지가 반드시 함께 삭제되는 것은 아니다.
+
+또한 Docker는 이미지가 로컬에 존재하지 않을 경우 Registry에서 자동으로 다운로드하여 컨테이너를 실행할 수도 있다.
+
+이러한 특징은 Docker를 이용한 애플리케이션 배포를 단순화한다.
+
+네트워크 측면에서는 Port Publishing을 이해하는 것이 중요하다.
+
+Docker는 Host Port와 Container Port를 연결하여 컨테이너 내부의 서비스를 외부에서 접근할 수 있도록 구성할 수 있다.
+
+일반적인 Linux Bridge Network에서는 NAT와 방화벽 규칙 등을 활용하여 이러한 기능을 구현한다.
+
+또한 Docker Swarm을 이용하면 여러 Docker Host를 하나의 클러스터로 구성할 수 있다.
+
+따라서 단일 컨테이너 실행뿐 아니라 여러 서버를 이용한 서비스 배포와 관리 기능까지 확장할 수 있다.
+
+현재 기존 Play with Docker의 호스팅 서비스는 종료되었지만 Docker CLI와 컨테이너 실행 방식은 동일한 원리로 사용할 수 있다.
+
+Docker Desktop이나 Ubuntu Linux 환경을 구성하면 이미지 다운로드부터 컨테이너 실행, 네트워크 연결, 컨테이너 관리까지 동일한 과정을 재현할 수 있다.
+
+**Play with Docker의 핵심은 웹 기반 실행 환경 자체보다 Docker Image를 다운로드하고, 컨테이너를 실행하며, 네트워크를 통해 서비스를 제공하는 전체 과정을 이해하는 데 있다.**
+
+이러한 기본적인 Docker CLI의 동작을 이해하면 이후 Docker Engine, Docker Image, Docker Network, Docker Volume, Docker Compose, Docker Swarm 등의 기술을 학습할 때도 개념을 쉽게 연결할 수 있다.
+
+#### 한 줄 요약
+
+> Play with Docker(PWD)는 Docker 설치 없이 웹 브라우저에서 컨테이너를 실행하고 테스트할 수 있도록 제공되었던 환경이다. `docker pull`로 이미지를 다운로드하고, `docker run`으로 컨테이너를 실행하며, `-p` 옵션으로 Host Port와 Container Port를 연결하여 웹 서비스를 제공할 수 있다. 또한 `docker ps`, `docker stop`, `docker start`, `docker rm` 등의 명령어로 컨테이너의 생명주기를 관리할 수 있다. 기존 PWD 서비스는 종료되었지만 Docker Desktop이나 Ubuntu 환경에서 동일한 Docker 기능을 사용할 수 있다.
