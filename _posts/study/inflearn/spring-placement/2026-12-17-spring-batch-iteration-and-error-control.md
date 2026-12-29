@@ -12391,3 +12391,5285 @@ Spring Batch 6.x의 새로운 Chunk 구현에서는 최초 실행 이후의 추�
 #### 한 줄 요약
 
 **Spring Batch의 Retry와 Skip은 각각 실패한 작업의 재실행과 오류 데이터의 제외를 담당하는 내결함성 기능으로, Retry를 모두 소진한 후 SkipPolicy가 허용하는 Item을 제외하여 작업을 계속할 수 있으며 Spring Batch 5.x의 Stateful Retry에서는 RetryContext·RetryState·RetryContextCache를 통한 재시도 상태 관리가 핵심입니다.**
+
+## Retry (3)
+
+
+### Spring Batch RetryTemplate을 직접 활용한 재시도와 RecoveryCallback 및 Stateful Retry 구현
+
+Spring Batch는 데이터 처리 중 발생하는 일시적인 오류를 복구하기 위해 Retry 기능을 제공합니다.
+
+일반적으로 Chunk 기반 Step에서는 다음과 같이 Retry를 설정합니다.
+
+```java
+.faultTolerant()
+.retry(RetryableItemException.class)
+.retryLimit(2)
+```
+
+이 설정은 특정 예외가 발생했을 때 정해진 횟수만큼 재시도하도록 구성합니다.
+
+하지만 재시도가 모두 실패하면 어떻게 될까요?
+
+Spring Batch는 설정된 SkipPolicy 등에 따라 후속 처리를 진행하거나, 예외를 전파하여 Step을 실패시킵니다.
+
+예를 들어 다음과 같은 데이터가 있다고 가정하겠습니다.
+
+```text
+item0
+item1
+item2
+item3
+item4
+```
+
+이 중 item1과 item2를 처리할 때 항상 예외가 발생하도록 구성했습니다.
+
+```java
+if ("item1".equals(item) || "item2".equals(item)) {
+
+    throw new RetryableItemException(
+            "Item 처리 실패: " + item
+    );
+}
+```
+
+이 상태에서 Retry를 활성화하면 동일한 Item을 다시 처리합니다.
+
+```text
+item1
+    │
+    ▼
+첫 번째 실행 → 실패
+    │
+    ▼
+두 번째 실행 → 실패
+    │
+    ▼
+Retry 횟수 소진
+```
+
+Retry만 설정되어 있고 별도의 복구 전략이 없다면 최종적으로 Step이 실패할 수 있습니다.
+
+물론 Skip을 함께 설정하면 실패한 Item을 제외하고 다음 Item으로 진행할 수 있습니다.
+
+```java
+.faultTolerant()
+.retry(RetryableItemException.class)
+.retryLimit(2)
+.skip(RetryableItemException.class)
+.skipLimit(2)
+```
+
+하지만 실제 비즈니스에서는 실패한 데이터를 무조건 Skip하는 것이 적절하지 않을 수 있습니다.
+
+예를 들어 다음과 같은 요구사항을 생각할 수 있습니다.
+
+- 외부 API 호출에 실패하면 기본 정보를 대신 저장한다.
+- 환율 조회에 실패하면 허용된 캐시 데이터를 사용한다.
+- 고객 등급 조회에 실패하면 검토가 필요한 상태로 저장한다.
+- 데이터 변환에 실패하면 원본 데이터와 오류 정보를 함께 보관한다.
+- 외부 연동에 실패하면 후속 재처리 대상으로 등록한다.
+
+이처럼 **재시도가 모두 실패했을 때 단순히 Skip하는 것이 아니라 직접 정의한 복구 로직을 실행해야 하는 경우**가 있습니다.
+
+이러한 상황에서 사용할 수 있는 기능이 `RetryTemplate`과 `RecoveryCallback`입니다.
+
+---
+
+### 개념
+
+#### RetryTemplate이란?
+
+`RetryTemplate`은 특정 작업을 재시도 정책에 따라 반복 실행하고, 재시도 결과에 따라 후속 처리를 수행할 수 있도록 하는 구현체입니다.
+
+Spring Retry의 RetryTemplate은 다음 인터페이스를 구현합니다.
+
+```java
+public class RetryTemplate implements RetryOperations {
+    // ...
+}
+```
+
+RetryOperations는 재시도 실행을 위한 추상화입니다.
+
+RetryTemplate은 실제로 RetryCallback을 실행하고, RetryPolicy를 확인하여 재시도 여부를 결정합니다.
+
+대표적인 사용 방법은 다음과 같습니다.
+
+```java
+retryTemplate.execute(
+        retryCallback,
+        recoveryCallback
+);
+```
+
+첫 번째 인자인 RetryCallback은 실제로 실행할 작업입니다.
+
+두 번째 인자인 RecoveryCallback은 재시도가 모두 실패했을 때 실행할 복구 작업입니다.
+
+전체 구조는 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["RetryTemplate.execute()"] --> B["RetryCallback"]
+
+    B --> C["비즈니스 로직 실행"]
+
+    C --> D{"정상 실행?"}
+
+    D -->|"예"| E["정상 결과 반환"]
+
+    D -->|"아니요"| F["RetryPolicy 확인"]
+
+    F --> G{"재시도 가능?"}
+
+    G -->|"예"| H["BackOffPolicy"]
+    H --> B
+
+    G -->|"아니요"| I["RecoveryCallback"]
+
+    I --> J["사용자 정의 복구 로직"]
+
+    J --> K["복구 결과 반환"]
+```
+
+여기서 중요한 점은 RetryTemplate이 단순히 동일한 작업을 여러 번 호출하는 기능만 제공하지 않는다는 것입니다.
+
+RetryTemplate은 다음 세 가지 책임을 분리할 수 있도록 합니다.
+
+| 구성 요소 | 역할 |
+|---|---|
+| RetryCallback | 재시도할 작업 |
+| RetryPolicy | 재시도 가능 여부와 최대 횟수 결정 |
+| RecoveryCallback | 재시도 소진 이후의 복구 작업 |
+
+추가적으로 BackOffPolicy를 이용하여 재시도 간격을 설정할 수도 있습니다.
+
+---
+
+### 왜 RetryTemplate을 직접 사용하는가?
+
+#### 1. 기본 Retry 설정만으로 표현하기 어려운 복구 로직을 구현하기 위해
+
+Spring Batch는 다음과 같은 Retry 설정을 제공합니다.
+
+```java
+.retry(RetryableItemException.class)
+.retryLimit(2)
+```
+
+이 설정은 실패한 작업을 재시도하기에는 충분합니다.
+
+하지만 모든 재시도가 실패했을 때 다음과 같은 처리를 직접 지정하고 싶다면 추가적인 구현이 필요합니다.
+
+```text
+외부 API 호출 실패
+    │
+    ▼
+재시도 2회
+    │
+    ▼
+계속 실패
+    │
+    ▼
+기본 데이터 생성
+    │
+    ▼
+복구 상태 기록
+    │
+    ▼
+다음 처리 진행
+```
+
+이 경우 RetryTemplate을 이용하여 복구 로직을 명시적으로 구현할 수 있습니다.
+
+#### 2. 실패한 Item을 반드시 제외할 필요는 없기 때문
+
+Skip을 사용하면 실패한 Item이 Writer에 전달되지 않습니다.
+
+반면 RecoveryCallback에서 적절한 대체 객체를 반환하면 해당 객체를 Writer로 전달할 수 있습니다.
+
+예를 들어 다음과 같습니다.
+
+**Skip을 사용한 경우**
+
+```text
+item1
+    │
+    ▼
+Retry 실패
+    │
+    ▼
+Skip
+    │
+    ▼
+ItemWriter 전달 제외
+```
+
+**RecoveryCallback을 사용한 경우**
+
+```text
+item1
+    │
+    ▼
+Retry 실패
+    │
+    ▼
+RecoveryCallback
+    │
+    ▼
+Customer(item1, RECOVERED)
+    │
+    ▼
+ItemWriter
+```
+
+두 방식은 비즈니스적으로 전혀 다른 결과를 만들 수 있습니다.
+
+따라서 Skip과 RecoveryCallback은 동일한 기능이 아닙니다.
+
+#### 3. 재시도 정책을 특정 비즈니스 로직에만 적용하기 위해
+
+Step 전체에 Fault Tolerance를 설정하는 대신 ItemProcessor 내부의 일부 작업에만 RetryTemplate을 적용할 수도 있습니다.
+
+예를 들어 다음과 같은 구조입니다.
+
+```text
+ItemProcessor
+    │
+    ├── 데이터 검증
+    │
+    ├── 외부 API 호출
+    │       │
+    │       └── RetryTemplate
+    │
+    └── 최종 DTO 생성
+```
+
+외부 API 호출에만 재시도 정책을 적용하면 데이터 검증이나 DTO 생성까지 불필요하게 반복하지 않도록 구성할 수 있습니다.
+
+다만 재시도 대상 작업의 부작용과 트랜잭션 경계를 함께 고려해야 합니다.
+
+---
+
+### 주요 특징
+
+#### RetryTemplate.execute()의 주요 오버로드
+
+기존 Spring Retry는 여러 형태의 execute() 메서드를 제공합니다.
+
+대표적으로 다음 네 가지가 있습니다.
+
+```java
+execute(RetryCallback<T, E> retryCallback);
+```
+
+```java
+execute(
+        RetryCallback<T, E> retryCallback,
+        RecoveryCallback<T> recoveryCallback
+);
+```
+
+```java
+execute(
+        RetryCallback<T, E> retryCallback,
+        RetryState retryState
+);
+```
+
+```java
+execute(
+        RetryCallback<T, E> retryCallback,
+        RecoveryCallback<T> recoveryCallback,
+        RetryState retryState
+);
+```
+
+각 메서드의 차이는 다음과 같습니다.
+
+| 메서드 | Retry | Recovery | Stateful Retry |
+|---|---|---|---|
+| execute(callback) | 지원 | 미설정 | 아니요 |
+| execute(callback, recovery) | 지원 | 지원 | 아니요 |
+| execute(callback, state) | 지원 | 미설정 | 지원 |
+| execute(callback, recovery, state) | 지원 | 지원 | 지원 |
+
+여기서 중요한 차이는 `RetryState`의 유무입니다.
+
+RetryState를 전달하지 않으면 일반적으로 Stateless Retry로 실행됩니다.
+
+RetryState를 전달하면 같은 논리적 작업을 식별하여 재시도 상태를 여러 실행 사이에서 유지하는 Stateful Retry를 구성할 수 있습니다.
+
+이 차이는 예외 발생 시 RetryTemplate이 어떻게 동작하는지에 직접적인 영향을 줍니다.
+
+---
+
+### RetryCallback
+
+RetryCallback은 실제 재시도할 비즈니스 로직을 구현하는 인터페이스입니다.
+
+핵심 메서드는 다음과 같습니다.
+
+```java
+T doWithRetry(RetryContext context) throws E;
+```
+
+예를 들어 외부 API를 호출하는 경우 다음과 같이 구현할 수 있습니다.
+
+```java
+RetryCallback<Customer, RuntimeException> retryCallback =
+        context -> {
+
+            return customerClient.getCustomer(customerId);
+        };
+```
+
+이 코드에서 customerClient.getCustomer()가 예외를 발생시키면 RetryTemplate은 RetryPolicy를 확인합니다.
+
+재시도 가능하다면 동일한 RetryCallback을 다시 호출합니다.
+
+반면 정상적인 결과를 반환하면 추가적인 재시도를 수행하지 않습니다.
+
+#### RetryContext
+
+RetryCallback에는 RetryContext가 전달됩니다.
+
+```java
+context -> {
+    // ...
+}
+```
+
+RetryContext는 현재 재시도 실행의 상태를 관리합니다.
+
+대표적인 메서드는 다음과 같습니다.
+
+```java
+context.getRetryCount();
+```
+
+```java
+context.getLastThrowable();
+```
+
+각 메서드의 의미는 다음과 같습니다.
+
+| 메서드 | 설명 |
+|---|---|
+| getRetryCount() | 현재까지 기록된 실패 횟수 |
+| getLastThrowable() | 마지막으로 발생한 예외 |
+
+예를 들어 다음과 같이 로그를 출력할 수 있습니다.
+
+```java
+RetryCallback<Customer, RuntimeException> retryCallback =
+        context -> {
+
+            System.out.println(
+                    "현재 Retry Count: "
+                            + context.getRetryCount()
+            );
+
+            return customerService.process();
+        };
+```
+
+일반적인 Stateless Retry에서 최초 실행 시 Retry Count는 0입니다.
+
+첫 번째 실행이 실패하고 다시 호출되면 Retry Count는 1이 됩니다.
+
+```text
+최초 실행
+
+retryCount = 0
+```
+
+```text
+첫 번째 실패 이후 재시도
+
+retryCount = 1
+```
+
+따라서 Retry Count와 전체 메서드 호출 횟수를 혼동해서는 안 됩니다.
+
+---
+
+### RecoveryCallback
+
+`RecoveryCallback`은 재시도가 모두 실패했을 때 실행하는 복구 로직입니다.
+
+핵심 메서드는 다음과 같습니다.
+
+```java
+T recover(RetryContext context);
+```
+
+예를 들어 다음과 같이 구현할 수 있습니다.
+
+```java
+RecoveryCallback<Customer> recoveryCallback =
+        context -> {
+
+            return new Customer(
+                    "item1",
+                    "RECOVERED"
+            );
+        };
+```
+
+이 코드에서는 재시도가 모두 실패하면 새로운 Customer 객체를 생성하여 반환합니다.
+
+중요한 점은 **RecoveryCallback이 반환하는 객체의 타입이 RetryCallback의 정상 반환 타입과 호환되어야 한다는 것**입니다.
+
+예를 들어 다음과 같이 선언했다면 다음 두 콜백 모두 Customer 객체를 반환해야 합니다.
+
+```java
+RetryCallback<Customer, RuntimeException>
+```
+
+```java
+RecoveryCallback<Customer>
+```
+
+이렇게 하면 RetryTemplate의 최종 반환 타입을 Customer로 유지할 수 있습니다.
+
+#### RecoveryCallback이 호출되는 조건
+
+RecoveryCallback은 기본적으로 다음과 같은 상황에서 호출됩니다.
+
+1. RetryCallback이 예외를 발생시킵니다.
+2. RetryPolicy가 재시도 여부를 판단합니다.
+3. 추가적인 재시도가 불가능한 상태가 됩니다.
+4. RecoveryCallback이 제공되어 있다면 해당 복구 로직을 실행합니다.
+
+다만 Stateful Retry에서는 예외를 즉시 호출자에게 전파하고, 이후 동일한 작업이 다시 제출되었을 때 복구 단계로 진입할 수 있습니다.
+
+따라서 **RecoveryCallback을 설정했다고 해서 Stateful Retry에서 첫 번째 실패 직후 바로 복구 로직이 실행되는 것은 아닙니다.**
+
+---
+
+### RetryTemplate과 Spring Batch 내부 Retry의 관계
+
+이번 내용에서 반드시 이해해야 하는 부분입니다.
+
+Spring Batch 5.x에서 `faultTolerant()`를 사용하면 내부적으로 Spring Retry 기반의 재시도 처리가 구성됩니다.
+
+그런데 개발자가 ItemProcessor 내부에서 별도의 RetryTemplate을 생성할 수도 있습니다.
+
+이 경우 다음과 같은 중첩 구조가 만들어집니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Step"] --> B["FaultTolerantChunkProcessor"]
+
+    B --> C["Spring Batch 내부 RetryTemplate"]
+
+    C --> D["ItemProcessor.process()"]
+
+    D --> E["사용자 정의 RetryTemplate"]
+
+    E --> F["RetryCallback"]
+
+    F --> G{"실행 성공?"}
+
+    G -->|"예"| H["정상 결과 반환"]
+
+    G -->|"아니요"| I["사용자 정의 RetryPolicy"]
+
+    I --> J{"추가 재시도 가능?"}
+
+    J -->|"예"| F
+
+    J -->|"아니요"| K["사용자 정의 RecoveryCallback"]
+
+    K --> L["대체 결과 반환"]
+
+    L --> M["ItemProcessor 정상 반환"]
+```
+
+여기서 두 개의 RetryTemplate은 서로 다른 책임을 가집니다.
+
+**첫 번째는 Spring Batch가 내부적으로 사용하는 RetryTemplate입니다.**
+
+이 RetryTemplate은 Step의 Fault Tolerance 설정과 연계됩니다.
+
+**두 번째는 개발자가 직접 생성한 RetryTemplate입니다.**
+
+이 RetryTemplate은 ItemProcessor 내부에서 사용자 정의 재시도와 복구 로직을 실행합니다.
+
+따라서 두 RetryTemplate을 동일한 객체로 이해해서는 안 됩니다.
+
+또한 두 RetryTemplate의 RetryPolicy와 RetryContext도 별도로 관리됩니다.
+
+#### 왜 사용자 정의 RecoveryCallback이 성공하면 Step이 계속 진행될까?
+
+다음과 같은 상황을 생각해 보겠습니다.
+
+```java
+return retryTemplate.execute(
+        retryCallback,
+        recoveryCallback
+);
+```
+
+RetryCallback은 예외를 발생시킵니다.
+
+하지만 모든 재시도가 실패한 후 RecoveryCallback이 정상적인 Customer 객체를 반환합니다.
+
+```java
+return new Customer(
+        item,
+        "RECOVERED"
+);
+```
+
+그러면 ItemProcessor의 최종 반환값은 Customer입니다.
+
+즉, ItemProcessor 외부로 예외가 전파되지 않습니다.
+
+Spring Batch 입장에서는 ItemProcessor가 정상적으로 결과를 반환한 것입니다.
+
+따라서 해당 Customer를 Writer에 전달할 수 있습니다.
+
+이때 Step의 Skip Count는 증가하지 않습니다.
+
+왜냐하면 해당 Item이 Skip된 것이 아니라 **대체 결과를 반환하여 정상적인 Processor 결과로 처리되었기 때문**입니다.
+
+단, 비즈니스 작업 자체가 성공한 것은 아닐 수 있습니다. 따라서 대체 결과에는 복구 상태를 명확하게 표현하는 것이 안전합니다.
+
+---
+
+### 예제
+
+이번에는 실제 Spring Batch Job에서 RetryTemplate을 직접 사용하겠습니다.
+
+예제는 Spring Boot 3.5.x와 Spring Batch 5.x, Spring Retry 2.x를 기준으로 작성하겠습니다.
+
+Spring Batch 6.x에서는 새로운 Retry 구현을 사용하므로 뒤에서 별도로 비교하겠습니다.
+
+#### 구현 요구사항
+
+이번 예제에서는 다음과 같이 구성합니다.
+
+1. ItemReader가 item0부터 item9까지 문자열 10건을 반환합니다.
+2. ItemProcessor의 입력 타입은 String입니다.
+3. ItemProcessor의 출력 타입은 Customer입니다.
+4. item1과 item2를 처리할 때 항상 예외를 발생시킵니다.
+5. 사용자 정의 RetryTemplate을 사용합니다.
+6. SimpleRetryPolicy로 최대 실행 횟수를 2회로 설정합니다.
+7. 모든 재시도가 실패하면 RecoveryCallback을 실행합니다.
+8. RecoveryCallback은 RECOVERED 상태의 Customer를 반환합니다.
+9. ItemWriter는 최종 Customer 객체를 출력합니다.
+10. Skip을 설정하지 않고도 Step이 정상 완료되는지 확인합니다.
+
+전체 구조는 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["ItemReader"] --> B["String: item0 ~ item9"]
+
+    B --> C["ItemProcessor"]
+
+    C --> D["RetryTemplate.execute()"]
+
+    D --> E["RetryCallback"]
+
+    E --> F{"item1 또는 item2?"}
+
+    F -->|"아니요"| G["Customer NORMAL 반환"]
+
+    F -->|"예"| H["RetryableItemException"]
+
+    H --> I["SimpleRetryPolicy"]
+
+    I --> J{"Retry 가능?"}
+
+    J -->|"예"| E
+
+    J -->|"아니요"| K["RecoveryCallback"]
+
+    K --> L["Customer RECOVERED 반환"]
+
+    G --> M["ItemWriter"]
+    L --> M
+```
+
+---
+
+#### 1. 프로젝트 구조
+
+프로젝트는 다음과 같이 구성하겠습니다.
+
+```text
+src
+ └── main
+     ├── java
+     │   └── com/example/batch
+     │       ├── BatchApplication.java
+     │       ├── config
+     │       │   └── RetryTemplateBatchConfig.java
+     │       ├── domain
+     │       │   └── Customer.java
+     │       └── exception
+     │           └── RetryableItemException.java
+     │
+     └── resources
+         └── application.yml
+```
+
+---
+
+#### 2. Gradle 설정
+
+`build.gradle`
+
+```gradle
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '3.5.0'
+    id 'io.spring.dependency-management' version '1.1.7'
+}
+
+group = 'com.example'
+version = '0.0.1-SNAPSHOT'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-batch'
+
+    implementation 'org.springframework.retry:spring-retry'
+
+    runtimeOnly 'com.h2database:h2'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation 'org.springframework.batch:spring-batch-test'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+```
+
+여기서 중요한 의존성은 Spring Retry입니다.
+
+```gradle
+implementation 'org.springframework.retry:spring-retry'
+```
+
+이번 예제에서는 기존 Spring Retry의 RetryTemplate, RetryCallback, RecoveryCallback, SimpleRetryPolicy 및 FixedBackOffPolicy를 직접 사용합니다.
+
+Spring Boot의 의존성 관리 기능을 통해 호환되는 Spring Retry 버전을 적용하도록 구성했습니다.
+
+---
+
+#### 3. Customer 클래스 생성
+
+ItemProcessor에서 최종적으로 반환할 Customer 클래스를 생성하겠습니다.
+
+이번에는 Java Record를 사용하겠습니다.
+
+`Customer.java`
+
+```java
+package com.example.batch.domain;
+
+public record Customer(
+        String item,
+        String status
+) {
+}
+```
+
+Customer는 두 개의 필드를 가집니다.
+
+| 필드 | 설명 |
+|---|---|
+| item | 원본 데이터 |
+| status | 처리 상태 |
+
+정상적으로 처리한 데이터는 다음과 같이 생성합니다.
+
+```java
+new Customer(
+        item,
+        "NORMAL"
+);
+```
+
+복구 로직을 통해 생성한 데이터는 다음과 같이 구분합니다.
+
+```java
+new Customer(
+        item,
+        "RECOVERED"
+);
+```
+
+이렇게 하면 Writer에서 정상 처리 데이터와 복구 데이터를 구분할 수 있습니다.
+
+---
+
+#### 4. 사용자 정의 예외 생성
+
+`RetryableItemException.java`
+
+```java
+package com.example.batch.exception;
+
+public class RetryableItemException extends RuntimeException {
+
+    public RetryableItemException(String message) {
+        super(message);
+    }
+}
+```
+
+이번에는 item1과 item2를 처리할 때 이 예외를 발생시키겠습니다.
+
+---
+
+### RetryTemplate Bean 생성
+
+이번 예제에서 가장 중요한 부분입니다.
+
+RetryTemplate을 Spring Bean으로 생성하겠습니다.
+
+먼저 재시도 대상 예외를 설정합니다.
+
+```java
+Map<Class<? extends Throwable>, Boolean> retryableExceptions =
+        new HashMap<>();
+
+retryableExceptions.put(
+        RetryableItemException.class,
+        true
+);
+```
+
+여기서 Boolean 값은 해당 예외를 재시도할지 결정합니다.
+
+| 값 | 의미 |
+|---|---|
+| true | Retry 허용 |
+| false | Retry 불허 |
+
+이제 SimpleRetryPolicy를 생성합니다.
+
+```java
+SimpleRetryPolicy retryPolicy =
+        new SimpleRetryPolicy(
+                2,
+                retryableExceptions
+        );
+```
+
+첫 번째 인자 2는 최대 실행 횟수입니다.
+
+기존 Spring Retry의 SimpleRetryPolicy에서는 **최초 실행을 포함한 전체 시도 횟수**를 의미합니다.
+
+따라서 다음과 같이 동작합니다.
+
+```text
+첫 번째 실행 → 실패
+
+두 번째 실행 → 실패
+
+Retry 횟수 소진
+```
+
+정확히 표현하면 최초 실행 1회와 추가 재시도 1회입니다.
+
+이제 RetryTemplate을 생성합니다.
+
+```java
+RetryTemplate template = new RetryTemplate();
+
+template.setRetryPolicy(retryPolicy);
+```
+
+여기까지 설정하면 RetryTemplate이 RetryableItemException을 최대 두 번까지 처리하도록 구성됩니다.
+
+#### FixedBackOffPolicy 설정
+
+추가적으로 재시도 사이에 대기 시간을 설정하겠습니다.
+
+```java
+FixedBackOffPolicy backOffPolicy =
+        new FixedBackOffPolicy();
+
+backOffPolicy.setBackOffPeriod(2000);
+```
+
+단위는 밀리초입니다.
+
+따라서 2초를 의미합니다.
+
+이 정책을 RetryTemplate에 적용합니다.
+
+```java
+template.setBackOffPolicy(backOffPolicy);
+```
+
+최종적인 RetryTemplate Bean은 다음과 같습니다.
+
+```java
+@Bean
+public RetryTemplate retryTemplate() {
+
+    Map<Class<? extends Throwable>, Boolean> retryableExceptions =
+            new HashMap<>();
+
+    retryableExceptions.put(
+            RetryableItemException.class,
+            true
+    );
+
+    SimpleRetryPolicy retryPolicy =
+            new SimpleRetryPolicy(
+                    2,
+                    retryableExceptions
+            );
+
+    FixedBackOffPolicy backOffPolicy =
+            new FixedBackOffPolicy();
+
+    backOffPolicy.setBackOffPeriod(2000);
+
+    RetryTemplate template = new RetryTemplate();
+
+    template.setRetryPolicy(retryPolicy);
+    template.setBackOffPolicy(backOffPolicy);
+
+    return template;
+}
+```
+
+이 설정은 다음과 같은 의미를 가집니다.
+
+| 설정 | 값 | 설명 |
+|---|---|---|
+| Retry 대상 | RetryableItemException | 해당 예외에 Retry 적용 |
+| Max Attempts | 2 | 최초 실행 포함 최대 두 번 |
+| BackOff | 2000ms | 재시도 전 2초 대기 |
+| Recovery | 별도 Callback | 모든 재시도 실패 시 실행 |
+
+---
+
+### ItemReader 구현
+
+ItemReader에서는 item0부터 item9까지 총 10개의 문자열을 반환하겠습니다.
+
+```java
+@Bean
+@StepScope
+public ItemReader<String> itemReader() {
+
+    List<String> items = IntStream.range(0, 10)
+            .mapToObj(index -> "item" + index)
+            .toList();
+
+    return new ListItemReader<>(items);
+}
+```
+
+생성되는 데이터는 다음과 같습니다.
+
+```text
+item0
+item1
+item2
+item3
+item4
+item5
+item6
+item7
+item8
+item9
+```
+
+Chunk Size는 5로 설정할 예정이므로 첫 번째 Chunk에는 item0부터 item4까지 포함됩니다.
+
+두 번째 Chunk에는 item5부터 item9까지 포함됩니다.
+
+---
+
+### ItemProcessor 구현
+
+이번 예제의 핵심입니다.
+
+ItemProcessor 내부에서 직접 RetryTemplate을 실행하겠습니다.
+
+```java
+@Bean
+public ItemProcessor<String, Customer> itemProcessor(
+        RetryTemplate retryTemplate
+) {
+
+    return item -> {
+
+        RetryCallback<Customer, RetryableItemException> retryCallback =
+                context -> {
+
+                    System.out.printf(
+                            "[RETRY] item=%s, retryCount=%d%n",
+                            item,
+                            context.getRetryCount()
+                    );
+
+                    if ("item1".equals(item) || "item2".equals(item)) {
+
+                        throw new RetryableItemException(
+                                "Item 처리 실패: " + item
+                        );
+                    }
+
+                    return new Customer(
+                            item,
+                            "NORMAL"
+                    );
+                };
+
+        RecoveryCallback<Customer> recoveryCallback =
+                context -> {
+
+                    System.out.printf(
+                            "[RECOVERY] item=%s, retryCount=%d, error=%s%n",
+                            item,
+                            context.getRetryCount(),
+                            context.getLastThrowable().getMessage()
+                    );
+
+                    return new Customer(
+                            item,
+                            "RECOVERED"
+                    );
+                };
+
+        return retryTemplate.execute(
+                retryCallback,
+                recoveryCallback
+        );
+    };
+}
+```
+
+이 코드를 단계적으로 살펴보겠습니다.
+
+#### 1. ItemProcessor의 입력과 출력 타입
+
+```java
+ItemProcessor<String, Customer>
+```
+
+입력 타입은 String입니다.
+
+출력 타입은 Customer입니다.
+
+즉, ItemReader에서 문자열을 전달받아 Customer 객체를 생성하는 구조입니다.
+
+#### 2. RetryCallback 실행
+
+```java
+RetryCallback<Customer, RetryableItemException> retryCallback =
+        context -> {
+            // ...
+        };
+```
+
+RetryCallback에서 실제 데이터 처리 로직을 실행합니다.
+
+item1이나 item2라면 예외를 발생시킵니다.
+
+```java
+if ("item1".equals(item) || "item2".equals(item)) {
+
+    throw new RetryableItemException(
+            "Item 처리 실패: " + item
+    );
+}
+```
+
+그 외의 데이터는 정상적인 Customer 객체를 반환합니다.
+
+```java
+return new Customer(
+        item,
+        "NORMAL"
+);
+```
+
+#### 3. RecoveryCallback 실행
+
+```java
+RecoveryCallback<Customer> recoveryCallback =
+        context -> {
+            // ...
+        };
+```
+
+재시도가 모두 실패하면 실행됩니다.
+
+이번 예제에서는 원본 Item을 유지하면서 status를 RECOVERED로 설정합니다.
+
+```java
+return new Customer(
+        item,
+        "RECOVERED"
+);
+```
+
+따라서 실패한 Item을 제외하지 않고 복구 상태의 객체로 전달할 수 있습니다.
+
+#### 4. RetryTemplate 실행
+
+```java
+return retryTemplate.execute(
+        retryCallback,
+        recoveryCallback
+);
+```
+
+여기서는 RetryState를 전달하지 않았습니다.
+
+따라서 Stateless Retry 방식으로 실행됩니다.
+
+재시도 중 예외가 발생하면 같은 execute() 호출 안에서 RetryCallback을 다시 실행합니다.
+
+모든 재시도가 실패하면 RecoveryCallback을 실행하여 Customer 객체를 반환합니다.
+
+---
+
+### ItemWriter 구현
+
+ItemWriter에서는 최종 Customer 객체를 출력하도록 구성하겠습니다.
+
+```java
+@Bean
+public ItemWriter<Customer> itemWriter() {
+
+    return chunk -> {
+
+        for (Customer customer : chunk) {
+
+            System.out.printf(
+                    "[WRITER] item=%s, status=%s%n",
+                    customer.item(),
+                    customer.status()
+            );
+        }
+    };
+}
+```
+
+여기서 중요한 점은 정상적으로 처리한 Item뿐 아니라 RecoveryCallback에서 생성한 Item도 전달받는다는 사실입니다.
+
+따라서 다음과 같은 결과가 가능합니다.
+
+```text
+[WRITER] item=item0, status=NORMAL
+
+[WRITER] item=item1, status=RECOVERED
+
+[WRITER] item=item2, status=RECOVERED
+
+[WRITER] item=item3, status=NORMAL
+
+[WRITER] item=item4, status=NORMAL
+```
+
+이번 예제에서는 item1과 item2를 Skip하지 않았습니다.
+
+따라서 Writer는 해당 Item을 포함한 모든 데이터를 전달받습니다.
+
+---
+
+### Job과 Step 전체 구성
+
+이제 모든 구성 요소를 연결하겠습니다.
+
+`RetryTemplateBatchConfig.java`
+
+```java
+package com.example.batch.config;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.IntStream;
+
+import com.example.batch.domain.Customer;
+import com.example.batch.exception.RetryableItemException;
+
+import org.springframework.batch.core.Job;
+import org.springframework.batch.core.Step;
+
+import org.springframework.batch.core.configuration.annotation.StepScope;
+
+import org.springframework.batch.core.job.builder.JobBuilder;
+import org.springframework.batch.core.repository.JobRepository;
+import org.springframework.batch.core.step.builder.StepBuilder;
+
+import org.springframework.batch.item.ItemProcessor;
+import org.springframework.batch.item.ItemReader;
+import org.springframework.batch.item.ItemWriter;
+
+import org.springframework.batch.item.support.ListItemReader;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import org.springframework.retry.RecoveryCallback;
+import org.springframework.retry.RetryCallback;
+
+import org.springframework.retry.backoff.FixedBackOffPolicy;
+import org.springframework.retry.policy.SimpleRetryPolicy;
+import org.springframework.retry.support.RetryTemplate;
+
+import org.springframework.transaction.PlatformTransactionManager;
+
+@Configuration
+public class RetryTemplateBatchConfig {
+
+    @Bean
+    public Job retryTemplateJob(
+            JobRepository jobRepository,
+            Step retryTemplateStep
+    ) {
+
+        return new JobBuilder(
+                "retryTemplateJob",
+                jobRepository
+        )
+                .start(retryTemplateStep)
+                .build();
+    }
+
+    @Bean
+    public Step retryTemplateStep(
+            JobRepository jobRepository,
+            PlatformTransactionManager transactionManager,
+            ItemReader<String> itemReader,
+            ItemProcessor<String, Customer> itemProcessor,
+            ItemWriter<Customer> itemWriter
+    ) {
+
+        return new StepBuilder(
+                "retryTemplateStep",
+                jobRepository
+        )
+                .<String, Customer>chunk(
+                        5,
+                        transactionManager
+                )
+                .reader(itemReader)
+                .processor(itemProcessor)
+                .writer(itemWriter)
+                .build();
+    }
+
+    @Bean
+    public RetryTemplate retryTemplate() {
+
+        Map<Class<? extends Throwable>, Boolean> retryableExceptions =
+                new HashMap<>();
+
+        retryableExceptions.put(
+                RetryableItemException.class,
+                true
+        );
+
+        SimpleRetryPolicy retryPolicy =
+                new SimpleRetryPolicy(
+                        2,
+                        retryableExceptions
+                );
+
+        FixedBackOffPolicy backOffPolicy =
+                new FixedBackOffPolicy();
+
+        backOffPolicy.setBackOffPeriod(2000);
+
+        RetryTemplate template = new RetryTemplate();
+
+        template.setRetryPolicy(retryPolicy);
+        template.setBackOffPolicy(backOffPolicy);
+
+        return template;
+    }
+
+    @Bean
+    @StepScope
+    public ItemReader<String> itemReader() {
+
+        List<String> items = IntStream.range(0, 10)
+                .mapToObj(index -> "item" + index)
+                .toList();
+
+        return new ListItemReader<>(items);
+    }
+
+    @Bean
+    public ItemProcessor<String, Customer> itemProcessor(
+            RetryTemplate retryTemplate
+    ) {
+
+        return item -> {
+
+            RetryCallback<Customer, RetryableItemException> retryCallback =
+                    context -> {
+
+                        System.out.printf(
+                                "[RETRY] item=%s, retryCount=%d%n",
+                                item,
+                                context.getRetryCount()
+                        );
+
+                        if ("item1".equals(item) || "item2".equals(item)) {
+
+                            throw new RetryableItemException(
+                                    "Item 처리 실패: " + item
+                            );
+                        }
+
+                        return new Customer(
+                                item,
+                                "NORMAL"
+                        );
+                    };
+
+            RecoveryCallback<Customer> recoveryCallback =
+                    context -> {
+
+                        System.out.printf(
+                                "[RECOVERY] item=%s, retryCount=%d%n",
+                                item,
+                                context.getRetryCount()
+                        );
+
+                        return new Customer(
+                                item,
+                                "RECOVERED"
+                        );
+                    };
+
+            return retryTemplate.execute(
+                    retryCallback,
+                    recoveryCallback
+            );
+        };
+    }
+
+    @Bean
+    public ItemWriter<Customer> itemWriter() {
+
+        return chunk -> {
+
+            for (Customer customer : chunk) {
+
+                System.out.printf(
+                        "[WRITER] item=%s, status=%s%n",
+                        customer.item(),
+                        customer.status()
+                );
+            }
+        };
+    }
+}
+```
+
+여기서 주목할 부분은 Step에 `faultTolerant()`를 설정하지 않았다는 것입니다.
+
+```java
+.reader(itemReader)
+.processor(itemProcessor)
+.writer(itemWriter)
+.build();
+```
+
+이번 예제에서는 ItemProcessor 내부에서 직접 RetryTemplate을 실행합니다.
+
+그리고 RecoveryCallback이 정상적인 Customer 객체를 반환합니다.
+
+따라서 복구에 성공한 경우에는 ItemProcessor 외부로 예외가 전파되지 않습니다.
+
+Spring Batch의 Step 수준 Retry나 Skip을 별도로 설정하지 않아도 해당 Item의 처리를 계속 진행할 수 있습니다.
+
+다만 **RecoveryCallback이 다시 예외를 발생시키거나 Writer에서 오류가 발생하면 Step은 실패할 수 있습니다.**
+
+---
+
+### Spring Boot 설정
+
+`application.yml`
+
+```yaml
+spring:
+  application:
+    name: spring-batch-retry-template
+
+  datasource:
+    url: jdbc:h2:mem:batchdb
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+
+  batch:
+    jdbc:
+      initialize-schema: always
+
+    job:
+      enabled: true
+
+logging:
+  level:
+    com.example.batch: INFO
+```
+
+이번 예제에서는 H2를 Spring Batch의 실행 메타데이터 저장소로 사용합니다.
+
+비즈니스 데이터는 실제 DB에 저장하지 않고 Writer에서 출력합니다.
+
+---
+
+### Spring Boot 실행 클래스
+
+`BatchApplication.java`
+
+```java
+package com.example.batch;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BatchApplication {
+
+    public static void main(String[] args) {
+
+        SpringApplication.run(
+                BatchApplication.class,
+                args
+        );
+    }
+}
+```
+
+실행 명령은 다음과 같습니다.
+
+```bash
+./gradlew bootRun
+```
+
+이 명령은 Spring Boot 애플리케이션을 실행합니다.
+
+등록된 Spring Batch Job이 실행되면서 Reader, Processor, Writer가 순서대로 동작합니다.
+
+---
+
+### 실행 결과
+
+#### 정상 Item 처리
+
+먼저 item0이 전달됩니다.
+
+```text
+[RETRY] item=item0, retryCount=0
+```
+
+item0은 예외 발생 조건에 해당하지 않습니다.
+
+따라서 정상적인 Customer 객체를 반환합니다.
+
+```text
+Customer(
+    item=item0,
+    status=NORMAL
+)
+```
+
+추가 재시도는 발생하지 않습니다.
+
+#### item1 처리
+
+이번에는 item1이 전달됩니다.
+
+```text
+[RETRY] item=item1, retryCount=0
+```
+
+예외 발생 조건에 해당하므로 RetryableItemException이 발생합니다.
+
+RetryPolicy는 해당 예외가 Retry 대상인지 확인합니다.
+
+현재 Retry Limit은 최초 실행을 포함한 2회입니다.
+
+따라서 한 번 더 실행할 수 있습니다.
+
+```text
+2초 대기
+```
+
+이후 같은 RetryCallback이 다시 호출됩니다.
+
+```text
+[RETRY] item=item1, retryCount=1
+```
+
+이번에도 item1이 전달됩니다.
+
+따라서 같은 예외가 발생합니다.
+
+이제 모든 시도 횟수를 소진했습니다.
+
+RetryTemplate은 RecoveryCallback을 실행합니다.
+
+```text
+[RECOVERY] item=item1, retryCount=2
+```
+
+RecoveryCallback은 새로운 Customer 객체를 반환합니다.
+
+```text
+Customer(
+    item=item1,
+    status=RECOVERED
+)
+```
+
+여기서 중요한 점은 RecoveryCallback이 예외를 다시 발생시키지 않았다는 사실입니다.
+
+따라서 ItemProcessor는 정상적으로 Customer 객체를 반환합니다.
+
+#### item2 처리
+
+item2 역시 동일하게 동작합니다.
+
+```text
+[RETRY] item=item2, retryCount=0
+```
+
+```text
+2초 대기
+```
+
+```text
+[RETRY] item=item2, retryCount=1
+```
+
+```text
+[RECOVERY] item=item2, retryCount=2
+```
+
+그리고 다음 객체를 반환합니다.
+
+```text
+Customer(
+    item=item2,
+    status=RECOVERED
+)
+```
+
+#### item3 이후 처리
+
+item3부터는 예외 발생 조건에 해당하지 않습니다.
+
+따라서 정상적으로 처리됩니다.
+
+```text
+[RETRY] item=item3, retryCount=0
+
+[RETRY] item=item4, retryCount=0
+
+[RETRY] item=item5, retryCount=0
+```
+
+나머지 데이터도 동일하게 처리됩니다.
+
+---
+
+### 최종 Writer 결과
+
+최종적으로 Writer에는 다음과 같은 데이터가 전달됩니다.
+
+```text
+[WRITER] item=item0, status=NORMAL
+[WRITER] item=item1, status=RECOVERED
+[WRITER] item=item2, status=RECOVERED
+[WRITER] item=item3, status=NORMAL
+[WRITER] item=item4, status=NORMAL
+
+[WRITER] item=item5, status=NORMAL
+[WRITER] item=item6, status=NORMAL
+[WRITER] item=item7, status=NORMAL
+[WRITER] item=item8, status=NORMAL
+[WRITER] item=item9, status=NORMAL
+```
+
+전체 입력 데이터는 10건입니다.
+
+그중 2건이 RecoveryCallback에서 처리되었습니다.
+
+하지만 두 건 모두 Customer 객체를 반환했습니다.
+
+따라서 Writer에는 총 10건이 전달됩니다.
+
+| 항목 | 예상 결과 |
+|---|---:|
+| Read Count | 10 |
+| Write Count | 10 |
+| Process Skip Count | 0 |
+| 정상 결과 | 8건 |
+| 복구 결과 | 2건 |
+| Step Status | COMPLETED |
+
+여기서 가장 중요한 점은 **복구 결과 2건이 Skip Count에 포함되지 않는다는 사실**입니다.
+
+두 건은 Spring Batch가 Skip한 데이터가 아닙니다.
+
+RecoveryCallback에서 대체 객체를 반환하여 정상적인 Processor 결과로 전달한 데이터입니다.
+
+따라서 Step은 정상 완료될 수 있습니다.
+
+---
+
+### FixedBackOffPolicy의 실제 동작
+
+이번 예제에서는 다음과 같이 설정했습니다.
+
+```java
+backOffPolicy.setBackOffPeriod(2000);
+```
+
+이 설정은 재시도 사이에 2초의 대기 시간을 적용합니다.
+
+하지만 여기서 주의해야 할 점이 있습니다.
+
+**FixedBackOffPolicy는 최초 실행 전에 대기하는 것이 아닙니다.**
+
+실패한 작업을 다시 시도하기 전에 대기합니다.
+
+예를 들어 다음과 같습니다.
+
+```text
+item1 최초 실행
+    │
+    ▼
+예외 발생
+    │
+    ▼
+2초 대기
+    │
+    ▼
+item1 재시도
+    │
+    ▼
+예외 발생
+    │
+    ▼
+RecoveryCallback
+```
+
+이번 예제에서는 maxAttempts를 2로 설정했습니다.
+
+따라서 각 실패 Item은 총 두 번 실행됩니다.
+
+그 사이에는 한 번의 BackOff가 발생합니다.
+
+item1과 item2에서 각각 한 번씩 2초 대기가 발생하므로 전체 대기 시간은 다음과 같습니다.
+
+```text
+item1 BackOff = 2초
+
+item2 BackOff = 2초
+
+총 BackOff = 약 4초
+```
+
+이 값은 순수한 BackOff 대기 시간입니다.
+
+실제 전체 Job 실행 시간에는 Reader, Processor, Writer와 Spring Batch 메타데이터 처리 시간이 추가됩니다.
+
+#### maxAttempts가 3인 경우
+
+다음과 같이 변경했다고 가정하겠습니다.
+
+```java
+new SimpleRetryPolicy(
+        3,
+        retryableExceptions
+);
+```
+
+이 경우 최대 세 번 실행합니다.
+
+```text
+최초 실행 → 실패
+
+2초 대기
+
+두 번째 실행 → 실패
+
+2초 대기
+
+세 번째 실행 → 실패
+
+RecoveryCallback
+```
+
+하나의 Item에서 총 4초의 BackOff가 발생합니다.
+
+item1과 item2가 모두 실패한다면 총 BackOff 시간은 약 8초입니다.
+
+따라서 BackOff는 단순히 한 번 설정한 시간만큼 전체 Job을 지연시키는 것이 아닙니다.
+
+**재시도 대상 Item의 개수와 실제 재시도 횟수에 따라 전체 실행 시간이 증가합니다.**
+
+---
+
+### RetryState를 추가하면 무엇이 달라질까?
+
+지금까지는 다음과 같이 RetryTemplate을 실행했습니다.
+
+```java
+retryTemplate.execute(
+        retryCallback,
+        recoveryCallback
+);
+```
+
+이 메서드에는 RetryState가 없습니다.
+
+따라서 Stateless Retry로 실행됩니다.
+
+예외가 발생해도 RetryTemplate은 같은 execute() 호출 안에서 다시 실행합니다.
+
+하지만 다음과 같이 RetryState를 전달하면 어떻게 될까요?
+
+```java
+retryTemplate.execute(
+        retryCallback,
+        recoveryCallback,
+        retryState
+);
+```
+
+이 경우 Stateful Retry를 구성할 수 있습니다.
+
+Stateful Retry는 실패한 작업을 식별하고, 재시도 상태를 다음 실행까지 유지할 수 있도록 지원합니다.
+
+또한 예외 발생 시 즉시 호출자에게 예외를 전파하여 외부 트랜잭션이 롤백되도록 하는 구조를 구성할 수 있습니다.
+
+이것이 두 방식의 핵심적인 차이입니다.
+
+---
+
+### DefaultRetryState
+
+Spring Retry는 RetryState의 대표적인 구현체로 `DefaultRetryState`를 제공합니다.
+
+DefaultRetryState는 다음과 같은 정보를 관리합니다.
+
+| 정보 | 역할 |
+|---|---|
+| Key | 재시도할 작업 식별 |
+| Force Refresh | 기존 RetryContext를 새로 생성할지 여부 |
+| Rollback Classifier | 예외 발생 시 즉시 예외를 전파할지 판단하는 데 사용 |
+
+기본적인 생성 방법은 다음과 같습니다.
+
+```java
+RetryState retryState =
+        new DefaultRetryState(item);
+```
+
+여기서 item은 재시도할 작업을 식별하는 Key입니다.
+
+예를 들어 다음과 같습니다.
+
+```text
+item1 → RetryState Key = item1
+
+item2 → RetryState Key = item2
+```
+
+Stateful Retry에서는 이러한 Key를 이용하여 이전 RetryContext를 조회할 수 있습니다.
+
+#### Rollback Classifier 지정
+
+추가적으로 다음과 같이 구성할 수 있습니다.
+
+```java
+Classifier<Throwable, Boolean> rollbackClassifier =
+        new BinaryExceptionClassifier(true);
+```
+
+이 Classifier는 기본적으로 예외에 대해 true를 반환하도록 구성됩니다.
+
+이를 DefaultRetryState에 전달할 수 있습니다.
+
+```java
+RetryState retryState =
+        new DefaultRetryState(
+                item,
+                rollbackClassifier
+        );
+```
+
+필요한 import는 다음과 같습니다.
+
+```java
+import org.springframework.classify.Classifier;
+import org.springframework.classify.BinaryExceptionClassifier;
+
+import org.springframework.retry.RetryState;
+import org.springframework.retry.support.DefaultRetryState;
+```
+
+이 설정에서는 재시도 가능한 예외가 발생하면 예외를 호출자에게 전파하는 Stateful Retry 경로로 진행할 수 있습니다.
+
+다만 여기서 중요한 사실이 있습니다.
+
+**DefaultRetryState나 BinaryExceptionClassifier가 직접 데이터베이스 트랜잭션을 롤백하는 것은 아닙니다.**
+
+RetryTemplate이 예외를 호출자에게 전파하면, 그 예외를 전달받은 Spring Batch Step이나 트랜잭션 관리자가 트랜잭션을 롤백할 수 있는 것입니다.
+
+즉, RetryState의 rollbackFor() 판단과 실제 트랜잭션 Rollback은 서로 구분해야 합니다.
+
+---
+
+### Stateless Retry와 Stateful Retry 비교
+
+두 방식의 차이를 정리하면 다음과 같습니다.
+
+| 구분 | Stateless Retry | Stateful Retry |
+|---|---|---|
+| RetryState | 사용하지 않음 | 사용 |
+| 실행 범위 | 하나의 execute() 안에서 재시도 | 여러 execute() 호출 사이에 상태 유지 가능 |
+| 실패 상태 | 현재 실행의 RetryContext | Key 기반 RetryContextCache |
+| 예외 발생 | 내부에서 재시도 가능 | 예외를 즉시 전파할 수 있음 |
+| 트랜잭션 Rollback | 자동으로 요구하지 않음 | Rollback을 위해 예외 전파 가능 |
+| 복구 시점 | 재시도 소진 후 같은 호출에서 가능 | 이후 동일 작업이 재제출될 때 가능 |
+| 적합한 상황 | 짧고 독립적인 작업 재시도 | 트랜잭션 경계를 넘는 재시도 상태 관리 |
+
+여기서 두 가지 오해를 주의해야 합니다.
+
+첫째, RetryState를 사용하지 않아도 RetryContext는 생성됩니다.
+
+Stateless Retry에서도 현재 execute() 안에서 재시도 횟수를 관리해야 하기 때문입니다.
+
+따라서 `RetryState == null`이라고 해서 `RetryContext == null`인 것은 아닙니다.
+
+둘째, RetryState를 지정한다고 무조건 트랜잭션이 롤백되는 것은 아닙니다.
+
+RetryTemplate은 예외를 전파할 뿐이며, 실제 Rollback은 외부 트랜잭션 처리 구조에 따라 결정됩니다.
+
+---
+
+### RetryState를 적용한 예제
+
+앞서 작성한 ItemProcessor에서 다음 부분을 변경하겠습니다.
+
+기존 코드입니다.
+
+```java
+return retryTemplate.execute(
+        retryCallback,
+        recoveryCallback
+);
+```
+
+이제 RetryState를 추가합니다.
+
+```java
+Classifier<Throwable, Boolean> rollbackClassifier =
+        new BinaryExceptionClassifier(true);
+
+RetryState retryState =
+        new DefaultRetryState(
+                item,
+                rollbackClassifier
+        );
+
+return retryTemplate.execute(
+        retryCallback,
+        recoveryCallback,
+        retryState
+);
+```
+
+이제 item1에서 예외가 발생하면 어떻게 될까요?
+
+Stateless Retry에서는 같은 execute() 호출 안에서 추가적인 재시도를 진행할 수 있었습니다.
+
+반면 Stateful Retry에서는 RetryState의 rollbackFor() 결과에 따라 예외를 호출자에게 즉시 전파할 수 있습니다.
+
+```mermaid
+flowchart TD
+    A["ItemProcessor"] --> B["RetryTemplate.execute()"]
+
+    B --> C["RetryCallback"]
+
+    C --> D["item1에서 예외 발생"]
+
+    D --> E["RetryState.rollbackFor()"]
+
+    E --> F{"결과 = true?"}
+
+    F -->|"예"| G["예외를 호출자에게 전파"]
+
+    G --> H["Spring Batch Step"]
+
+    H --> I["트랜잭션 Rollback 가능"]
+
+    F -->|"아니요"| J["같은 execute() 안에서 재시도 가능"]
+```
+
+이번 예제에서는 Rollback Classifier가 true를 반환하도록 설정했습니다.
+
+따라서 item1에서 발생한 예외가 ItemProcessor 밖으로 전파될 수 있습니다.
+
+그런데 현재 Step에는 다음 설정이 없습니다.
+
+```java
+.faultTolerant()
+.retry(...)
+.skip(...)
+```
+
+즉, Spring Batch가 해당 예외를 다시 처리하도록 별도의 정책을 구성하지 않았습니다.
+
+따라서 **Step이 실패할 수 있습니다.**
+
+이것이 앞서 Stateless Retry에서는 정상 완료되던 Job이 Stateful Retry 설정을 추가한 이후 실패할 수 있는 이유입니다.
+
+---
+
+### Stateful Retry에서 RecoveryCallback이 바로 실행되지 않는 이유
+
+이 부분은 내부 동작을 이해할 때 매우 중요합니다.
+
+Stateless Retry에서는 다음과 같은 흐름이 가능합니다.
+
+```text
+RetryTemplate.execute()
+    │
+    ▼
+첫 번째 실패
+    │
+    ▼
+두 번째 실패
+    │
+    ▼
+RecoveryCallback
+```
+
+하지만 Stateful Retry에서는 다음과 같이 동작할 수 있습니다.
+
+```text
+RetryTemplate.execute()
+    │
+    ▼
+첫 번째 실패
+    │
+    ▼
+RetryContext 저장
+    │
+    ▼
+예외 전파
+    │
+    ▼
+트랜잭션 Rollback
+```
+
+이후 외부 실행 주체가 동일한 작업을 다시 전달해야 합니다.
+
+```text
+다음 RetryTemplate.execute()
+    │
+    ▼
+동일한 RetryState Key 조회
+    │
+    ▼
+이전 RetryContext 복원
+    │
+    ▼
+RetryPolicy 확인
+```
+
+재시도 기회가 모두 소진되고 복구 가능한 경로에 진입했을 때 RecoveryCallback을 실행할 수 있습니다.
+
+따라서 **Stateful Retry는 RetryTemplate 내부에서 모든 재시도를 연속 실행하는 구조와 다릅니다.**
+
+이러한 차이가 Spring Batch 5.x의 Chunk Rollback과 재처리 구조에서 중요한 역할을 합니다.
+
+---
+
+### Spring Batch 내부 Retry와 사용자 정의 RetryTemplate이 중첩되는 경우
+
+이번에는 조금 더 복잡한 상황을 살펴보겠습니다.
+
+Step에 Fault Tolerance를 설정했다고 가정하겠습니다.
+
+```java
+.faultTolerant()
+```
+
+그리고 ItemProcessor 내부에서는 별도의 RetryTemplate을 사용합니다.
+
+```java
+retryTemplate.execute(
+        retryCallback,
+        recoveryCallback,
+        retryState
+);
+```
+
+이 경우 두 개의 Retry 계층이 존재할 수 있습니다.
+
+```text
+Spring Batch Step
+    │
+    ▼
+Spring Batch 내부 Retry
+    │
+    ▼
+ItemProcessor
+    │
+    ▼
+사용자 정의 RetryTemplate
+    │
+    ▼
+RetryCallback
+```
+
+사용자 정의 RetryTemplate에서 예외가 발생하여 외부로 전파되면 Spring Batch 내부 Retry 계층이 해당 예외를 전달받습니다.
+
+이때 Spring Batch에 다음과 같은 정책이 없다면 문제가 발생합니다.
+
+```java
+.retry(RetryableItemException.class)
+```
+
+또는 다음과 같은 정책이 없다면 해당 Item을 제외하지 못합니다.
+
+```java
+.skip(RetryableItemException.class)
+```
+
+따라서 Spring Batch 내부의 재시도 및 Skip 정책으로 해결할 수 없는 예외는 최종적으로 Step을 실패시킵니다.
+
+여기서 중요한 것은 **두 RetryTemplate의 Retry 횟수가 자동으로 공유되지 않는다는 사실**입니다.
+
+사용자 정의 RetryTemplate은 자신의 RetryPolicy와 RetryContext를 사용합니다.
+
+Spring Batch 내부 RetryTemplate 역시 별도의 정책과 상태를 사용합니다.
+
+따라서 두 계층을 함께 사용할 경우 다음 사항을 검토해야 합니다.
+
+- 어느 계층에서 예외를 처리할 것인가?
+- 어느 계층이 재시도 횟수를 관리할 것인가?
+- Retry를 모두 소진한 후 어떤 계층에서 복구할 것인가?
+- 동일한 작업이 중복 실행되지 않는가?
+- 어떤 예외가 트랜잭션 Rollback을 발생시키는가?
+
+이러한 기준이 없으면 예상보다 많은 재시도가 발생하거나, 의도하지 않은 Step 실패가 발생할 수 있습니다.
+
+---
+
+### RetryTemplate 단위 테스트
+
+이번에는 RetryTemplate의 동작을 독립적으로 검증하겠습니다.
+
+#### Stateless Retry에서 RecoveryCallback 실행
+
+먼저 RetryTemplate이 두 번 실패한 후 RecoveryCallback을 실행하는지 확인하겠습니다.
+
+```java
+import java.util.Map;
+import java.util.HashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.junit.jupiter.api.Test;
+
+import org.springframework.retry.RecoveryCallback;
+import org.springframework.retry.RetryCallback;
+
+import org.springframework.retry.backoff.NoBackOffPolicy;
+import org.springframework.retry.policy.SimpleRetryPolicy;
+import org.springframework.retry.support.RetryTemplate;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class RetryTemplateTest {
+
+    @Test
+    void 재시도를_소진하면_RecoveryCallback을_실행한다() {
+
+        Map<Class<? extends Throwable>, Boolean> exceptions =
+                new HashMap<>();
+
+        exceptions.put(
+                IllegalStateException.class,
+                true
+        );
+
+        RetryTemplate template = new RetryTemplate();
+
+        template.setRetryPolicy(
+                new SimpleRetryPolicy(2, exceptions)
+        );
+
+        template.setBackOffPolicy(
+                new NoBackOffPolicy()
+        );
+
+        AtomicInteger retryAttempts = new AtomicInteger();
+        AtomicInteger recoveryCount = new AtomicInteger();
+
+        RetryCallback<String, IllegalStateException> retryCallback =
+                context -> {
+
+                    retryAttempts.incrementAndGet();
+
+                    throw new IllegalStateException(
+                            "계속 실패하는 작업"
+                    );
+                };
+
+        RecoveryCallback<String> recoveryCallback =
+                context -> {
+
+                    recoveryCount.incrementAndGet();
+
+                    return "RECOVERED";
+                };
+
+        String result = template.execute(
+                retryCallback,
+                recoveryCallback
+        );
+
+        assertEquals(
+                "RECOVERED",
+                result
+        );
+
+        assertEquals(
+                2,
+                retryAttempts.get()
+        );
+
+        assertEquals(
+                1,
+                recoveryCount.get()
+        );
+    }
+}
+```
+
+이 테스트에서는 RetryCallback이 항상 예외를 발생시킵니다.
+
+SimpleRetryPolicy는 최대 두 번 실행하도록 설정했습니다.
+
+따라서 RetryCallback은 두 번 호출됩니다.
+
+그 이후 RecoveryCallback이 한 번 실행됩니다.
+
+최종 반환값은 RECOVERED입니다.
+
+---
+
+### Stateful Retry에서 예외 전파 검증
+
+이번에는 RetryState를 사용하여 예외가 호출자에게 전파되는지 확인하겠습니다.
+
+```java
+@Test
+void StatefulRetry는_예외를_호출자에게_전파할_수_있다() {
+
+    RetryTemplate template = new RetryTemplate();
+
+    Map<Class<? extends Throwable>, Boolean> exceptions =
+            new HashMap<>();
+
+    exceptions.put(
+            IllegalStateException.class,
+            true
+    );
+
+    template.setRetryPolicy(
+            new SimpleRetryPolicy(2, exceptions)
+    );
+
+    AtomicInteger attempts = new AtomicInteger();
+    AtomicInteger recoveryCount = new AtomicInteger();
+
+    RetryCallback<String, IllegalStateException> retryCallback =
+            context -> {
+
+                attempts.incrementAndGet();
+
+                throw new IllegalStateException(
+                        "Stateful Retry 실패"
+                );
+            };
+
+    RecoveryCallback<String> recoveryCallback =
+            context -> {
+
+                recoveryCount.incrementAndGet();
+
+                return "RECOVERED";
+            };
+
+    RetryState retryState =
+            new DefaultRetryState(
+                    "item1",
+                    new BinaryExceptionClassifier(true)
+            );
+
+    assertThrows(
+            IllegalStateException.class,
+            () -> template.execute(
+                    retryCallback,
+                    recoveryCallback,
+                    retryState
+            )
+    );
+
+    assertEquals(
+            1,
+            attempts.get()
+    );
+
+    assertEquals(
+            0,
+            recoveryCount.get()
+    );
+}
+```
+
+필요한 import는 다음과 같습니다.
+
+```java
+import org.springframework.retry.RetryState;
+import org.springframework.retry.support.DefaultRetryState;
+
+import org.springframework.classify.BinaryExceptionClassifier;
+
+import static org.junit.jupiter.api.Assertions.assertThrows;
+```
+
+이 테스트에서는 동일한 RetryTemplate을 사용하지만 RetryState를 전달했습니다.
+
+Rollback Classifier는 true를 반환합니다.
+
+따라서 첫 번째 실패 시 예외가 호출자에게 전파됩니다.
+
+RecoveryCallback은 아직 실행되지 않습니다.
+
+이 차이를 통해 Stateless Retry와 Stateful Retry의 실행 방식이 다르다는 사실을 확인할 수 있습니다.
+
+---
+
+### Spring Batch 5.x와 6.x의 차이
+
+지금까지 설명한 RetryTemplate은 기존 Spring Retry의 구현체입니다.
+
+Spring Batch 6.x에서는 새로운 Chunk 처리 모델을 도입하면서 Spring Framework Retry를 사용합니다.
+
+따라서 기존 RetryTemplate과 새로운 RetryTemplate의 차이를 구분해야 합니다.
+
+| 구분 | Spring Batch 5.x | Spring Batch 6.x 새로운 Chunk 구현 |
+|---|---|---|
+| Retry 기반 | Spring Retry | Spring Framework Retry |
+| RetryTemplate 패키지 | `org.springframework.retry.support` | `org.springframework.core.retry` |
+| RetryPolicy | Spring Retry RetryPolicy | Spring Framework RetryPolicy |
+| RetryCallback | 지원 | 새로운 Retryable API 사용 |
+| RecoveryCallback | 지원 | 동일한 형태의 API 없음 |
+| RetryState | 지원 | 기존 Stateful Retry 구조와 다름 |
+| Retry 방식 | Stateful Retry 가능 | Stateless Retry |
+| 재시도 트랜잭션 | 롤백 후 재처리 가능 | 같은 Chunk 트랜잭션 내 재시도 가능 |
+| BackOff | BackOffPolicy | RetryPolicy 기반 BackOff 설정 |
+
+Spring Batch 5.x에서는 다음과 같이 사용합니다.
+
+```java
+import org.springframework.retry.support.RetryTemplate;
+```
+
+반면 Spring Framework 7에서는 다음과 같이 사용합니다.
+
+```java
+import org.springframework.core.retry.RetryTemplate;
+```
+
+클래스 이름은 같지만 패키지와 API가 다릅니다.
+
+---
+
+### Spring Framework 7의 RetryTemplate
+
+Spring Framework 7에서는 RetryPolicy를 Builder 방식으로 생성할 수 있습니다.
+
+예를 들어 다음과 같습니다.
+
+```java
+RetryPolicy retryPolicy =
+        RetryPolicy.builder()
+                .includes(RetryableItemException.class)
+                .maxRetries(1)
+                .delay(Duration.ofSeconds(2))
+                .build();
+```
+
+이 설정은 최초 실행 이후 최대 한 번의 추가 재시도를 허용합니다.
+
+즉, 전체 실행 횟수는 최대 두 번입니다.
+
+```text
+최초 실행 = 1회
+
+추가 Retry = 1회
+
+총 실행 = 2회
+```
+
+기존 Spring Retry의 SimpleRetryPolicy와 비교하면 다음과 같습니다.
+
+| 목적 | Spring Retry | Spring Framework 7 |
+|---|---|---|
+| 전체 최대 2회 실행 | maxAttempts = 2 | maxRetries = 1 |
+| 전체 최대 3회 실행 | maxAttempts = 3 | maxRetries = 2 |
+| 전체 최대 4회 실행 | maxAttempts = 4 | maxRetries = 3 |
+
+이 차이는 버전 이전 과정에서 중요합니다.
+
+#### Spring Framework 7에서 사용자 정의 복구 처리
+
+새로운 RetryTemplate은 다음과 같이 사용할 수 있습니다.
+
+```java
+RetryPolicy retryPolicy =
+        RetryPolicy.builder()
+                .includes(RetryableItemException.class)
+                .maxRetries(1)
+                .delay(Duration.ofSeconds(2))
+                .build();
+
+RetryTemplate retryTemplate =
+        new RetryTemplate(retryPolicy);
+```
+
+그리고 다음과 같이 호출합니다.
+
+```java
+Customer customer;
+
+try {
+
+    customer = retryTemplate.invoke(() -> {
+
+        return customerService.process(item);
+    });
+
+} catch (RetryableItemException exception) {
+
+    customer = new Customer(
+            item,
+            "RECOVERED"
+    );
+}
+```
+
+이 예제는 호출자에게 원본 예외가 그대로 전파되는 `invoke()` 형태를 기준으로 합니다.
+
+Spring Framework 7에서는 기존 Spring Retry의 RecoveryCallback과 동일한 형태의 API 대신 호출자 측에서 복구 로직을 구성할 수 있습니다.
+
+재시도 횟수나 오류 처리 방식은 Spring Framework 7의 RetryPolicy와 RetryTemplate API에 맞게 구현해야 합니다.
+
+---
+
+### 구조
+
+#### Stateless Retry의 전체 처리 흐름
+
+```mermaid
+sequenceDiagram
+    participant Step as Spring Batch Step
+    participant Processor as ItemProcessor
+    participant Template as RetryTemplate
+    participant Policy as RetryPolicy
+    participant Callback as RetryCallback
+    participant Recovery as RecoveryCallback
+    participant Writer as ItemWriter
+
+    Step->>Processor: process(item1)
+
+    Processor->>Template: execute()
+
+    Template->>Callback: doWithRetry()
+
+    Callback-->>Template: RetryableItemException
+
+    Template->>Policy: canRetry()
+
+    Policy-->>Template: true
+
+    Template->>Template: BackOff 2초
+
+    Template->>Callback: doWithRetry()
+
+    Callback-->>Template: RetryableItemException
+
+    Template->>Policy: canRetry()
+
+    Policy-->>Template: false
+
+    Template->>Recovery: recover()
+
+    Recovery-->>Template: Customer RECOVERED
+
+    Template-->>Processor: Customer
+
+    Processor-->>Step: Customer
+
+    Step->>Writer: write(Chunk)
+```
+
+이 구조에서는 RecoveryCallback이 정상적인 Customer를 반환합니다.
+
+따라서 ItemProcessor 밖으로 예외가 전파되지 않습니다.
+
+Step은 해당 데이터를 정상적인 Processor 결과로 취급할 수 있습니다.
+
+---
+
+#### Stateful Retry의 전체 처리 흐름
+
+```mermaid
+sequenceDiagram
+    participant Step as Spring Batch Step
+    participant Processor as ItemProcessor
+    participant Template as RetryTemplate
+    participant State as RetryState
+    participant Cache as RetryContextCache
+    participant Callback as RetryCallback
+    participant TX as TransactionManager
+
+    Step->>TX: Chunk 트랜잭션 시작
+
+    Step->>Processor: process(item1)
+
+    Processor->>Template: execute(callback, recovery, state)
+
+    Template->>State: getKey()
+
+    State-->>Template: item1
+
+    Template->>Callback: doWithRetry()
+
+    Callback-->>Template: RetryableItemException
+
+    Template->>Cache: RetryContext 저장
+
+    Template->>State: rollbackFor(exception)
+
+    State-->>Template: true
+
+    Template-->>Processor: 예외 전파
+
+    Processor-->>Step: 예외 전파
+
+    Step->>TX: Rollback
+
+    Note over Step,Cache: 동일 Item을 다시 제출하는 외부 구조가 필요함
+```
+
+여기서 중요한 점은 Stateful Retry가 트랜잭션을 직접 관리하지 않는다는 사실입니다.
+
+RetryTemplate은 예외를 전파할 수 있습니다.
+
+실제 Rollback은 트랜잭션 관리자가 수행합니다.
+
+그리고 동일한 Item이 다시 제출되면 RetryContextCache를 통해 이전 상태를 이어갈 수 있습니다.
+
+---
+
+### 실무에서의 활용
+
+#### 1. RecoveryCallback에서 비즈니스 실패를 성공으로 위장하지 말자
+
+RecoveryCallback에서 정상적인 객체를 반환하면 Spring Batch는 해당 Item을 정상 처리된 결과로 취급할 수 있습니다.
+
+하지만 실제 비즈니스 작업이 성공한 것은 아닐 수 있습니다.
+
+예를 들어 결제 요청이 모두 실패했는데 다음과 같이 처리하면 위험합니다.
+
+```java
+return new PaymentResult(
+        paymentId,
+        "SUCCESS"
+);
+```
+
+실제 결제는 완료되지 않았지만 성공 상태로 저장될 수 있기 때문입니다.
+
+따라서 복구 결과는 실제 상태를 표현해야 합니다.
+
+```java
+return new PaymentResult(
+        paymentId,
+        "PENDING_RECONCILIATION"
+);
+```
+
+이렇게 하면 후속 대사나 상태 확인 대상으로 관리할 수 있습니다.
+
+#### 2. RecoveryCallback에서 실패 이력을 남기자
+
+재시도가 모두 소진된 경우에는 다음 정보를 남기는 것이 좋습니다.
+
+```text
+원본 Item ID
+
+최종 예외 유형
+
+Retry Count
+
+최종 실패 시각
+
+복구 결과
+
+후속 재처리 필요 여부
+```
+
+이러한 정보를 통해 운영 환경에서 재시도 실패 원인을 추적할 수 있습니다.
+
+#### 3. RetryTemplate은 필요한 작업에만 적용하자
+
+ItemProcessor 전체를 Retry하는 대신 외부 API 호출처럼 실패 가능성이 높은 일부 작업에만 적용하는 것이 유리할 수 있습니다.
+
+이렇게 하면 불필요한 검증이나 데이터 변환을 반복하지 않을 수 있습니다.
+
+#### 4. RetryState의 Key는 안정적으로 생성하자
+
+Stateful Retry에서는 동일한 작업을 식별할 수 있어야 합니다.
+
+따라서 새로운 UUID를 매번 생성하기보다 주문 ID, 결제 ID, 고객 ID와 같은 안정적인 식별자를 사용하는 것이 좋습니다.
+
+#### 5. RetryState를 사용한다고 무조건 Rollback되는 것은 아니다
+
+RetryState는 Rollback이 필요한 예외인지를 판단하는 정보를 제공합니다.
+
+하지만 실제 트랜잭션 Rollback은 외부 트랜잭션 관리자에 의해 수행됩니다.
+
+따라서 트랜잭션이 없는 환경에서 RetryState만 사용한다고 데이터베이스 변경 사항이 자동으로 되돌려지는 것은 아닙니다.
+
+#### 6. Stateless Retry와 Stateful Retry를 상황에 맞게 선택하자
+
+외부 API 조회처럼 실패 후 같은 작업을 즉시 재시도해도 안전하다면 Stateless Retry가 적합할 수 있습니다.
+
+반면 실패한 트랜잭션을 종료한 후 새로운 트랜잭션에서 동일한 작업을 다시 실행해야 한다면 Stateful Retry가 필요할 수 있습니다.
+
+다만 Spring Batch 6.x의 새로운 Chunk 처리 모델에서는 기존 Stateful Retry를 동일하게 사용하지 않으므로 버전에 맞는 구조를 선택해야 합니다.
+
+#### 7. BackOff와 전체 처리 시간을 함께 고려하자
+
+재시도 간격이 증가하면 전체 Job 실행 시간도 증가합니다.
+
+예를 들어 1,000건의 데이터가 각각 두 번 실패하고 재시도 전 2초씩 대기한다면 BackOff만으로 상당한 시간이 필요할 수 있습니다.
+
+따라서 재시도 대상 데이터의 수와 예상 장애 빈도를 고려해야 합니다.
+
+#### 8. 외부 API 호출에는 멱등성을 확보하자
+
+외부 API가 실제로 요청을 처리했지만 응답을 반환하지 못한 경우가 있습니다.
+
+이때 Retry를 수행하면 같은 요청이 다시 전달될 수 있습니다.
+
+따라서 결제, 포인트 지급, 쿠폰 발급처럼 중복 처리에 민감한 작업에서는 멱등성 키와 처리 상태 조회 기능을 함께 고려해야 합니다.
+
+#### 9. 중첩 Retry를 무분별하게 구성하지 말자
+
+Spring Batch Step에 Retry를 설정하고, ItemProcessor 내부에서도 RetryTemplate을 사용하면 두 개의 재시도 계층이 존재할 수 있습니다.
+
+이 경우 예상보다 많은 작업이 실행될 수 있습니다.
+
+따라서 어느 계층에서 재시도와 복구를 담당할지 명확하게 결정해야 합니다.
+
+#### 10. Retry 횟수와 복구 결과를 구분해서 모니터링하자
+
+Retry 횟수가 증가하는 것과 RecoveryCallback이 실행되는 것은 서로 다른 의미입니다.
+
+따라서 다음 지표를 구분해서 수집하는 것이 좋습니다.
+
+| 지표 | 의미 |
+|---|---|
+| Retry Attempt | 재시도 실행 횟수 |
+| Retry Success | 재시도 이후 정상 성공 |
+| Retry Exhausted | 재시도 기회 소진 |
+| Recovery Success | 복구 로직 정상 완료 |
+| Recovery Failure | 복구 로직에서도 실패 |
+
+이러한 지표를 통해 실제 장애 상황을 더 정확하게 파악할 수 있습니다.
+
+#### 11. RecoveryCallback의 트랜잭션 경계를 확인하자
+
+RecoveryCallback에서 데이터베이스에 복구 정보를 저장한다면 현재 어떤 트랜잭션에서 실행되는지 확인해야 합니다.
+
+특히 외부 트랜잭션이 이미 Rollback-only 상태라면 RecoveryCallback에서 정상적으로 데이터를 저장하더라도 최종적으로 커밋되지 않을 수 있습니다.
+
+따라서 복구 작업을 어떤 트랜잭션에서 수행할지 명확하게 설계해야 합니다.
+
+#### 12. 단위 테스트에서 Retry와 Recovery를 각각 검증하자
+
+RetryTemplate을 사용할 때는 정상 처리뿐 아니라 다음 상황을 테스트해야 합니다.
+
+| 테스트 상황 | 검증 내용 |
+|---|---|
+| 최초 실행 성공 | Retry 없이 정상 반환 |
+| 한 번 실패 후 성공 | Retry 동작 확인 |
+| 모든 재시도 실패 | RecoveryCallback 실행 |
+| Retry 대상이 아닌 예외 | 추가 재시도 여부 확인 |
+| Stateful Retry | 예외 전파 여부 확인 |
+| BackOff 설정 | 재시도 사이의 대기 정책 확인 |
+| RecoveryCallback 실패 | 예외 처리 결과 확인 |
+
+특히 RecoveryCallback이 반환한 대체 결과를 실제 비즈니스에서 사용할 수 있는지 검증하는 것이 중요합니다.
+
+---
+
+### 정리
+
+Spring Batch의 Retry 기능은 Step의 Fault Tolerance API를 통해 간단하게 구성할 수 있습니다.
+
+```java
+.faultTolerant()
+.retry(RetryableItemException.class)
+.retryLimit(2)
+```
+
+하지만 재시도가 모두 실패한 후 사용자 정의 복구 로직을 실행해야 하는 경우에는 RetryTemplate을 직접 사용할 수 있습니다.
+
+RetryTemplate은 RetryCallback, RetryPolicy, RecoveryCallback 등의 구성 요소를 이용하여 재시도와 복구 작업을 제어합니다.
+
+RetryCallback은 실제로 재시도할 작업을 정의합니다.
+
+RetryPolicy는 재시도 대상 예외와 최대 실행 횟수를 결정합니다.
+
+BackOffPolicy는 재시도 사이의 대기 시간을 조절합니다.
+
+RecoveryCallback은 모든 재시도가 실패했을 때 후속 복구 로직을 실행합니다.
+
+이번 예제에서는 item1과 item2에서 예외를 발생시키도록 구현했습니다.
+
+SimpleRetryPolicy는 최초 실행을 포함하여 최대 두 번 실행하도록 설정했습니다.
+
+따라서 item1과 item2는 각각 두 번의 실행을 시도합니다.
+
+두 번 모두 실패하면 RecoveryCallback이 호출됩니다.
+
+RecoveryCallback은 새로운 Customer 객체를 생성하고 status를 RECOVERED로 설정합니다.
+
+이렇게 생성한 Customer 객체는 ItemProcessor의 반환값으로 전달됩니다.
+
+따라서 Spring Batch는 해당 데이터를 Skip하지 않고 Writer에 전달할 수 있습니다.
+
+결과적으로 전체 10건의 데이터가 Writer에 전달되며, 두 건은 복구 상태로 구분됩니다.
+
+또한 RetryTemplate은 RetryState의 유무에 따라 동작 방식이 달라집니다.
+
+RetryState를 전달하지 않으면 Stateless Retry로 실행됩니다.
+
+이 경우 같은 execute() 호출 안에서 여러 번 재시도하고, 기회를 모두 사용하면 RecoveryCallback을 실행할 수 있습니다.
+
+반면 RetryState를 전달하면 Stateful Retry를 구성할 수 있습니다.
+
+Stateful Retry는 Key를 이용하여 동일한 작업을 식별하고 RetryContextCache에 재시도 상태를 보관합니다.
+
+또한 Rollback Classifier 설정에 따라 예외를 호출자에게 즉시 전파할 수 있습니다.
+
+이러한 구조는 트랜잭션을 롤백한 후 동일한 작업을 다시 제출해야 하는 환경에서 사용합니다.
+
+다만 RetryState 자체가 트랜잭션을 직접 롤백하는 것은 아닙니다.
+
+실제 Rollback은 외부 트랜잭션 관리자에 의해 수행됩니다.
+
+마지막으로 Spring Batch 5.x와 6.x의 Retry 구현 차이를 이해해야 합니다.
+
+Spring Batch 5.x의 기존 Fault Tolerance는 Spring Retry 기반의 Stateful Retry를 사용합니다.
+
+반면 Spring Batch 6.x의 새로운 Chunk 처리 모델은 Spring Framework Retry를 사용하며 Stateless Retry 방식으로 동작합니다.
+
+따라서 두 버전에서는 RetryTemplate의 패키지와 API뿐 아니라 재시도 횟수 및 트랜잭션 처리 방식도 달라집니다.
+
+결국 RetryTemplate을 직접 사용할 때 가장 중요한 것은 **재시도 대상 작업과 실패 이후의 복구 정책을 명확하게 분리하고, 트랜잭션과 데이터 정합성을 고려하여 안전한 대체 결과를 생성하는 것**입니다.
+
+#### 한 줄 요약
+
+**RetryTemplate은 RetryCallback과 RetryPolicy를 통해 실패한 작업을 재시도하고, 모든 재시도가 실패하면 RecoveryCallback으로 사용자 정의 복구 로직을 실행할 수 있는 구현체로, RetryState의 유무에 따라 Stateless Retry와 Stateful Retry의 예외 전파 및 상태 관리 방식이 달라진다.**
+
+## Skip & Retry 아키텍처
+
+
+### Spring Batch Skip & Retry Architecture의 내부 구조와 Reader·Processor·Writer별 장애 처리 흐름
+
+Spring Batch는 대량의 데이터를 안정적으로 처리하기 위해 Chunk 기반 처리 모델을 제공합니다.
+
+Chunk 기반 처리에서는 ItemReader가 데이터를 읽고, ItemProcessor가 데이터를 가공한 다음, ItemWriter가 최종 결과를 저장합니다.
+
+일반적인 실행 흐름은 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Job 실행"] --> B["Step 실행"]
+    B --> C["ItemReader"]
+    C --> D["ItemProcessor"]
+    D --> E["ItemWriter"]
+    E --> F["Chunk Commit"]
+    F --> G{"처리할 데이터 존재?"}
+    G -->|"예"| C
+    G -->|"아니요"| H["Step 종료"]
+```
+
+데이터가 정상적이라면 이러한 구조만으로 충분합니다.
+
+하지만 실제 운영 환경에서는 다양한 오류가 발생할 수 있습니다.
+
+예를 들어 고객 데이터 10만 건을 처리하는 과정에서 특정 데이터의 형식이 잘못되었거나, 데이터베이스에 일시적인 장애가 발생할 수 있습니다.
+
+이러한 오류가 발생할 때마다 전체 Step을 실패시키는 것은 비효율적일 수 있습니다.
+
+반면 모든 오류를 무시하고 작업을 계속하는 것도 위험합니다.
+
+따라서 Spring Batch는 오류 유형과 발생 위치에 따라 서로 다른 처리 정책을 적용할 수 있도록 **Fault Tolerance(내결함성)** 기능을 제공합니다.
+
+대표적인 기능이 Skip과 Retry입니다.
+
+**Skip은 처리할 수 없는 Item을 건너뛰는 기능이고, Retry는 실패한 작업을 다시 실행하는 기능입니다.**
+
+그런데 두 기능은 ItemReader, ItemProcessor, ItemWriter에서 동일하게 동작하지 않습니다.
+
+이유는 각 구성 요소의 역할과 처리 단위가 다르기 때문입니다.
+
+ItemReader는 데이터를 한 건씩 읽습니다.
+
+ItemProcessor는 전달받은 Item을 한 건씩 가공합니다.
+
+반면 ItemWriter는 여러 Item이 포함된 Chunk를 전달받아 처리합니다.
+
+따라서 같은 예외가 발생하더라도 어느 단계에서 발생했는지에 따라 복구 과정이 달라집니다.
+
+이번에는 Spring Batch의 Skip과 Retry가 실제 내부에서 어떤 과정을 거쳐 실행되는지 살펴보겠습니다.
+
+---
+
+### 개념
+
+#### Skip과 Retry의 역할
+
+Skip과 Retry는 모두 Spring Batch의 내결함성 기능이지만, 해결하려는 문제가 다릅니다.
+
+| 구분 | Skip | Retry |
+|---|---|---|
+| 목적 | 오류가 발생한 데이터 제외 | 실패한 작업 재실행 |
+| 주요 판단 기준 | SkipPolicy | RetryPolicy |
+| 제한 설정 | skipLimit | retryLimit |
+| 처리 대상 | 제외 가능한 Item | 재시도 가능한 작업 |
+| 정상 종료 조건 | 오류 데이터가 허용 범위 내에서 제외됨 | 재시도 중 작업 성공 |
+| 한계 | 데이터 누락 가능성 | 중복 실행 및 처리 시간 증가 |
+| 대표 사례 | 잘못된 데이터 형식 | 일시적인 네트워크 오류 |
+
+예를 들어 다음과 같은 데이터가 있다고 가정하겠습니다.
+
+```text
+item1
+item2
+item3
+item4
+item5
+```
+
+item3에서 예외가 발생했습니다.
+
+Skip을 적용하면 다음과 같이 처리할 수 있습니다.
+
+```text
+item1 → 정상 처리
+item2 → 정상 처리
+item3 → Skip
+item4 → 정상 처리
+item5 → 정상 처리
+```
+
+반면 Retry를 적용하면 다음과 같습니다.
+
+```text
+item1 → 정상 처리
+item2 → 정상 처리
+item3 → 첫 번째 실행 실패
+item3 → 재시도
+item3 → 정상 처리
+item4 → 정상 처리
+item5 → 정상 처리
+```
+
+Skip은 해당 Item을 제외합니다.
+
+Retry는 동일한 Item의 처리를 다시 시도합니다.
+
+따라서 두 기능은 서로 다른 책임을 가지고 있으며 함께 사용할 수도 있습니다.
+
+---
+
+### 왜 Skip과 Retry의 내부 구조를 이해해야 하는가?
+
+#### 같은 예외라도 발생 위치에 따라 복구 과정이 달라지기 때문
+
+다음과 같은 상황을 가정하겠습니다.
+
+```text
+Chunk Size = 5
+
+Input Chunk = [1, 2, 3, 4, 5]
+```
+
+첫 번째 상황에서는 Reader가 세 번째 데이터를 읽는 과정에서 예외를 발생시킵니다.
+
+```text
+read() → 1
+read() → 2
+read() → Exception
+```
+
+이때는 데이터를 정상적으로 반환하지 못했습니다.
+
+따라서 문제가 발생한 Item을 Chunk에 추가할 수 없습니다.
+
+두 번째 상황에서는 Processor가 세 번째 데이터를 처리하다가 예외를 발생시킵니다.
+
+```text
+Input Chunk = [1, 2, 3, 4, 5]
+
+process(1) → 성공
+process(2) → 성공
+process(3) → Exception
+```
+
+이 경우에는 이미 데이터 3이 Chunk에 포함되어 있습니다.
+
+따라서 Processor에서 해당 Item을 제외하거나 다시 처리할 수 있습니다.
+
+세 번째 상황에서는 Writer가 데이터를 저장하다가 예외를 발생시킵니다.
+
+```text
+write([1, 2, 3, 4, 5])
+    │
+    ▼
+Exception
+```
+
+이때 Spring Batch는 Writer의 예외 정보만으로 어느 Item이 실제 실패 원인인지 항상 판단할 수 있는 것은 아닙니다.
+
+따라서 Writer에서는 실패한 Chunk를 다시 검사하는 별도의 복구 작업이 필요합니다.
+
+결국 **Reader, Processor, Writer의 입력 단위와 상태 관리 방식이 다르기 때문에 Skip과 Retry도 서로 다른 방식으로 구현됩니다.**
+
+---
+
+### 주요 특징
+
+#### Spring Batch 버전에 따른 아키텍처 차이
+
+먼저 두 가지 구현 구조를 구분해야 합니다.
+
+Spring Batch 5.x에서는 다음과 같은 클래스들이 Chunk 처리와 Fault Tolerance를 담당합니다.
+
+| 구성 요소 | Spring Batch 5.x 기존 구현 |
+|---|---|
+| Step 실행 | TaskletStep |
+| Step 반복 처리 | RepeatTemplate |
+| Chunk 처리 | ChunkOrientedTasklet |
+| 기본 Chunk 데이터 제공 | SimpleChunkProvider |
+| Fault Tolerance Reader 처리 | FaultTolerantChunkProvider |
+| 기본 Chunk 데이터 가공 및 저장 | SimpleChunkProcessor |
+| Fault Tolerance Processor/Writer 처리 | FaultTolerantChunkProcessor |
+| 재시도 | Spring Retry의 RetryTemplate |
+| 재시도 상태 관리 | RetryContext, RetryState, RetryContextCache |
+| Skip 정책 | SkipPolicy |
+| Retry 정책 | RetryPolicy |
+
+이 구조에서는 RepeatTemplate과 RetryTemplate이 중요한 역할을 합니다.
+
+반면 Spring Batch 6.x에서는 새로운 `ChunkOrientedStep`이 도입되었습니다.
+
+새로운 구현은 기존 ChunkOrientedTasklet 중심의 구조를 대체하기 위한 것입니다.
+
+또한 Spring Framework의 Retry 기능을 이용하면서 재시도 방식에도 변화가 생겼습니다.
+
+| 구분 | Spring Batch 5.x 기존 구현 | Spring Batch 6.x 새로운 구현 |
+|---|---|---|
+| 핵심 Chunk 구현 | ChunkOrientedTasklet | ChunkOrientedStep |
+| Fault Tolerance 처리 | Provider와 Processor 확장 | ChunkOrientedStep 중심 |
+| Retry 기반 | Spring Retry | Spring Framework Retry |
+| Retry 상태 | Stateful Retry | Stateless Retry |
+| Processor 재시도 | 트랜잭션 롤백 후 재처리 가능 | 실패한 호출 위치에서 재시도 |
+| Writer 재시도 | Chunk 롤백 후 재처리 가능 | 동일 Chunk 트랜잭션 안에서 재시도 가능 |
+| Reader Retry | 기존 구조에서 일반적인 Step Retry 대상으로 사용하지 않음 | 지원 |
+| Writer Skip | 실패 Chunk 복구 처리 | Chunk Scanning |
+
+Spring Batch 6.x에서도 기존 Chunk 처리 API가 남아 있는 버전이 있으므로, 정확한 동작은 **라이브러리 버전뿐 아니라 실제 사용하는 Step Builder와 구현체**를 기준으로 판단해야 합니다.
+
+이제 먼저 기존 Spring Batch 5.x 구조를 살펴보고, 이후 새로운 구현과 비교하겠습니다.
+
+---
+
+### ItemReader의 Skip Architecture
+
+#### ItemReader의 기본 역할
+
+ItemReader는 데이터를 한 건씩 읽어 반환합니다.
+
+다음과 같은 Reader가 있다고 가정하겠습니다.
+
+```java
+public class CustomerItemReader implements ItemReader<Customer> {
+
+    @Override
+    public Customer read() throws Exception {
+
+        return customerRepository.findNextCustomer();
+    }
+}
+```
+
+Spring Batch는 Reader를 반복적으로 호출하여 Chunk를 구성합니다.
+
+예를 들어 Chunk Size가 5라면 다음과 같이 동작합니다.
+
+```text
+read() → customer1
+read() → customer2
+read() → customer3
+read() → customer4
+read() → customer5
+```
+
+이렇게 읽은 데이터는 하나의 Chunk에 담깁니다.
+
+```text
+Chunk<Customer>
+
+[
+    customer1,
+    customer2,
+    customer3,
+    customer4,
+    customer5
+]
+```
+
+일반적인 Reader에서는 데이터가 더 이상 존재하지 않으면 null을 반환합니다.
+
+```java
+return null;
+```
+
+Spring Batch는 이 반환값을 통해 입력 데이터의 종료 여부를 판단합니다.
+
+---
+
+#### Spring Batch 5.x의 Reader 내부 구조
+
+기존 Spring Batch의 Reader 처리 흐름은 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["TaskletStep"] --> B["RepeatTemplate"]
+    B --> C["ChunkOrientedTasklet"]
+    C --> D["FaultTolerantChunkProvider"]
+
+    D --> E["SimpleChunkProvider 기반 읽기"]
+    E --> F["RepeatTemplate"]
+    F --> G["ItemReader.read()"]
+
+    G --> H{"예외 발생?"}
+
+    H -->|"아니요"| I["Item을 Chunk에 추가"]
+    I --> J{"Chunk 완료?"}
+
+    J -->|"아니요"| F
+    J -->|"예"| K["Chunk 반환"]
+
+    H -->|"예"| L["SkipPolicy 확인"]
+
+    L --> M{"Skip 가능?"}
+
+    M -->|"예"| N["Read Skip 처리"]
+    N --> F
+
+    M -->|"아니요"| O["예외 전파"]
+    O --> P["Step 실패"]
+```
+
+이 구조에서 중요한 클래스는 `FaultTolerantChunkProvider`입니다.
+
+`FaultTolerantChunkProvider`는 `SimpleChunkProvider`를 확장한 구현체입니다.
+
+기본적인 데이터 읽기 기능에 오류 처리 정책을 추가합니다.
+
+```mermaid
+classDiagram
+    class SimpleChunkProvider {
+        +provide()
+        +read()
+    }
+
+    class FaultTolerantChunkProvider {
+        +read()
+        +setSkipPolicy()
+        +setRollbackClassifier()
+    }
+
+    SimpleChunkProvider <|-- FaultTolerantChunkProvider
+```
+
+정상적인 데이터라면 ItemReader가 반환한 Item을 Chunk에 추가합니다.
+
+반면 예외가 발생하면 SkipPolicy를 이용해 해당 오류를 건너뛸 수 있는지 판단합니다.
+
+Spring Batch 5.2의 공식 API에서도 `FaultTolerantChunkProvider`가 SimpleChunkProvider를 확장하고, Reader의 Skip 정책을 처리하도록 구성되어 있음을 확인할 수 있습니다.
+
+---
+
+### Reader에서 Skip이 발생하는 과정
+
+다음과 같은 데이터를 읽는다고 가정하겠습니다.
+
+```text
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+```
+
+Chunk Size는 5입니다.
+
+그런데 네 번째 데이터를 읽는 과정에서 예외가 발생하도록 구성하겠습니다.
+
+```java
+public class NumberItemReader implements ItemReader<Integer> {
+
+    private int index = 0;
+
+    @Override
+    public Integer read() {
+
+        int current = ++index;
+
+        if (current > 10) {
+            return null;
+        }
+
+        if (current == 4) {
+
+            throw new InvalidRecordException(
+                    "4번 데이터 오류"
+            );
+        }
+
+        return current;
+    }
+}
+```
+
+이 Reader는 다음과 같이 동작합니다.
+
+```text
+read() → 1
+
+read() → 2
+
+read() → 3
+
+read() → Exception
+
+read() → 5
+
+read() → 6
+```
+
+네 번째 호출에서 예외가 발생합니다.
+
+이때 다음과 같은 Skip 설정이 존재한다고 가정하겠습니다.
+
+```java
+.faultTolerant()
+.skip(InvalidRecordException.class)
+.skipLimit(1)
+```
+
+Spring Batch는 예외 유형과 Skip Limit을 확인합니다.
+
+해당 예외가 Skip 가능한 유형이고 제한을 초과하지 않았다면 Read Skip으로 처리합니다.
+
+이후 Reader를 다시 호출합니다.
+
+이번 예제에서는 예외가 발생하기 전에 내부 index가 증가했기 때문에 다음 호출에서 5를 반환합니다.
+
+따라서 첫 번째 Chunk에는 다음 데이터가 포함될 수 있습니다.
+
+```text
+Chunk Size = 5
+
+Input Chunk = [1, 2, 3, 5, 6]
+```
+
+여기서 중요한 사실이 있습니다.
+
+**Reader에서 한 건이 Skip되었다고 해서 반드시 해당 Chunk의 Item 수가 하나 줄어드는 것은 아닙니다.**
+
+Reader는 설정된 Chunk Size만큼 정상적인 데이터를 수집하려고 계속 읽을 수 있습니다.
+
+따라서 오류가 발생한 데이터를 제외하더라도 이후 데이터가 충분하다면 Chunk Size를 채울 수 있습니다.
+
+반면 입력 데이터가 종료되었다면 Chunk Size보다 적은 데이터가 포함될 수 있습니다.
+
+---
+
+### Reader Skip에서 주의해야 할 점
+
+앞선 예제에서는 네 번째 데이터에서 예외가 발생한 후 다음 호출에서 다섯 번째 데이터를 읽었습니다.
+
+하지만 이러한 동작이 모든 Reader에서 보장되는 것은 아닙니다.
+
+예를 들어 다음과 같은 코드를 생각해 보겠습니다.
+
+```java
+@Override
+public Customer read() {
+
+    Customer customer = repository.findNext();
+
+    validate(customer);
+
+    return customer;
+}
+```
+
+repository.findNext()가 내부 조회 위치를 이미 이동시킨 다음 validate()에서 예외가 발생했다면, 다음 read() 호출에서 다른 데이터가 반환될 수 있습니다.
+
+반면 내부 위치가 이동하지 않았다면 같은 데이터에서 다시 예외가 발생할 수 있습니다.
+
+따라서 Reader의 Skip이나 Retry를 설계할 때는 다음 세 가지를 구분해야 합니다.
+
+| 상황 | 다음 read() 결과 |
+|---|---|
+| 예외 발생 전에 읽기 위치가 이동함 | 다음 데이터가 반환될 수 있음 |
+| 예외가 발생해도 읽기 위치를 유지함 | 동일 데이터에 다시 접근할 수 있음 |
+| Reader 상태가 손상됨 | 재호출 자체가 실패할 수 있음 |
+
+특히 **SkipPolicy는 Reader의 내부 커서를 직접 이동시키는 기능이 아닙니다.**
+
+Skip은 예외를 허용하고 처리를 이어가도록 결정할 뿐입니다.
+
+실제 데이터 위치는 Reader 구현체가 관리합니다.
+
+Spring Batch 공식 문서도 Reader의 재시도 결과가 Reader 자체의 상태 관리 방식에 따라 달라진다는 점을 명시합니다.
+
+---
+
+### ItemReader의 Retry 지원 여부
+
+이 부분은 Spring Batch 버전을 구분해서 이해해야 합니다.
+
+기존 Spring Batch 5.x의 FaultTolerantChunkProvider 중심 구조에서는 Reader의 Skip 처리가 핵심이었습니다.
+
+기존 Stateful Retry는 주로 Processor와 Writer의 재시도를 관리하는 데 사용되었습니다.
+
+하지만 Spring Batch 6.x의 새로운 ChunkOrientedStep에서는 Reader의 Retry도 지원합니다.
+
+다음과 같이 설정할 수 있습니다.
+
+```java
+return new StepBuilder("step", jobRepository)
+        .<Customer, Customer>chunk(10)
+        .transactionManager(transactionManager)
+        .reader(reader)
+        .processor(processor)
+        .writer(writer)
+        .faultTolerant()
+        .retry(TransientReadException.class)
+        .retryLimit(2)
+        .build();
+```
+
+새로운 Chunk 처리 모델에서는 Reader에서 예외가 발생하면 설정된 RetryPolicy에 따라 read()를 다시 호출할 수 있습니다.
+
+하지만 이때도 Reader의 내부 위치가 중요합니다.
+
+예를 들어 네트워크 오류로 데이터 조회 자체가 실패한 경우에는 Retry가 효과적일 수 있습니다.
+
+반면 데이터가 이미 소비된 상태에서 예외가 발생했다면 다음 read()가 원래 데이터를 다시 반환하지 않을 수 있습니다.
+
+따라서 최신 Spring Batch에서 Reader Retry를 지원한다고 해서 모든 Reader가 안전하게 재시도할 수 있는 것은 아닙니다.
+
+---
+
+### ItemProcessor의 Skip & Retry Architecture
+
+#### ItemProcessor의 기본 역할
+
+ItemProcessor는 Reader가 전달한 데이터를 가공하거나 검증합니다.
+
+대표적인 메서드는 다음과 같습니다.
+
+```java
+O process(I item) throws Exception;
+```
+
+Input과 Output 타입은 서로 다를 수 있습니다.
+
+예를 들어 다음과 같이 사용할 수 있습니다.
+
+```java
+public class CustomerItemProcessor
+        implements ItemProcessor<Customer, CustomerDto> {
+
+    @Override
+    public CustomerDto process(Customer customer) {
+
+        return new CustomerDto(
+                customer.getId(),
+                customer.getName()
+        );
+    }
+}
+```
+
+ItemProcessor는 한 번의 process() 호출에서 하나의 Item을 처리합니다.
+
+따라서 특정 Item에서 예외가 발생하면 어떤 Item의 처리에 실패했는지 식별하기가 상대적으로 쉽습니다.
+
+---
+
+### Spring Batch 5.x의 Processor 내부 구조
+
+기존 Spring Batch에서는 `FaultTolerantChunkProcessor`가 Processor와 Writer의 Fault Tolerance를 담당합니다.
+
+`FaultTolerantChunkProcessor`는 `SimpleChunkProcessor`를 확장한 구현체입니다.
+
+```mermaid
+classDiagram
+    class SimpleChunkProcessor {
+        +process()
+        +transform()
+        +write()
+    }
+
+    class FaultTolerantChunkProcessor {
+        +transform()
+        +write()
+        +setProcessSkipPolicy()
+        +setWriteSkipPolicy()
+        +setRollbackClassifier()
+    }
+
+    SimpleChunkProcessor <|-- FaultTolerantChunkProcessor
+```
+
+여기서 주목할 부분은 `transform()`과 `write()`입니다.
+
+Processor의 처리와 Writer의 처리는 서로 다른 메서드로 나뉘며, 각 과정에서 발생하는 예외에 대해 서로 다른 정책을 적용할 수 있습니다.
+
+기존 구현에서는 Spring Retry 기반의 재시도 기능을 활용하여 Processor를 다시 실행합니다.
+
+Spring Batch 5.2 API에서도 `FaultTolerantChunkProcessor`가 Processor와 Writer의 Fault Tolerance 기능을 제공하는 구현체로 설명됩니다.
+
+---
+
+### Processor의 Retry 실행 흐름
+
+다음 Chunk를 가정하겠습니다.
+
+```text
+Input Chunk
+
+[0, 1, 2, 3, 4]
+```
+
+Processor는 데이터를 순서대로 처리합니다.
+
+```text
+process(0) → 성공
+
+process(1) → 성공
+
+process(2) → 예외 발생
+```
+
+이때 Retry가 설정되어 있다고 가정하겠습니다.
+
+```java
+.retry(RetryableItemException.class)
+.retryLimit(2)
+```
+
+Spring Batch 5.x의 기존 Chunk 구현에서 `retryLimit(2)`는 최초 실행을 포함한 최대 두 번의 시도를 의미합니다.
+
+Processor에서 예외가 발생하면 재시도 가능 여부를 확인합니다.
+
+```mermaid
+flowchart TD
+    A["FaultTolerantChunkProcessor"] --> B["ItemProcessor.process(item)"]
+
+    B --> C{"예외 발생?"}
+
+    C -->|"아니요"| D["다음 Item 처리"]
+
+    C -->|"예"| E["RetryPolicy 확인"]
+
+    E --> F{"재시도 가능?"}
+
+    F -->|"예"| G["Retry 상태 기록"]
+    G --> H["기존 Stateful Retry 처리"]
+    H --> I["트랜잭션 Rollback"]
+    I --> J["Chunk 재처리"]
+    J --> B
+
+    F -->|"아니요"| K["Recovery 경로"]
+    K --> L["SkipPolicy 확인"]
+```
+
+여기서 중요한 부분은 예외 발생 이후의 재처리 범위입니다.
+
+기존 Stateful Retry에서는 예외를 외부로 전파하여 Chunk 트랜잭션을 롤백하고, 다음 트랜잭션에서 같은 Chunk를 다시 처리할 수 있습니다.
+
+이때 앞서 정상 처리한 Item의 Processor도 다시 호출될 수 있습니다.
+
+예를 들어 다음과 같은 흐름입니다.
+
+```text
+첫 번째 실행
+
+process(0) → 성공
+process(1) → 성공
+process(2) → 실패
+```
+
+롤백 이후 다음과 같이 다시 실행될 수 있습니다.
+
+```text
+두 번째 실행
+
+process(0) → 성공
+process(1) → 성공
+process(2) → 실패
+```
+
+중요한 점은 **ItemReader가 반드시 0부터 다시 읽는다는 의미가 아니라는 사실**입니다.
+
+일반적인 비트랜잭션 Reader에서는 이미 읽어 둔 Chunk를 보관하고 재사용할 수 있습니다.
+
+즉, Reader의 데이터 조회와 Processor의 재실행은 서로 다른 개념입니다.
+
+---
+
+### Processor Retry에서 RetryContext의 역할
+
+Stateful Retry에서는 동일한 Item이 여러 번 처리되더라도 이전 재시도 상태를 유지할 수 있어야 합니다.
+
+이를 위해 RetryContext, RetryState, RetryContextCache를 사용합니다.
+
+예를 들어 다음과 같은 상황입니다.
+
+```text
+item2
+
+첫 번째 실행 → 실패
+```
+
+이때 RetryContext에 실패 상태가 기록됩니다.
+
+```text
+RetryState Key = item2
+
+RetryContext
+    retryCount = 1
+    lastThrowable = RetryableItemException
+```
+
+Chunk 트랜잭션이 롤백되어 다시 처리되더라도 해당 Item의 Key를 이용하여 이전 RetryContext를 조회할 수 있습니다.
+
+```text
+item2 재처리
+
+RetryState Key = item2
+
+기존 RetryContext 조회
+
+retryCount = 1
+```
+
+이러한 구조를 통해 Spring Batch는 동일한 Item이 이미 실패한 이력이 있다는 사실을 확인할 수 있습니다.
+
+다른 Item은 별도의 재시도 상태를 가질 수 있습니다.
+
+```text
+item0 → Retry Count 0
+
+item1 → Retry Count 0
+
+item2 → Retry Count 1
+
+item3 → 아직 처리하지 않음
+```
+
+따라서 Retry Limit은 Step 전체의 단일 실패 횟수로 관리되는 것이 아니라 해당 재시도 작업의 상태를 기준으로 판단합니다.
+
+---
+
+### Processor에서 Retry Limit을 초과한 경우
+
+이번에는 item2가 두 번 모두 실패했다고 가정하겠습니다.
+
+```text
+item2
+
+1차 실행 → 실패
+
+2차 실행 → 실패
+
+Retry Limit 소진
+```
+
+이제 더 이상 RetryCallback을 실행할 수 없습니다.
+
+기존 Spring Retry의 RetryTemplate은 재시도 소진에 대한 후속 처리 경로로 진행합니다.
+
+Spring Batch의 기존 FaultTolerantChunkProcessor에서는 이 과정에서 SkipPolicy를 확인할 수 있습니다.
+
+```mermaid
+flowchart TD
+    A["ItemProcessor 예외"] --> B["RetryPolicy 확인"]
+
+    B --> C{"Retry 가능?"}
+
+    C -->|"예"| D["Item 재시도"]
+    D --> A
+
+    C -->|"아니요"| E["RecoveryCallback"]
+
+    E --> F["SkipPolicy.shouldSkip()"]
+
+    F --> G{"Skip 가능?"}
+
+    G -->|"예"| H["해당 Item 제외"]
+
+    H --> I["다음 Item 처리"]
+
+    G -->|"아니요"| J["예외 전파"]
+    J --> K["Step 실패"]
+```
+
+여기서 SkipPolicy가 true를 반환하면 해당 Item을 최종 처리 대상에서 제외할 수 있습니다.
+
+반면 Skip 대상이 아니거나 Skip Limit을 초과했다면 예외가 전파되어 Step이 실패할 수 있습니다.
+
+---
+
+### Processor에서 Skip된 Item은 어떻게 처리되는가?
+
+다음과 같은 Chunk를 생각해 보겠습니다.
+
+```text
+[0, 1, 2, 3, 4]
+```
+
+item2를 처리할 때 계속 예외가 발생합니다.
+
+Retry를 모두 소진한 후 Skip이 허용되었다고 가정하겠습니다.
+
+이 경우 item2는 이후의 처리 대상에서 제외됩니다.
+
+```text
+[0, 1, 3, 4]
+```
+
+그리고 다음 Item을 처리합니다.
+
+```text
+process(3)
+```
+
+여기서 item3도 예외를 발생시킨다고 가정하겠습니다.
+
+item3 역시 Retry를 모두 소진한 후 Skip할 수 있습니다.
+
+결과적으로 다음 데이터가 남습니다.
+
+```text
+[0, 1, 4]
+```
+
+이 데이터가 최종적으로 Writer에 전달됩니다.
+
+```text
+ItemWriter.write()
+
+[0, 1, 4]
+```
+
+이러한 방식으로 Retry를 모두 소진한 Item을 Skip하여 전체 Step을 계속 진행할 수 있습니다.
+
+다만 **Skip이 허용되었다는 사실과 트랜잭션이 정상적으로 Commit되었다는 사실은 구분해야 합니다.**
+
+이후 Writer에서 오류가 발생하거나 다른 예외가 발생한다면 해당 Chunk가 롤백될 수 있습니다.
+
+---
+
+### Spring Batch 6.x에서 Processor Retry는 어떻게 달라졌는가?
+
+Spring Batch 6.x의 새로운 ChunkOrientedStep에서는 Stateless Retry를 사용합니다.
+
+이 방식에서는 실패한 Processor 호출을 현재 위치에서 다시 실행할 수 있습니다.
+
+예를 들어 다음과 같습니다.
+
+```text
+process(0) → 성공
+
+process(1) → 성공
+
+process(2) → 실패
+
+process(2) → 재시도
+
+process(2) → 성공
+
+process(3) → 성공
+```
+
+Processor가 실패하더라도 모든 경우에 Chunk의 첫 번째 Item부터 다시 처리하지 않습니다.
+
+동일한 Chunk 트랜잭션 안에서 실패한 Processor 호출을 재시도할 수 있기 때문입니다.
+
+이 차이는 매우 중요합니다.
+
+| 상황 | 기존 Stateful Retry | 새로운 Stateless Retry |
+|---|---|---|
+| Processor 예외 | Chunk 롤백 및 재처리 가능 | 실패한 호출 위치에서 재시도 |
+| 정상 처리한 앞선 Item | 재처리될 수 있음 | 일반적인 Retry에서는 다시 호출할 필요 없음 |
+| Retry 상태 | Key 기반 상태 유지 | 현재 호출의 재시도 상태 |
+| 트랜잭션 | 재시도 사이 Rollback 가능 | 같은 Chunk 트랜잭션에서 재시도 가능 |
+
+다만 새로운 구현에서도 Writer 오류로 Chunk Scanning이 발생하면 Processor가 다시 호출될 수 있습니다.
+
+따라서 **Spring Batch 6.x에서도 Processor가 항상 한 번만 실행된다고 가정해서는 안 됩니다.**
+
+---
+
+### ItemWriter의 Skip & Retry Architecture
+
+#### ItemWriter의 기본 역할
+
+ItemWriter는 Processor가 반환한 결과를 저장합니다.
+
+일반적으로 하나의 Chunk를 전달받아 처리합니다.
+
+Spring Batch 5.x와 6.x의 ItemWriter는 모두 Chunk 기반 데이터를 처리하지만, 사용하는 내부 패키지와 구현 방식에는 차이가 있습니다.
+
+예를 들어 다음과 같은 데이터가 전달되었다고 가정하겠습니다.
+
+```text
+Output Chunk
+
+[
+    item1,
+    item2,
+    item3,
+    item4,
+    item5
+]
+```
+
+Writer는 이 데이터를 저장합니다.
+
+```java
+@Override
+public void write(Chunk<? extends Customer> chunk) {
+
+    for (Customer customer : chunk) {
+
+        customerRepository.save(customer);
+    }
+}
+```
+
+그런데 item3을 저장하는 과정에서 예외가 발생한다면 어떻게 될까요?
+
+```text
+item1 → 저장 성공
+
+item2 → 저장 성공
+
+item3 → 예외 발생
+
+item4 → 처리되지 않음
+
+item5 → 처리되지 않음
+```
+
+이 경우 Writer가 여러 Item을 저장하는 도중 예외가 발생했습니다.
+
+따라서 Processor보다 복구 과정이 복잡해집니다.
+
+---
+
+### Writer에서 Retry가 발생하는 과정
+
+먼저 Writer에 Retry를 적용한 상황을 살펴보겠습니다.
+
+```java
+.faultTolerant()
+.retry(TransientWriteException.class)
+.retryLimit(2)
+```
+
+Writer가 Chunk를 저장하다가 예외를 발생시켰습니다.
+
+이때 RetryPolicy가 해당 예외를 재시도할 수 있다고 판단하면 Writer를 다시 실행합니다.
+
+```mermaid
+flowchart TD
+    A["ItemWriter.write(Chunk)"] --> B{"예외 발생?"}
+
+    B -->|"아니요"| C["Chunk 처리 완료"]
+
+    B -->|"예"| D["RetryPolicy 확인"]
+
+    D --> E{"Retry 가능?"}
+
+    E -->|"예"| F["ItemWriter 재실행"]
+    F --> A
+
+    E -->|"아니요"| G["SkipPolicy 확인"]
+
+    G --> H{"Skip 가능?"}
+
+    H -->|"예"| I["Chunk 복구 처리"]
+    H -->|"아니요"| J["Step 실패"]
+```
+
+여기서 중요한 차이가 있습니다.
+
+Processor는 Item 하나를 전달받습니다.
+
+반면 Writer는 Chunk 전체를 전달받습니다.
+
+따라서 Writer의 Retry는 기본적으로 실패한 Writer 호출을 다시 실행하는 것이며, 해당 호출에 전달된 Chunk가 재시도 대상이 됩니다.
+
+Spring Batch 6.x의 새로운 Chunk 처리 모델에서는 Writer의 Retry Limit도 개별 Item이 아니라 Writer에 전달된 Chunk 단위로 관리됩니다.
+
+---
+
+### Writer에서 Skip이 복잡한 이유
+
+Processor에서는 다음과 같이 Item 하나씩 처리합니다.
+
+```text
+process(item1)
+
+process(item2)
+
+process(item3)
+```
+
+따라서 item2에서 예외가 발생하면 실패한 Item을 알 수 있습니다.
+
+하지만 Writer에서는 다음과 같이 호출됩니다.
+
+```text
+write([item1, item2, item3])
+```
+
+이 경우 예외가 발생했다는 사실만으로 어떤 Item이 실패했는지 항상 판단할 수 있는 것은 아닙니다.
+
+예를 들어 다음과 같은 Writer를 생각해 보겠습니다.
+
+```java
+@Override
+public void write(Chunk<? extends Integer> chunk) {
+
+    for (Integer item : chunk) {
+
+        jdbcTemplate.update(
+                "INSERT INTO processed_items(value) VALUES (?)",
+                item
+        );
+    }
+}
+```
+
+중간에 데이터베이스 제약 조건 오류가 발생했다고 가정하겠습니다.
+
+Writer는 하나의 Chunk를 전달받았지만 내부에서는 여러 INSERT가 수행될 수 있습니다.
+
+이때 Spring Batch가 예외를 받은 것만으로 실패한 Item을 항상 정확하게 식별할 수는 없습니다.
+
+이 문제를 해결하기 위한 대표적인 방식이 **Chunk Scanning**입니다.
+
+---
+
+### Chunk Scanning이란?
+
+Chunk Scanning은 Writer에서 실패한 Chunk를 다시 처리하면서 문제가 있는 Item을 식별하는 복구 방식입니다.
+
+예를 들어 다음과 같은 Chunk가 있다고 가정하겠습니다.
+
+```text
+[1, 2, 3, 4, 5]
+```
+
+Writer가 전체 Chunk를 저장하는 과정에서 예외가 발생했습니다.
+
+```text
+write([1, 2, 3, 4, 5])
+
+→ Exception
+```
+
+해당 예외가 Skip 대상이라면 Spring Batch는 실패한 Chunk 트랜잭션을 롤백하고 복구 작업을 수행할 수 있습니다.
+
+Spring Batch 6.x에서는 Chunk Scanning을 통해 각 Item을 별도의 트랜잭션에서 다시 처리합니다.
+
+```text
+write([1]) → 성공 → Commit
+
+write([2]) → 성공 → Commit
+
+write([3]) → 실패 → Rollback → Skip
+
+write([4]) → 성공 → Commit
+
+write([5]) → 성공 → Commit
+```
+
+이렇게 하면 문제가 있는 item3만 제외하고 나머지를 저장할 수 있습니다.
+
+전체 구조는 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["write([1,2,3,4,5])"] --> B["예외 발생"]
+
+    B --> C["Chunk 트랜잭션 Rollback"]
+
+    C --> D["Chunk Scanning 시작"]
+
+    D --> E["write([1])"]
+    E --> F["Commit"]
+
+    F --> G["write([2])"]
+    G --> H["Commit"]
+
+    H --> I["write([3])"]
+
+    I --> J{"예외 발생?"}
+
+    J -->|"예"| K["Rollback"]
+    K --> L["SkipPolicy 확인"]
+
+    L --> M{"Skip 가능?"}
+
+    M -->|"예"| N["item3 Skip"]
+
+    M -->|"아니요"| O["Step 실패"]
+
+    N --> P["write([4])"]
+    P --> Q["Commit"]
+
+    Q --> R["write([5])"]
+    R --> S["Commit"]
+```
+
+Spring Batch 공식 문서에서는 Writer 오류가 Skip 가능한 경우 Chunk 트랜잭션을 롤백한 뒤 각 Item을 개별 트랜잭션에서 재처리하는 방식을 설명하고 있습니다.
+
+---
+
+### 기존 doScan()과 새로운 Chunk Scanning의 차이
+
+Spring Batch 5.x의 기존 FaultTolerantChunkProcessor에서는 Writer 오류 이후 `doScan()`을 통한 복구 흐름을 이해하는 것이 중요합니다.
+
+기존 구현의 주요 흐름은 다음과 같습니다.
+
+```text
+FaultTolerantChunkProcessor
+    │
+    ▼
+ItemWriter
+    │
+    ▼
+예외 발생
+    │
+    ▼
+RetryTemplate
+    │
+    ▼
+Retry 소진
+    │
+    ▼
+RecoveryCallback
+    │
+    ▼
+doScan()
+    │
+    ▼
+실패한 Item 확인
+    │
+    ▼
+Skip 또는 예외 전파
+```
+
+이러한 구조는 기존 Stateful Retry와 결합됩니다.
+
+반면 새로운 ChunkOrientedStep은 동일한 클래스 구조에 의존하지 않습니다.
+
+따라서 Spring Batch 6.x에서 반드시 기존 `FaultTolerantChunkProcessor.doScan()`이 호출된다고 이해하면 안 됩니다.
+
+**두 구현 모두 실패한 Chunk에서 문제 Item을 분리하여 처리할 수 있지만, 내부 클래스를 구성하는 방식과 재시도·트랜잭션 처리 구조에는 차이가 있습니다.**
+
+---
+
+### Writer의 Retry와 트랜잭션 문제
+
+Writer의 Retry를 이해할 때 가장 중요한 부분은 트랜잭션입니다.
+
+다음과 같은 상황을 가정하겠습니다.
+
+```text
+Chunk Size = 3
+
+Input Chunk = [1, 2, 3]
+```
+
+Writer가 데이터를 저장합니다.
+
+```text
+INSERT 1 → 성공
+
+INSERT 2 → 성공
+
+INSERT 3 → 예외 발생
+```
+
+이때 동일한 트랜잭션 안에서 Writer를 다시 호출하면 어떻게 될까요?
+
+```text
+Retry
+
+INSERT 1 → 다시 실행
+
+INSERT 2 → 다시 실행
+
+INSERT 3 → 다시 실행
+```
+
+만약 앞선 INSERT의 결과가 트랜잭션 안에 남아 있다면 중복 INSERT가 발생할 수 있습니다.
+
+반대로 데이터베이스가 SQL 오류로 현재 트랜잭션을 실패 상태로 만들었다면 Retry를 수행해도 성공하지 못할 수 있습니다.
+
+특히 PostgreSQL이나 JPA를 사용하는 경우 이러한 문제가 중요합니다.
+
+Spring Batch 6.x의 새로운 ChunkOrientedStep에서는 Processor와 Writer의 Retry가 동일한 Chunk 트랜잭션 안에서 수행될 수 있습니다.
+
+따라서 트랜잭션이 이미 사용할 수 없는 상태라면 재시도를 반복해도 복구할 수 없습니다.
+
+공식 문서에서도 이러한 상황에서는 실패한 트랜잭션을 롤백하고 새로운 트랜잭션에서 처리하는 Skip 및 Chunk Scanning 구조를 검토하도록 설명합니다.
+
+#### Retry와 Skip을 선택하는 기준
+
+| 오류 상황 | 우선 검토할 방식 | 이유 |
+|---|---|---|
+| 외부 API 일시적 Timeout | Retry | 재시도 시 성공 가능성 |
+| Processor의 일시적 오류 | Retry | 동일 입력 재처리 가능 |
+| 데이터 형식 오류 | Skip 또는 실패 | 재시도로 해결되지 않음 |
+| Writer의 영구적 데이터 오류 | Skip 또는 실패 | 문제 Item 제외 필요 |
+| JPA flush 실패 | Rollback 및 새 트랜잭션에서 재처리 검토 | 영속성 컨텍스트 상태 문제 |
+| PostgreSQL에서 트랜잭션을 실패 상태로 만드는 오류 | Rollback 및 새 트랜잭션에서 재처리 검토 | 동일 트랜잭션의 재시도 불가 |
+| 외부 시스템에 이미 반영된 요청 | 멱등성 확인 후 처리 | 중복 실행 위험 |
+
+---
+
+### Skip Limit과 Retry Limit의 관계
+
+Skip Limit과 Retry Limit은 서로 다른 범위를 관리합니다.
+
+#### Skip Limit
+
+Skip Limit은 Step 전체에서 허용할 Skip 횟수를 제한합니다.
+
+예를 들어 다음과 같이 설정했다고 가정하겠습니다.
+
+```java
+.skipLimit(3)
+```
+
+이 설정에서는 최대 세 건의 Item을 Skip할 수 있습니다.
+
+네 번째 Skip이 필요해지면 제한을 초과합니다.
+
+Reader, Processor, Writer의 Skip 횟수는 합산됩니다.
+
+```text
+ReadSkipCount    = 1
+ProcessSkipCount = 1
+WriteSkipCount   = 1
+
+Total SkipCount  = 3
+```
+
+전체 Skip Count는 3입니다.
+
+이 상태에서 추가 Skip이 필요하면 Step이 실패할 수 있습니다.
+
+#### Retry Limit
+
+Retry Limit은 실패한 작업을 추가로 실행할 수 있는 횟수를 제한합니다.
+
+Spring Batch 6.x의 새로운 ChunkOrientedStep에서는 다음과 같이 설정합니다.
+
+```java
+.retryLimit(2)
+```
+
+이 설정은 최초 실행 이후 최대 두 번의 추가 재시도를 의미합니다.
+
+```text
+최초 실행 1회
+
+추가 Retry 2회
+
+총 실행 최대 3회
+```
+
+반면 Spring Batch 5.x의 기존 Chunk 구현에서는 최초 실행을 포함한 전체 시도 횟수로 해석했습니다.
+
+따라서 두 버전에서 같은 값을 지정해도 실행 횟수가 달라질 수 있습니다.
+
+또한 새로운 ChunkOrientedStep에서는 Reader와 Processor의 Retry가 개별 호출을 기준으로 적용되는 반면, Writer의 Retry는 Chunk를 전달받은 Writer 호출에 적용됩니다.
+
+---
+
+### 예제
+
+이번에는 Reader, Processor, Writer에서 각각 서로 다른 오류를 발생시키고 Skip과 Retry가 어떻게 동작하는지 확인하겠습니다.
+
+**실행 환경은 Spring Boot 4.2와 Spring Batch 6.1을 기준으로 구성합니다.**
+
+기존 Stateful Retry의 내부 구조는 앞에서 설명한 방식으로 이해하고, 실제 구현에서는 새로운 ChunkOrientedStep을 사용하겠습니다.
+
+#### 구현 요구사항
+
+이번 예제는 다음과 같이 구성합니다.
+
+| 구간 | 조건 | 처리 정책 |
+|---|---|---|
+| ItemReader | 숫자 3에서 예외 발생 | Skip |
+| ItemProcessor | 숫자 6을 처음 처리할 때 일시적 예외 | Retry 후 성공 |
+| ItemProcessor | 숫자 7에서 항상 예외 | Skip |
+| ItemWriter | 숫자 9를 저장할 때 항상 예외 | Skip 및 Chunk Scanning |
+| 정상 데이터 | 오류 없음 | H2 데이터베이스 저장 |
+
+전체 입력은 1부터 10까지 총 10건입니다.
+
+Chunk Size는 4로 설정합니다.
+
+Skip Limit은 3입니다.
+
+Retry Limit은 최초 실행 이후 추가 재시도 1회입니다.
+
+최종적으로 정상 저장되는 데이터는 다음과 같습니다.
+
+```text
+1
+2
+4
+5
+6
+8
+10
+```
+
+숫자 3, 7, 9는 Skip됩니다.
+
+숫자 6은 Retry를 통해 정상 처리됩니다.
+
+---
+
+#### 1. 프로젝트 구조
+
+```text
+src
+ └── main
+     ├── java
+     │   └── com/example/batch
+     │       ├── BatchApplication.java
+     │       ├── config
+     │       │   └── FaultToleranceConfig.java
+     │       └── exception
+     │           ├── BadRecordException.java
+     │           └── TransientProcessException.java
+     └── resources
+         ├── application.yml
+         └── schema.sql
+```
+
+---
+
+#### 2. Gradle 설정
+
+`build.gradle`
+
+```gradle
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '4.2.0'
+    id 'io.spring.dependency-management' version '1.1.7'
+}
+
+group = 'com.example'
+version = '0.0.1-SNAPSHOT'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-batch-jdbc'
+
+    runtimeOnly 'com.h2database:h2'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+}
+```
+
+Spring Boot 4.2.0은 Spring Batch 6.1.0을 관리합니다.
+
+따라서 별도로 Spring Batch 버전을 지정하지 않고 Spring Boot의 의존성 관리 기능을 사용하겠습니다.
+
+---
+
+#### 3. 예외 클래스 생성
+
+먼저 데이터 오류를 나타내는 예외를 생성하겠습니다.
+
+`BadRecordException.java`
+
+```java
+package com.example.batch.exception;
+
+public class BadRecordException extends RuntimeException {
+
+    public BadRecordException(String message) {
+        super(message);
+    }
+}
+```
+
+이 예외는 Skip 대상으로 사용합니다.
+
+다음으로 일시적인 처리 오류를 나타내는 예외를 생성합니다.
+
+`TransientProcessException.java`
+
+```java
+package com.example.batch.exception;
+
+public class TransientProcessException extends RuntimeException {
+
+    public TransientProcessException(String message) {
+        super(message);
+    }
+}
+```
+
+이 예외는 Retry 대상으로 사용하겠습니다.
+
+이처럼 예외를 구분하면 어떤 오류를 Skip하고 어떤 오류를 Retry할지 명확하게 결정할 수 있습니다.
+
+---
+
+#### 4. 데이터베이스 테이블 생성
+
+정상 처리된 데이터를 저장할 테이블을 생성하겠습니다.
+
+`schema.sql`
+
+```sql
+CREATE TABLE IF NOT EXISTS processed_items (
+    item_value INTEGER PRIMARY KEY
+);
+```
+
+이번 예제에서는 처리한 숫자를 그대로 저장하겠습니다.
+
+PRIMARY KEY를 설정하여 중복 데이터를 방지합니다.
+
+단, PRIMARY KEY는 중복 저장을 감지하는 장치이지, 모든 재시도 상황을 자동으로 안전하게 만드는 기능은 아닙니다.
+
+Writer가 여러 번 호출될 수 있다는 사실을 고려하여 트랜잭션과 멱등성을 함께 설계해야 합니다.
+
+---
+
+### ItemReader 구현
+
+Reader에서는 1부터 10까지 데이터를 반환하겠습니다.
+
+숫자 3을 읽을 때는 예외를 발생시키겠습니다.
+
+```java
+@Bean
+@StepScope
+public ItemReader<Integer> itemReader() {
+
+    return new ItemReader<>() {
+
+        private int index = 0;
+
+        @Override
+        public Integer read() {
+
+            int current = ++index;
+
+            if (current > 10) {
+                return null;
+            }
+
+            if (current == 3) {
+
+                throw new BadRecordException(
+                        "Reader 오류: " + current
+                );
+            }
+
+            return current;
+        }
+    };
+}
+```
+
+이 Reader는 다음과 같이 동작합니다.
+
+```text
+read() → 1
+
+read() → 2
+
+read() → Exception
+
+read() → 4
+
+read() → 5
+```
+
+숫자 3에서 예외가 발생합니다.
+
+하지만 Skip 대상으로 설정했기 때문에 해당 오류를 건너뛰고 다음 데이터를 읽을 수 있습니다.
+
+이번 구현에서는 index를 먼저 증가시키므로 다음 호출에서 4를 반환합니다.
+
+따라서 첫 번째 Chunk에는 다음 네 건이 포함됩니다.
+
+```text
+Chunk 1
+
+[1, 2, 4, 5]
+```
+
+여기서 숫자 3은 Chunk에 포함되지 않습니다.
+
+이 Reader는 동작 구조를 확인하기 위한 단순 구현입니다.
+
+실제 운영 환경에서 재시작 기능이 필요한 경우에는 읽기 위치를 ExecutionContext에 저장할 수 있는 ItemStream 기반 Reader 등을 사용하는 것이 적절합니다.
+
+---
+
+### ItemProcessor 구현
+
+이번에는 숫자 6에서 처음 한 번만 예외를 발생시키겠습니다.
+
+두 번째 실행에서는 정상적으로 처리합니다.
+
+반면 숫자 7은 항상 예외를 발생시키겠습니다.
+
+```java
+@Bean
+@StepScope
+public ItemProcessor<Integer, Integer> itemProcessor() {
+
+    AtomicBoolean firstFailure =
+            new AtomicBoolean(true);
+
+    return item -> {
+
+        if (item == 6
+                && firstFailure.compareAndSet(true, false)) {
+
+            throw new TransientProcessException(
+                    "Processor 일시적 오류: " + item
+            );
+        }
+
+        if (item == 7) {
+
+            throw new BadRecordException(
+                    "Processor 데이터 오류: " + item
+            );
+        }
+
+        return item;
+    };
+}
+```
+
+필요한 import는 다음과 같습니다.
+
+```java
+import java.util.concurrent.atomic.AtomicBoolean;
+```
+
+이 Processor는 다음과 같이 동작합니다.
+
+**숫자 6**
+
+```text
+process(6)
+    │
+    ▼
+TransientProcessException
+    │
+    ▼
+Retry
+    │
+    ▼
+process(6)
+    │
+    ▼
+정상 반환
+```
+
+**숫자 7**
+
+```text
+process(7)
+    │
+    ▼
+BadRecordException
+    │
+    ▼
+SkipPolicy 확인
+    │
+    ▼
+Process Skip
+```
+
+숫자 6은 일시적인 예외이기 때문에 재시도 후 성공합니다.
+
+숫자 7은 동일한 입력에서 항상 예외를 발생시키므로 Skip하도록 구성했습니다.
+
+이번에 사용한 AtomicBoolean은 재시도 동작을 확인하기 위한 예제용 상태입니다.
+
+실제 운영에서는 외부 시스템의 오류 응답이나 예외 유형을 기준으로 재시도해야 합니다.
+
+---
+
+### ItemWriter 구현
+
+이번에는 H2 데이터베이스에 데이터를 저장하겠습니다.
+
+단, 숫자 9를 저장하려고 하면 예외를 발생시키겠습니다.
+
+```java
+@Bean
+public ItemWriter<Integer> itemWriter(
+        JdbcTemplate jdbcTemplate
+) {
+
+    return chunk -> {
+
+        for (Integer item : chunk) {
+
+            if (item == 9) {
+
+                throw new BadRecordException(
+                        "Writer 데이터 오류: " + item
+                );
+            }
+
+            jdbcTemplate.update(
+                    """
+                    INSERT INTO processed_items (
+                        item_value
+                    )
+                    VALUES (?)
+                    """,
+                    item
+            );
+        }
+    };
+}
+```
+
+이번 Writer에서 중요한 부분은 데이터베이스 트랜잭션입니다.
+
+예를 들어 두 번째 Chunk에 다음 데이터가 포함될 수 있습니다.
+
+```text
+[6, 7, 8, 9]
+```
+
+Processor에서는 7이 Skip됩니다.
+
+따라서 Writer에는 다음 데이터가 전달됩니다.
+
+```text
+[6, 8, 9]
+```
+
+Writer는 6과 8을 저장합니다.
+
+그런데 9를 처리할 때 예외가 발생합니다.
+
+```text
+INSERT 6 → 성공
+
+INSERT 8 → 성공
+
+9 → 예외 발생
+```
+
+이때 Writer가 Chunk 트랜잭션에 정상적으로 참여하고 있다면 앞서 수행한 INSERT도 롤백됩니다.
+
+따라서 6과 8이 이미 최종 저장되었다고 이해해서는 안 됩니다.
+
+이후 Chunk Scanning에서 개별 Item을 다시 처리하면서 정상적인 데이터를 저장합니다.
+
+---
+
+### SkipListener 구현
+
+이번에는 실제 Skip 발생 위치를 확인하도록 Listener를 구성하겠습니다.
+
+```java
+@Bean
+public SkipListener<Integer, Integer> skipListener() {
+
+    return new SkipListener<>() {
+
+        @Override
+        public void onSkipInRead(Throwable throwable) {
+
+            System.out.println(
+                    "[READ SKIP] " + throwable.getMessage()
+            );
+        }
+
+        @Override
+        public void onSkipInProcess(
+                Integer item,
+                Throwable throwable
+        ) {
+
+            System.out.println(
+                    "[PROCESS SKIP] item=" + item
+            );
+        }
+
+        @Override
+        public void onSkipInWrite(
+                Integer item,
+                Throwable throwable
+        ) {
+
+            System.out.println(
+                    "[WRITE SKIP] item=" + item
+            );
+        }
+    };
+}
+```
+
+Spring Batch 6.x에서는 다음 import를 사용합니다.
+
+```java
+import org.springframework.batch.core.listener.SkipListener;
+```
+
+SkipListener는 각 단계에서 Skip이 확정될 때 관련 정보를 전달받습니다.
+
+다만 Listener는 예외가 발생한 바로 그 순간에 호출된다고 보장되지 않습니다.
+
+특히 Writer의 SkipListener는 Chunk Scanning과 트랜잭션 처리 과정에서 호출됩니다.
+
+따라서 Listener 내부에서 별도의 오류 이력을 저장할 때는 트랜잭션 경계를 확인해야 합니다.
+
+---
+
+### Job과 Step 전체 구성
+
+이제 모든 구성 요소를 연결하겠습니다.
+
+`FaultToleranceConfig.java`
+
+```java
+package com.example.batch.config;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import com.example.batch.exception.BadRecordException;
+import com.example.batch.exception.TransientProcessException;
+
+import org.springframework.batch.core.configuration.annotation.StepScope;
+
+import org.springframework.batch.core.job.Job;
+import org.springframework.batch.core.job.builder.JobBuilder;
+import org.springframework.batch.core.repository.JobRepository;
+
+import org.springframework.batch.core.step.Step;
+import org.springframework.batch.core.step.builder.StepBuilder;
+
+import org.springframework.batch.core.listener.SkipListener;
+
+import org.springframework.batch.infrastructure.item.ItemReader;
+import org.springframework.batch.infrastructure.item.ItemProcessor;
+import org.springframework.batch.infrastructure.item.ItemWriter;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import org.springframework.jdbc.core.JdbcTemplate;
+
+import org.springframework.transaction.PlatformTransactionManager;
+
+@Configuration
+public class FaultToleranceConfig {
+
+    @Bean
+    public Job faultToleranceJob(
+            JobRepository jobRepository,
+            Step faultToleranceStep
+    ) {
+
+        return new JobBuilder(
+                "faultToleranceJob",
+                jobRepository
+        )
+                .start(faultToleranceStep)
+                .build();
+    }
+
+    @Bean
+    public Step faultToleranceStep(
+            JobRepository jobRepository,
+            PlatformTransactionManager transactionManager,
+            ItemReader<Integer> itemReader,
+            ItemProcessor<Integer, Integer> itemProcessor,
+            ItemWriter<Integer> itemWriter,
+            SkipListener<Integer, Integer> skipListener
+    ) {
+
+        return new StepBuilder(
+                "faultToleranceStep",
+                jobRepository
+        )
+                .<Integer, Integer>chunk(4)
+                .transactionManager(transactionManager)
+                .reader(itemReader)
+                .processor(itemProcessor)
+                .writer(itemWriter)
+                .faultTolerant()
+                .retry(TransientProcessException.class)
+                .retryLimit(1)
+                .skip(BadRecordException.class)
+                .skipLimit(3)
+                .skipListener(skipListener)
+                .build();
+    }
+
+    @Bean
+    @StepScope
+    public ItemReader<Integer> itemReader() {
+
+        return new ItemReader<>() {
+
+            private int index = 0;
+
+            @Override
+            public Integer read() {
+
+                int current = ++index;
+
+                if (current > 10) {
+                    return null;
+                }
+
+                if (current == 3) {
+
+                    throw new BadRecordException(
+                            "Reader 오류: " + current
+                    );
+                }
+
+                return current;
+            }
+        };
+    }
+
+    @Bean
+    @StepScope
+    public ItemProcessor<Integer, Integer> itemProcessor() {
+
+        AtomicBoolean firstFailure =
+                new AtomicBoolean(true);
+
+        return item -> {
+
+            if (item == 6
+                    && firstFailure.compareAndSet(true, false)) {
+
+                throw new TransientProcessException(
+                        "Processor 일시적 오류: " + item
+                );
+            }
+
+            if (item == 7) {
+
+                throw new BadRecordException(
+                        "Processor 데이터 오류: " + item
+                );
+            }
+
+            return item;
+        };
+    }
+
+    @Bean
+    public ItemWriter<Integer> itemWriter(
+            JdbcTemplate jdbcTemplate
+    ) {
+
+        return chunk -> {
+
+            for (Integer item : chunk) {
+
+                if (item == 9) {
+
+                    throw new BadRecordException(
+                            "Writer 데이터 오류: " + item
+                    );
+                }
+
+                jdbcTemplate.update(
+                        """
+                        INSERT INTO processed_items (
+                            item_value
+                        )
+                        VALUES (?)
+                        """,
+                        item
+                );
+            }
+        };
+    }
+
+    @Bean
+    public SkipListener<Integer, Integer> skipListener() {
+
+        return new SkipListener<>() {
+
+            @Override
+            public void onSkipInRead(Throwable throwable) {
+
+                System.out.println(
+                        "[READ SKIP] " + throwable.getMessage()
+                );
+            }
+
+            @Override
+            public void onSkipInProcess(
+                    Integer item,
+                    Throwable throwable
+            ) {
+
+                System.out.println(
+                        "[PROCESS SKIP] item=" + item
+                );
+            }
+
+            @Override
+            public void onSkipInWrite(
+                    Integer item,
+                    Throwable throwable
+            ) {
+
+                System.out.println(
+                        "[WRITE SKIP] item=" + item
+                );
+            }
+        };
+    }
+}
+```
+
+여기서 핵심 설정은 다음과 같습니다.
+
+```java
+.faultTolerant()
+.retry(TransientProcessException.class)
+.retryLimit(1)
+.skip(BadRecordException.class)
+.skipLimit(3)
+.skipListener(skipListener)
+```
+
+각 설정의 의미는 다음과 같습니다.
+
+| 설정 | 의미 |
+|---|---|
+| faultTolerant() | 내결함성 처리 활성화 |
+| retry(TransientProcessException.class) | 일시적인 Processor 오류 재시도 |
+| retryLimit(1) | 최초 실행 이후 추가 재시도 1회 |
+| skip(BadRecordException.class) | 데이터 오류 Skip |
+| skipLimit(3) | 전체 Skip 최대 3건 |
+| skipListener() | Skip 발생 구간 기록 |
+
+이번 예제에서는 예외 유형을 명확하게 구분했습니다.
+
+TransientProcessException은 Retry 대상입니다.
+
+BadRecordException은 Skip 대상입니다.
+
+따라서 데이터 자체가 잘못된 경우에는 불필요한 Retry를 수행하지 않도록 구성했습니다.
+
+---
+
+### Spring Boot 설정
+
+`application.yml`
+
+```yaml
+spring:
+  application:
+    name: spring-batch-fault-tolerance
+
+  datasource:
+    url: jdbc:h2:mem:batchdb
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+
+  sql:
+    init:
+      mode: always
+
+  batch:
+    jdbc:
+      initialize-schema: always
+
+    job:
+      enabled: true
+```
+
+이번 예제에서는 하나의 H2 데이터베이스를 사용합니다.
+
+Spring Batch의 메타데이터와 비즈니스 데이터가 동일한 DataSource를 사용하도록 구성했습니다.
+
+실제 운영에서는 별도의 데이터베이스를 사용하는 경우도 있지만, 이 예제에서는 트랜잭션과 Chunk Scanning을 확인하기 위해 구성을 단순화했습니다.
+
+---
+
+### Spring Boot 실행 클래스
+
+`BatchApplication.java`
+
+```java
+package com.example.batch;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class BatchApplication {
+
+    public static void main(String[] args) {
+
+        SpringApplication.run(
+                BatchApplication.class,
+                args
+        );
+    }
+}
+```
+
+애플리케이션을 실행합니다.
+
+```bash
+./gradlew bootRun
+```
+
+이 명령은 Spring Boot 애플리케이션을 실행합니다.
+
+등록된 Job이 시작되면 Reader, Processor, Writer 순서로 데이터를 처리합니다.
+
+---
+
+### 실행 과정 분석
+
+#### 첫 번째 Chunk
+
+Chunk Size는 4입니다.
+
+Reader는 다음과 같이 동작합니다.
+
+```text
+read() → 1
+
+read() → 2
+
+read() → 3에서 예외
+
+read() → 4
+
+read() → 5
+```
+
+숫자 3에서 Read Skip이 발생합니다.
+
+따라서 첫 번째 Chunk는 다음과 같습니다.
+
+```text
+[1, 2, 4, 5]
+```
+
+Processor에서는 모두 정상 처리됩니다.
+
+```text
+process(1) → 성공
+
+process(2) → 성공
+
+process(4) → 성공
+
+process(5) → 성공
+```
+
+Writer가 네 건을 저장합니다.
+
+```text
+write([1, 2, 4, 5])
+```
+
+정상적으로 저장되었다면 해당 Chunk의 트랜잭션이 Commit됩니다.
+
+---
+
+#### 두 번째 Chunk
+
+이제 Reader는 다음 데이터를 읽습니다.
+
+```text
+6
+7
+8
+9
+```
+
+두 번째 Chunk는 다음과 같습니다.
+
+```text
+[6, 7, 8, 9]
+```
+
+Processor는 숫자 6을 처리할 때 처음 한 번 예외를 발생시킵니다.
+
+```text
+process(6)
+
+TransientProcessException
+```
+
+이 예외는 Retry 대상입니다.
+
+따라서 RetryPolicy가 추가 실행을 허용합니다.
+
+```text
+process(6)
+
+Retry
+
+process(6)
+
+정상 처리
+```
+
+숫자 6은 최종적으로 정상 처리됩니다.
+
+이후 숫자 7에서 예외가 발생합니다.
+
+```text
+process(7)
+
+BadRecordException
+```
+
+이 예외는 Skip 대상입니다.
+
+따라서 숫자 7은 처리 결과에서 제외됩니다.
+
+숫자 8과 9는 Processor를 정상적으로 통과합니다.
+
+결과적으로 Writer에는 다음 Chunk가 전달됩니다.
+
+```text
+[6, 8, 9]
+```
+
+---
+
+#### Writer에서 오류 발생
+
+Writer는 데이터를 순서대로 저장합니다.
+
+```text
+INSERT 6 → 성공
+
+INSERT 8 → 성공
+
+9 → BadRecordException
+```
+
+숫자 9에서 예외가 발생합니다.
+
+이 예외는 Skip 대상으로 등록되어 있습니다.
+
+따라서 Spring Batch는 실패한 Chunk 트랜잭션을 롤백하고 Chunk Scanning을 수행할 수 있습니다.
+
+```text
+Chunk Transaction Rollback
+
+기존 INSERT 6 → 롤백
+
+기존 INSERT 8 → 롤백
+```
+
+이후 개별 Item을 다시 처리합니다.
+
+```text
+write([6]) → Commit
+
+write([8]) → Commit
+
+write([9]) → 실패 → Rollback → Skip
+```
+
+이 과정에서 Writer가 처음 저장한 6과 8의 결과는 롤백되었기 때문에 최종적으로 중복 저장되지 않습니다.
+
+단, 이 결과는 Writer가 Spring Batch의 Chunk 트랜잭션에 정상적으로 참여한다는 전제에서 성립합니다.
+
+---
+
+#### 세 번째 Chunk
+
+이제 남은 데이터는 숫자 10입니다.
+
+```text
+read() → 10
+
+read() → null
+```
+
+세 번째 Chunk에는 한 건이 포함됩니다.
+
+```text
+[10]
+```
+
+Processor에서 정상 처리됩니다.
+
+Writer에서도 정상 저장됩니다.
+
+따라서 마지막 Chunk가 Commit됩니다.
+
+입력 데이터가 모두 소진되었으므로 Step이 종료됩니다.
+
+---
+
+### 최종 실행 결과
+
+정상적으로 실행되었다면 다음과 같은 Skip 로그를 확인할 수 있습니다.
+
+```text
+[READ SKIP] Reader 오류: 3
+
+[PROCESS SKIP] item=7
+
+[WRITE SKIP] item=9
+```
+
+최종적으로 데이터베이스에 저장되는 데이터는 다음과 같습니다.
+
+```text
+1
+2
+4
+5
+6
+8
+10
+```
+
+실제 저장 결과를 조회하려면 다음 SQL을 실행합니다.
+
+```sql
+SELECT item_value
+FROM processed_items
+ORDER BY item_value;
+```
+
+예상 결과는 다음과 같습니다.
+
+```text
+ITEM_VALUE
+----------
+1
+2
+4
+5
+6
+8
+10
+```
+
+정상적으로 완료된 경우 주요 StepExecution 통계는 다음과 같습니다.
+
+| 항목 | 결과 |
+|---|---:|
+| 전체 원본 데이터 | 10 |
+| Read Count | 9 |
+| Read Skip Count | 1 |
+| Process Skip Count | 1 |
+| Write Skip Count | 1 |
+| 전체 Skip Count | 3 |
+| Write Count | 7 |
+| Step Status | COMPLETED |
+
+Read Count가 9인 이유는 숫자 3을 Reader가 정상적인 Item으로 반환하지 않았기 때문입니다.
+
+Write Count는 최종적으로 정상 저장된 7건입니다.
+
+Retry에 성공한 숫자 6은 Skip Count에 포함되지 않습니다.
+
+또한 Writer의 Chunk Scanning 과정에서는 일부 Processor나 Writer가 다시 호출될 수 있습니다.
+
+따라서 메서드 호출 횟수와 최종 Read Count 또는 Write Count는 서로 다를 수 있습니다.
+
+---
+
+### Skip Limit을 초과하면 어떻게 될까?
+
+이번에는 Skip Limit을 2로 변경하겠습니다.
+
+```java
+.skipLimit(2)
+```
+
+예외는 다음 세 구간에서 발생합니다.
+
+```text
+Reader → 숫자 3
+
+Processor → 숫자 7
+
+Writer → 숫자 9
+```
+
+첫 번째 Skip은 Reader에서 발생합니다.
+
+```text
+ReadSkipCount = 1
+```
+
+두 번째 Skip은 Processor에서 발생합니다.
+
+```text
+ProcessSkipCount = 1
+```
+
+현재 전체 Skip Count는 2입니다.
+
+```text
+Total SkipCount = 2
+```
+
+이제 Writer에서 숫자 9를 Skip해야 합니다.
+
+하지만 이미 Skip Limit에 도달했습니다.
+
+따라서 세 번째 Skip이 허용되지 않습니다.
+
+결과적으로 Step이 실패합니다.
+
+```text
+Step Status = FAILED
+```
+
+여기서 중요한 점은 다음과 같습니다.
+
+**Skip Limit은 각 처리 구간에 개별적으로 적용되는 것이 아니라 Step 전체의 Skip 횟수에 적용됩니다.**
+
+따라서 Reader에서 한 건, Processor에서 한 건을 Skip했다면 Writer에서는 이미 두 건의 Skip이 발생한 상태를 기준으로 판단합니다.
+
+---
+
+### Retry Limit을 초과하면 어떻게 될까?
+
+이번에는 Processor의 숫자 6에서 예외가 계속 발생하도록 변경하겠습니다.
+
+```java
+@Bean
+public ItemProcessor<Integer, Integer> itemProcessor() {
+
+    return item -> {
+
+        if (item == 6) {
+
+            throw new TransientProcessException(
+                    "Processor 오류: " + item
+            );
+        }
+
+        return item;
+    };
+}
+```
+
+Retry Limit은 다음과 같습니다.
+
+```java
+.retryLimit(1)
+```
+
+Spring Batch 6.x의 새로운 Chunk 구현에서는 최초 실행 이후 한 번 더 재시도합니다.
+
+따라서 숫자 6의 처리 흐름은 다음과 같습니다.
+
+```text
+process(6) → 실패
+
+process(6) → Retry 실패
+
+Retry Limit 소진
+```
+
+그런데 TransientProcessException은 Skip 대상으로 등록하지 않았습니다.
+
+따라서 더 이상 처리할 수 없습니다.
+
+결국 Step이 실패합니다.
+
+반면 다음과 같이 해당 예외도 Skip 대상으로 등록했다면 결과가 달라질 수 있습니다.
+
+```java
+.retry(TransientProcessException.class)
+.retryLimit(1)
+.skip(
+        BadRecordException.class,
+        TransientProcessException.class
+)
+.skipLimit(3)
+```
+
+이 경우 숫자 6을 재시도한 후에도 실패하면 Skip할 수 있습니다.
+
+다만 실제 비즈니스에서 이러한 설정이 적절한지는 별도로 판단해야 합니다.
+
+예를 들어 외부 API가 장애 상태인데 모든 Item을 Skip하도록 설정하면 대량의 데이터 누락이 발생할 수 있습니다.
+
+따라서 일시적인 시스템 오류를 무조건 Skip 대상으로 등록하는 것은 위험합니다.
+
+---
+
+### 전체 아키텍처
+
+지금까지 살펴본 Reader, Processor, Writer의 Skip과 Retry 흐름을 통합하면 다음과 같습니다.
+
+```mermaid
+flowchart TD
+    A["Spring Batch Job"] --> B["Chunk Step"]
+
+    B --> C["ItemReader"]
+
+    C --> D{"Reader 예외?"}
+
+    D -->|"예"| E["Retry 또는 Skip 정책"]
+    E --> F{"복구 가능?"}
+
+    F -->|"예"| C
+    F -->|"아니요"| Z["Step FAILED"]
+
+    D -->|"아니요"| G["ItemProcessor"]
+
+    G --> H{"Processor 예외?"}
+
+    H -->|"예"| I["RetryPolicy"]
+
+    I --> J{"Retry 가능?"}
+
+    J -->|"예"| G
+
+    J -->|"아니요"| K["SkipPolicy"]
+
+    K --> L{"Skip 가능?"}
+
+    L -->|"예"| M["문제 Item 제외"]
+    L -->|"아니요"| Z
+
+    H -->|"아니요"| N["ItemWriter"]
+    M --> N
+
+    N --> O{"Writer 예외?"}
+
+    O -->|"예"| P["RetryPolicy"]
+
+    P --> Q{"Retry 가능?"}
+
+    Q -->|"예"| N
+
+    Q -->|"아니요"| R["SkipPolicy 확인"]
+
+    R --> S{"Skip 가능?"}
+
+    S -->|"예"| T["Chunk Rollback"]
+    T --> U["Chunk Scanning"]
+    U --> V["개별 Item 저장 및 Skip"]
+
+    S -->|"아니요"| Z
+
+    O -->|"아니요"| W["Chunk Commit"]
+    V --> X["후속 Chunk 처리"]
+    W --> X
+
+    X --> Y{"남은 데이터?"}
+
+    Y -->|"예"| C
+    Y -->|"아니요"| AA["Step COMPLETED"]
+```
+
+이 그림은 Spring Batch 6.x의 주요 오류 처리 흐름을 개념적으로 나타낸 것입니다.
+
+기존 Spring Batch 5.x에서는 Processor와 Writer의 Retry가 Stateful Retry를 기반으로 수행되므로 일부 처리 경로에서 Chunk 롤백과 재실행이 추가됩니다.
+
+따라서 실제 내부 호출 순서를 분석할 때는 버전에 맞는 구현체를 기준으로 확인해야 합니다.
+
+---
+
+### 실무에서의 활용
+
+#### 1. Reader의 Skip이 반드시 다음 데이터를 보장한다고 가정하지 말자
+
+Reader는 내부적으로 읽기 위치를 관리합니다.
+
+따라서 예외가 발생한 이후 어떤 데이터를 반환하는지는 Reader 구현에 따라 달라집니다.
+
+특히 파일, Cursor, Paging 방식의 Reader는 내부 구조가 다릅니다.
+
+Reader Skip을 사용하기 전에 예외 발생 이후의 읽기 위치를 반드시 확인하는 것이 좋습니다.
+
+#### 2. Processor의 Retry는 입력 데이터의 멱등성을 고려하자
+
+Processor는 동일한 Item을 다시 처리할 수 있습니다.
+
+따라서 동일한 입력에 대해 같은 결과를 반환하도록 설계하는 것이 좋습니다.
+
+가능하면 Processor에서는 데이터 변환과 검증에 집중하고, 외부 시스템 변경은 별도의 계층으로 분리하는 것이 안전합니다.
+
+#### 3. Writer의 Retry는 데이터베이스 트랜잭션을 확인하자
+
+Writer가 데이터베이스에 데이터를 저장하는 경우 Retry가 동일한 트랜잭션에서 이루어지는지 확인해야 합니다.
+
+특히 데이터베이스가 트랜잭션을 실패 상태로 변경한 경우에는 동일 트랜잭션의 Retry가 성공하지 못할 수 있습니다.
+
+따라서 Writer 오류에서는 Retry뿐 아니라 Rollback과 Chunk Scanning까지 함께 고려해야 합니다.
+
+#### 4. Writer에서 외부 API를 호출할 때는 멱등성을 확보하자
+
+Writer가 외부 API를 호출한다면 데이터베이스 트랜잭션으로 외부 부작용을 되돌릴 수 없습니다.
+
+예를 들어 결제 API 호출에 성공했지만 응답 수신이 실패한 상황에서 Retry가 발생하면 중복 요청이 전달될 수 있습니다.
+
+따라서 결제, 포인트 지급, 쿠폰 발급과 같은 작업에서는 멱등성 키와 처리 상태 확인 기능을 함께 고려해야 합니다.
+
+#### 5. Skip 대상 예외를 지나치게 넓게 설정하지 말자
+
+다음과 같은 설정은 위험할 수 있습니다.
+
+```java
+.skip(Exception.class)
+```
+
+모든 Exception을 Skip 대상으로 등록하면 비즈니스적으로 중요한 오류까지 무시할 수 있습니다.
+
+가능하면 구체적인 예외를 지정해야 합니다.
+
+```java
+.skip(BadRecordException.class)
+```
+
+이렇게 하면 데이터 오류만 Skip하고 시스템 오류는 실패하도록 구성할 수 있습니다.
+
+#### 6. Retry 대상 예외도 구체적으로 지정하자
+
+모든 오류를 재시도한다고 해서 복구 가능성이 높아지는 것은 아닙니다.
+
+잘못된 입력 데이터나 비즈니스 검증 오류는 같은 요청을 반복하더라도 계속 실패할 가능성이 높습니다.
+
+따라서 Retry는 일시적인 장애에 우선 적용해야 합니다.
+
+#### 7. Retry Limit과 Skip Limit을 별도로 관리하자
+
+Retry Limit은 실패한 작업을 다시 실행할 수 있는 횟수를 제어합니다.
+
+Skip Limit은 Step 전체에서 허용할 데이터 제외 건수를 제한합니다.
+
+두 설정은 목적이 다릅니다.
+
+따라서 Retry 횟수가 많다고 Skip Limit이 증가하지 않으며, Skip Limit이 크다고 Retry 횟수가 증가하지도 않습니다.
+
+#### 8. Chunk Scanning의 성능 영향을 고려하자
+
+Writer에서 예외가 발생하면 Chunk Scanning으로 인해 Writer 호출 횟수가 증가할 수 있습니다.
+
+Chunk Size가 클수록 문제가 발생한 Chunk를 다시 처리하는 비용이 커질 수 있습니다.
+
+따라서 Writer 오류가 자주 발생하는 배치에서는 Chunk Size와 실제 오류 빈도를 함께 고려해야 합니다.
+
+#### 9. SkipListener로 오류 데이터를 추적하자
+
+Skip된 데이터는 최종 저장 대상에서 제외될 수 있습니다.
+
+따라서 어떤 데이터가 왜 Skip되었는지 확인할 수 있어야 합니다.
+
+운영 환경에서는 원본 데이터 식별자, JobExecutionId, StepExecutionId, 오류 유형, 발생 시각 등을 기록하는 것이 좋습니다.
+
+#### 10. Reader의 재시작 가능성을 검증하자
+
+Reader가 데이터를 읽는 과정에서 실패한 후 Job을 재시작할 수 있습니다.
+
+이때 마지막으로 읽은 위치가 올바르게 복원되지 않으면 데이터가 중복 처리되거나 누락될 수 있습니다.
+
+따라서 실제 운영에서는 ExecutionContext를 사용하는 Reader의 재시작 동작을 검증해야 합니다.
+
+#### 11. Retry가 성공한 데이터와 Skip된 데이터를 구분하자
+
+Retry가 발생하더라도 최종적으로 성공한 데이터는 정상 처리 결과에 포함됩니다.
+
+반면 Skip된 데이터는 결과에서 제외됩니다.
+
+따라서 단순한 예외 발생 횟수만으로 배치의 최종 성공 여부를 판단해서는 안 됩니다.
+
+Retry 횟수, Skip Count, 최종 Write Count를 함께 확인하는 것이 좋습니다.
+
+#### 12. 데이터 정합성이 중요한 작업에서는 Skip을 신중하게 사용하자
+
+결제, 정산, 주문과 같이 데이터의 완전성이 중요한 작업에서는 일부 Item이 누락되는 것만으로도 최종 결과가 잘못될 수 있습니다.
+
+이러한 경우에는 해당 Item을 Skip하기보다 Step을 실패시키고 별도의 복구 작업을 수행하는 것이 더 안전할 수 있습니다.
+
+---
+
+### 정리
+
+Spring Batch의 Skip과 Retry는 데이터 처리 과정에서 발생하는 오류를 정책적으로 제어하기 위한 핵심 기능입니다.
+
+하지만 ItemReader, ItemProcessor, ItemWriter에서 동일한 방식으로 동작하는 것은 아닙니다.
+
+ItemReader는 데이터를 한 건씩 읽습니다.
+
+따라서 오류가 발생한 경우 SkipPolicy를 통해 해당 예외를 허용하고 다음 read() 호출로 진행할 수 있습니다.
+
+다만 실제로 다음 데이터가 반환되는지는 Reader의 내부 상태 관리 방식에 따라 달라집니다.
+
+ItemProcessor는 이미 읽은 Item을 한 건씩 처리합니다.
+
+따라서 특정 Item에서 오류가 발생하면 동일한 Item을 다시 실행하거나 해당 Item을 Skip할 수 있습니다.
+
+Spring Batch 5.x의 기존 구현에서는 Stateful Retry를 통해 Chunk 롤백 이후에도 RetryContext를 유지하면서 작업을 다시 처리할 수 있었습니다.
+
+반면 Spring Batch 6.x의 새로운 ChunkOrientedStep에서는 Stateless Retry를 통해 실패한 Processor 호출을 해당 위치에서 재시도할 수 있습니다.
+
+ItemWriter는 여러 Item이 포함된 Chunk를 전달받습니다.
+
+따라서 Writer에서 예외가 발생하면 실패한 Item을 식별하기 위한 추가 작업이 필요할 수 있습니다.
+
+이때 사용하는 대표적인 기능이 Chunk Scanning입니다.
+
+Writer에서 Skip 가능한 오류가 발생하면 실패한 Chunk 트랜잭션을 롤백하고, 각 Item을 개별적으로 재처리하여 문제가 있는 Item을 제외할 수 있습니다.
+
+또한 Retry와 Skip은 서로 다른 정책을 사용합니다.
+
+RetryPolicy는 재시도할 예외와 최대 재시도 횟수를 결정합니다.
+
+SkipPolicy는 특정 예외를 Skip할 수 있는지 판단합니다.
+
+Retry Limit은 재시도 횟수를 제한합니다.
+
+Skip Limit은 Step 전체에서 제외할 수 있는 데이터 수를 제한합니다.
+
+이번 예제에서는 Reader에서 숫자 3을 Skip하고, Processor에서 숫자 6을 Retry하여 정상 처리했습니다.
+
+Processor에서 숫자 7은 Skip했고, Writer에서 숫자 9는 Chunk Scanning을 통해 Skip했습니다.
+
+따라서 총 10건의 입력 중 3건이 제외되고 최종적으로 7건의 데이터가 저장됩니다.
+
+이러한 과정은 Spring Batch가 오류를 무조건 무시하거나 재시도하는 것이 아니라, 오류의 발생 위치와 예외 유형에 따라 서로 다른 복구 전략을 적용한다는 사실을 보여줍니다.
+
+실무에서는 각 처리 단계의 입력 단위, Reader의 상태 관리, Processor의 멱등성, Writer의 트랜잭션, Chunk Scanning의 성능, Skip Limit 및 Retry Limit을 함께 고려해야 합니다.
+
+특히 최신 Spring Batch에서는 기존 Stateful Retry와 새로운 Stateless Retry의 차이를 이해해야 합니다.
+
+두 구현은 동일한 Skip과 Retry 개념을 제공하지만, 예외 발생 이후의 재처리 위치와 트랜잭션 경계가 다를 수 있습니다.
+
+결국 Spring Batch의 Skip & Retry Architecture를 이해하는 핵심은 **어떤 단계에서 오류가 발생했는지, 그 오류를 재시도할 수 있는지, 실패한 데이터를 제외해도 되는지, 그리고 트랜잭션을 안전하게 복구할 수 있는지를 함께 판단하는 것**입니다.
+
+#### 한 줄 요약
+
+**Spring Batch의 Skip & Retry Architecture는 Reader·Processor·Writer의 처리 특성에 따라 오류를 다르게 제어하는 내결함성 구조로, Reader는 읽기 상태를 고려한 Skip과 Retry, Processor는 Item 단위의 재시도와 제외, Writer는 Chunk 단위의 재시도 및 Chunk Scanning을 활용하며, Spring Batch 5.x와 6.x의 내부 구현 및 트랜잭션 차이를 이해하는 것이 중요합니다.**
