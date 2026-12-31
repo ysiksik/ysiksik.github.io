@@ -1,92 +1,65 @@
 ---
 layout: post
+title: '터미널 스케줄 API'
 bigtitle: 'Terminal Schedule API'
-subtitle: Terminal Schedule API
+subtitle: API Key 인증·Redis 캐싱·파일 다운로드 기반 B2B 터미널 스케줄 API 개발
 date: '2025-02-25 00:00:01 +0900'
 categories:
 - logistics
 comments: true
 ---
 
-# TERMINAL Schedule API
-
-# TERMINAL Schedule API
 * toc
 {:toc}
 
+### 프로젝트 개요
 
-## 1. 프로젝트 개요
-+ **프로젝트명:** 터미널 스케줄 API 개발
-+ **역할:** 백엔드 개발자
-+ **프로젝트 목적:**
-  + 터미널의 선박 입출항 및 작업 스케줄 데이터를 클라이언트에게 제공
-  + API 기반 데이터 판매 모델 구축을 통해 수익 창출
-  + REST API를 통해 클라이언트 및 내부 서비스와 연동하여 실시간 정보 제공
-+ **기술 스택:**
-  + **백엔드:** Java, Spring Boot
-  + **API 설계:** RESTful API, REST Docs 문서화
-  + **데이터베이스:** MSSQL, Redis
-  + **배포 및 운영:** Azure DevOps
-  + **보안:**  Spring Security, API Key 인증 
-  + **문서:** rest docs, swagger
+항만 터미널에서 수집한 **선박 입출항 일정과 하역·적재 작업 현황 데이터를 외부 고객사(터미널 운영사·선사·물류 클라이언트)와 내부 관리자에게 제공하는 B2B 터미널 스케줄 REST API**를 개발했습니다. `Spring Security` + `API Key` 인증, `Redis` 캐싱, `CSV`/`Excel` 다운로드, `Swagger` + `Spring REST Docs` 병행 문서화를 구축했습니다.
 
-## 2. 터미널 API 주요 기능
+| 항목 | 내용 |
+| --- | --- |
+| 역할 | 백엔드 개발자 |
+| 핵심 목표 | 터미널 스케줄 데이터 API 상품화, Client/Admin 권한 분리, 캐싱 최적화 및 대용량 파일 다운로드 지원 |
+| 기술 스택 | Java, Spring Boot, Spring Security, API Key 인증, MSSQL, Redis, Swagger, Spring REST Docs |
+| 배포 및 운영 | Azure DevOps |
 
-### 1. 터미널 목록 조회 
-- 터미널 목록을 제공하는 API
-- 터미널 코드, 터미널명, 항구 정보(Port Name, Port Code) 포함
-- 관리자(Admin) 및 클라이언트(Client) 권한에 따라 데이터 접근 범위 설정  
+### API 아키텍처 및 데이터 흐름
 
+```mermaid
+flowchart LR
+    EXT["외부 클라이언트 / 관리자"] -->|"API Key 인증"| SEC["Spring Security 권한 분리 (Client · Admin)"]
+    SEC --> API["Terminal Schedule REST API (Spring Boot)"]
+    API <--> REDIS[("Redis 캐시")]
+    API <--> DB[("MSSQL 터미널 DB")]
+    BATCH["정기 수집 · 갱신 배치"] --> DB
+```
 
-### 2. 터미널 스케줄 조회 (Client & Admin)
-- 터미널에 입항/출항하는 선박 스케줄 정보 제공
-- 검색 조건: 터미널 코드, 선박 ID, 페이지 정보 (페이징 지원)
-- 응답 데이터: 터미널 코드, 선박명, 항구 코드, 출항 일정(ETD), 도착 일정(ETA), 작업 일정
-- 비즈니스 목적:
-  + 클라이언트에게 데이터 판매
-  + 터미널 운영사 및 선사와 연동하여 데이터 활용 확대  
+### 주요 구현 내용
 
-### 3. 터미널 작업 현황 조회 (Admin Only)
-- 각 터미널에서 진행 중인 선박 작업 상태 제공
-- 선박별 하역(loading/unloading) 진행률 및 완료 상태 제공
-- API 호출 시 작업 스케줄이 실시간으로 업데이트됨  
+#### 1. 터미널 스케줄 조회 및 관리자 현황 API
 
-### 4. 터미널 스케줄 다운로드 API
-- 선박 스케줄 데이터를 CSV 또는 Excel 파일로 다운로드 가능
-- 터미널 코드, 선박명, 입출항 시간 포함
-- 페이징 정보가 없을 경우 전체 데이터를 제공하여 데이터 활용성 증가  
+- **터미널 목록 조회 API:** 터미널 코드·터미널명·항구 정보(`Port Name`/`Port Code`)를 제공하며 `Client`/`Admin` 권한별로 접근 범위를 제어했습니다.
+- **터미널 스케줄 조회 API (`Client` · `Admin`):** 터미널 코드, 선박 ID, 페이지 조건으로 선박명, 항구 코드, `ETD`/`ETA`, 작업 일정을 페이징 조회할 수 있도록 구현했습니다.
+- **터미널 작업 현황 조회 API (`Admin Only`):** 관리자 전용 권한으로 각 터미널의 선박별 하역(loading/unloading) 진행률과 완료 상태를 실시간 갱신해 제공했습니다.
 
-## 3. API 보안(Security) 적용 사항
+#### 2. 터미널 스케줄 파일 다운로드 API (`CSV` · `Excel`)
 
-### Spring Security 적용
-- API 요청에 대한 인증 및 권한 부여 처리
-- Client & Admin 사용자 권한 구분
-- 관리자(Admin) 전용 API와 클라이언트(Client) API를 별도로 관리하여 데이터 접근 제한  
+- 터미널 코드, 선박명, 입출항 일정을 `CSV` 또는 `Excel` 파일로 내려받는 다운로드 API를 구현했습니다. 페이징 파라미터가 없을 때 전체 조건 데이터를 내려받을 수 있도록 지원해 외부 활용성을 높였습니다.
 
-### API Key 인증 적용
-- 각 클라이언트별 고유 API Key 발급 및 사용 로그 모니터링
-- Unauthorized 요청 차단 및 보안 로깅  
+#### 3. 보안 · 캐싱 · 이중 문서화
 
-## 4. API 아키텍처 및 데이터 흐름
-- 데이터 수집: 터미널별 API/FTP에서 데이터를 가져와 데이터베이스에 저장
-- 배치 처리: 정해진 주기마다 최신 스케줄 데이터를 자동 업데이트
-- API 제공: 클라이언트 요청 시 데이터를 조회하여 JSON 응답
-- 데이터 최적화: Redis를 활용하여 API 응답 속도를 최적화  
+- **보안:** `Spring Security`와 클라이언트별 고유 `API Key` 인증, 호출 로그 모니터링, 미인증 요청 차단 및 `Admin`/`Client` 엔드포인트 권한 분리를 적용했습니다.
+- **성능 및 문서화:** `Redis` 캐싱으로 반복 조회 응답 속도를 개선하고, 개발 테스트용 `Swagger UI`와 고객사 배포용 `Spring REST Docs` HTML 문서를 병행 제공했습니다.
 
-## 5. API 문서화 (Swagger & REST Docs 병행 사용)
-### Swagger UI 적용
-- 개발자가 API를 쉽게 테스트하고 활용할 수 있도록 Swagger UI 제공
-- API 요청 및 응답 형식 자동 생성
-- API Key 인증 방식도 Swagger를 통해 설명
+### 성과 및 기여
 
-### REST Docs 적용 (Spring REST Docs 기반)
-- Swagger가 개발용이라면, REST Docs는 실제 서비스 운영 및 클라이언트용 API 문서 제공
-- HTML 기반 정적 문서 생성하여 클라이언트에게 API 사용법을 명확히 안내
-- API 변경 사항이 자동 반영되므로 유지보수 용이
+- 유료 B2B 터미널 스케줄 API 구축으로 데이터 수익 채널 확보 (**외부 고객사 2곳 도입 문의 및 기능 테스트 진행**)
+- `Redis` 캐싱 적용으로 **평균 API 응답 속도 약 40% 향상**
+- `API Key` 권한 분리 및 `Swagger`/`REST Docs` 문서 자동화로 보안성과 연동 협업 효율 개선
 
-## 6. 프로젝트 성과 및 기여도
-+ Terminal 스케줄 API 구축으로 매출 채널 확보
-+ 외부 고객사 2곳 도입 문의 및 기능 테스트 진행
-+ Redis 도입으로 평균 응답 속도 약 40% 향상
-+ API Key 기반 권한 분리로 보안 및 서비스 안정성 강화
-+ Swagger & REST Docs 기반 API 문서 자동화로 개발·운영 협업 효율 개선
+### 현재 관점에서 정리한 API 운영 보완 기준
+
+아래 내용은 당시 구현을 완료한 실적이 아니라, **파일 다운로드와 실시간 갱신이 포함된 데이터 API를 현재 관점에서 고도화한다면 보완할 기준**입니다.
+
+- **전체 데이터 다운로드의 메모리·조회 상한 보호:** 페이징 없는 전체 다운로드 요청은 조회 기간이나 대상 건수가 커질 때 서버 메모리 고갈(OOM)과 DB 장시간 락 위험이 있습니다. 조회 기간·최대 행 수 상한을 강제하고, DB 커서 조회와 스트리밍 출력(`CSV` 스트림 / `SXSSFWorkbook`)으로 메모리 사용량을 일정하게 유지하겠습니다.
+- **실시간 갱신 API의 업스트림 보호:** `Admin` 작업 현황 API 호출 시 외부/실시간 갱신이 동반되는 경로에는 짧은 TTL 캐시(또는 요청 병합)와 타임아웃을 적용해 연속 호출로 인한 업스트림 부하를 방지하겠습니다.

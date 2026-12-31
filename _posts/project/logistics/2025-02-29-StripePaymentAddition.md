@@ -1,441 +1,133 @@
 ---
 layout: post
+title: '유저 구매 과정 개선 - Stripe 결제 수단 추가'
 bigtitle: '유저 구매 과정 개선 - Stripe 결제 수단 추가'
-subtitle: 유저 구매 과정 개선 - Stripe 결제 수단 추가
+subtitle: Stripe Checkout · Webhook · Redis 상태 관리 기반 다중 결제 수단 구독 확장 (Java · Kotlin)
 date: '2025-02-28 00:00:01 +0900'
 categories:
 - logistics
 comments: true
 ---
 
-# 유저 구매 과정 개선 - Stripe 결제 수단 추가
-
-# 유저 구매 과정 개선 - Stripe 결제 수단 추가
 * toc
 {:toc}
 
-## 프로젝트 개요
-현재 Paypal 결제만 지원하는 문제로 인해 일부 글로벌 시장에서 결제 옵션이 제한됨. 이를 해결하기 위해 Stripe 결제를 추가하여 더 많은 고객이 원활하게 결제를 진행할 수 있도록 개선.
-+ **프로젝트명:** 유저 구매 과정 개선 - Stripe 결제 수단 추가
-+ **프로젝트 일정**
-  * 2025년 02월 01일 ~ 2025년 03월 13일 
-+ **역할:** 백엔드 개발자
-+ **프로젝트 목적:**
-  + Saas 내 Stripe 결제 수단을 추가하여 결제 전환율을 향상.
-  + 기존 Paypal 정책과 동일한 구독 정책을 유지하면서, Stripe를 통해 구독 결제를 지원.
-  + 사용자가 편리하게 결제할 수 있도록 결제 프로세스를 최적화.
-+ **프로젝트 팀 구성:**
-  + **백엔드 개발:** 2명
-  + **프론트엔드 개발:** 2명
-  + **기획:** 1명
-  + **디자인:** 1명
-  + **QA:** 1명
-+ **기술 스택:**
-  + **백엔드:** Java, Kotlin, Spring Boot
-  + **API 설계:** RESTful API
-  + **결제 시스템:** Stripe Subscriptions API
-  + **데이터베이스:** MSSQL, Redis
-  + **배포 및 운영:** Azure DevOps
-  + **로그 관리:** Slack API 연동 (에러 로그 자동 전송)
-  + **보안:** Spring Security, JWT 인증
+### 프로젝트 개요
 
-## 개발 내용
-1. 결제 수단 추가
-   + Stripe 결제를 구독 결제 방식으로 추가하여 결제 선택지 확장.
-   + 매달/매년 자동 결제 기능 구현 및 구독 갱신 처리.
-   + 기존 Paypal 결제 방식과 동일한 정책 적용하여 사용자 경험 일관성 유지.
-2. 구독 결제 프로세스 개선
-   + 구독 생성: 사용자가 선택한 플랜에 따라 Stripe 결제 세션 생성 및 처리.
-   + 구독 변경: 사용자가 플랜을 변경할 경우, 기존 구독을 해지하고 새로운 구독을 생성.
-   + 구독 해지: 사용자가 구독을 해지할 경우, Stripe API를 통해 자동 해지 처리 및 구독 종료.
-   + 결제 실패 처리: Stripe Webhook을 활용하여 결제 실패 시 사용자에게 알림 및 재결제 유도.
-3. 구독 정보 및 관리 페이지 개선
-   + My Plan & Credit 페이지 내 Stripe 결제 내역 추가 및 구독 상태 표시.
-   + 결제 수단(Credit Card 등) 정보 표시.
-   + Stripe Subscription ID를 Billing ID로 변환하여 내부 관리 시스템과 연동.
-   + Stripe에서 제공하는 결제 ID와 내부 Order ID 매핑을 통한 투명한 결제 이력 관리.
-4. 구매 페이지 최적화
-   + 결제 모델 선택 기능 추가: 월간/연간 구독 옵션을 제공하고 할인 혜택 안내
-   + Stripe 결제 UI 개선: Stripe Checkout 연동을 통한 원활한 결제 프로세스 제공.
-   + 플랜 업그레이드 최적화: 기존 플랜 사용자에게 적절한 업그레이드 옵션을 추천하여 추가 구매 유도.
+기존 PayPal 단독 결제 환경으로 인해 일부 글로벌 시장에서 결제 옵션이 제한되는 문제를 해결하기 위해, **Stripe Subscriptions API 기반 구독 결제 수단을 추가**했습니다. 기존 PayPal 구독 정책(월간·연간 플랜, 업그레이드/다운그레이드, 해지, 결제 실패 재시도)과의 일관성을 유지하면서 **Stripe Checkout 세션, `Redis` 기반 결제 진행 상태 관리, 프론트 콜백 + Stripe Webhook 이중 동기화, `Azure Service Bus` 이벤트 연계**를 `Java`·`Kotlin` 기반 Spring Boot 백엔드로 구현했습니다.
 
+| 항목 | 내용 |
+| --- | --- |
+| 개발 기간 | 2025.02.01 ~ 2025.03.13 |
+| 팀 구성 | 백엔드 2명, 프론트엔드 2명, 기획 1명, 디자인 1명, QA 1명 (총 7명) |
+| 담당 범위 | Stripe Checkout 세션 생성·조회·취소 API, 구독 생성/변경/해지 처리, Stripe Webhook 동기화, `Redis` 결제 세션 상태 관리, 내부 Billing/Order ID 매핑 및 정산·알림 연동 |
+| 기술 스택 | Java, Kotlin, Spring Boot, Spring Security, JWT, Stripe Subscriptions API, MSSQL, Redis, Azure Service Bus, Slack API |
+| 배포 및 운영 | Azure DevOps |
 
-## 주요 기능 및 API 연동
-+ Stripe API 연동
-  + 구독 Checkout 세션 생성 (사용자가 결제를 시작하면 Stripe에서 세션을 생성) 
-  + 구독 정보 조회 (Stripe의 결제 상태 및 플랜 정보 조회)
-  + 구독 취소 (사용자가 구독을 해지할 경우, Stripe에서 구독을 취소)
-  + Webhook을 통한 결제 실패 감지 및 대응
-+ 서비스 백엔드 API 역할
-  + 구독 생성 및 관리: Stripe Checkout 세션을 관리하고, 구독 생성 후 내부 데이터베이스에 구독 정보를 저장.
-  + 구독 변경 및 해지 처리: 사용자가 구독을 변경 또는 해지할 경우, Stripe API를 호출하여 상태를 갱신하고 내부 시스템에도 반영.
-  + 구독 플랜 가격 정보 제공: 내부 API에서 Stripe 및 Paypal 플랜 가격을 관리하고 사용자에게 제공.
-  + 결제 오류 및 실패 대응: Stripe Webhook을 통해 실패 정보를 수신하여 사용자에게 알림을 전송하고, Slack을 통해 운영팀에 즉시 알림.
-  + 내부 정산 시스템과 연동: Stripe 결제 데이터를 기반으로 사용자의 구독 상태 및 결제 이력을 관리하고, 정산 프로세스를 자동화.
-+ 백엔드 개발
-  + Stripe Webhook을 활용한 결제 상태 추적 및 자동 업데이트.
-  + Slack 알림을 통한 결제 오류 및 상태 모니터링.
-  + Redis 및 DB를 활용한 결제 세션 관리 및 트랜잭션 데이터 저장.
+### Stripe 구독 아키텍처 및 핵심 흐름
 
-## 구독 결제 프로세스 및 아키텍처 
+#### 1. Checkout 세션 검증 · `Redis` 상태 관리 · 구독 생성/변경 흐름
 
-### 구독 생성 Flow Chart
-
-~~~mermaid
-
-flowchart TD
-    
-    %% 시스템 정의
-    1["Front Page"]:::front
-    2["Backend API"]:::backend
-    3["Stripe"]:::stripe
-
-    %% 구독 결제 흐름
-    A["구독 결제 시작"] --> B["플랜 조회 API 호출"]:::backend
-    B --> C["구독 결제 페이지 이동"]:::front
-    C --> D["세션 생성 API 호출"]:::backend
-    
-    D --> E["Stripe에 구독 생성 요청"]:::stripe
-    E --> F{"Stripe 구독 생성 성공 여부"}:::stripe
-    
-    %% Stripe 구독 생성 성공/실패 분기
-    F -- ✅ 성공 --> G["구독 생성 API 호출"]:::backend
-    F -- ❌ 실패 --> H["구독 실패 페이지 이동"]:::front
-
-    %% Tradlinx 구독 생성 후 처리
-    G --> I{"Tradlinx 구독 생성 성공 여부"}:::backend
-    I -- ✅ 성공 --> J["구독 성공 페이지 이동"]:::front
-    I -- ❌ 실패 --> K["Slack 메시지 전송"]
-    K --> L["구독 대기 페이지 이동"]:::front
-    
-
-    %% 색상 스타일 지정
-    classDef front fill:#ffeb3b,stroke:#333,stroke-width:2px;
-    classDef backend fill:#ff80ab,stroke:#333,stroke-width:2px;
-    classDef stripe fill:#81d4fa,stroke:#333,stroke-width:2px;
-
-~~~
-
-### 구독 생성 Sequence Diagram
-
-~~~mermaid
-
+```mermaid
 sequenceDiagram
-    participant Front
-    participant Saas
-    participant Payment_API
-    participant Stripe
-    participant Membership_API
-    participant Service_Bus
-    participant Redis
-    participant Slack
-    participant ALARM_CENTER
+    autonumber
+    participant Front as 프론트엔드
+    participant SaaS as SaaS API
+    participant PayAPI as Payment API
+    participant Stripe as Stripe API
+    participant Member as Membership API
+    participant Redis as Redis (진행 상태)
+    participant Notify as 알림 센터 / Slack
 
-    Front->>Saas: 세션 생성 요청
-    Saas->>Payment_API: 사용자 결제 유효성 검사 요청
-    Payment_API->>Stripe: 결제 내역 요청
-    Stripe-->>Payment_API: 결제 내역 응답
+    Front->>SaaS: Checkout 세션 생성 요청
+    SaaS->>PayAPI: 기존 결제 내역 유효성 검사
+    PayAPI->>Stripe: Stripe 결제 내역 조회
+    Stripe-->>PayAPI: 조회 응답
+    SaaS->>Member: 내부 구독 유효성 검사 (신규/변경 가능 여부)
+    Member->>Redis: 결제 진행 상태 저장
+    Member-->>SaaS: 유효성 검증 통과
+    SaaS->>PayAPI: Stripe Checkout 세션 생성 요청
+    PayAPI->>Stripe: Checkout 세션 생성
+    Stripe-->>PayAPI: 세션 응답
+    PayAPI->>Redis: 세션 진행 상태 업데이트
+    PayAPI-->>Front: 세션 URL 반환
 
-    alt 결제 유효성 검사 실패
-        Payment_API-->>Saas: 에러 응답 (ex 결제 내역 있음)
-        Saas-->>Front: 에러 응답 (ex 결제 내역 있음)
-    else 결제 유효성 검사 성공
-        Payment_API-->>Saas: 유효성 검증 통과 응답
-        Saas->>Membership_API: 사용자 구독 유효성 검사 요청
+    Front->>Stripe: Stripe Checkout 결제 진행
+    alt 결제 성공 (Success URL 리턴)
+        Stripe-->>Front: 결제 성공 리턴
+        Front->>SaaS: 구독 생성 / 변경 요청
+        opt 구독 변경 시
+            PayAPI->>Stripe: 기존 Stripe 구독 취소 요청
+            Stripe-->>PayAPI: 취소 응답
+        end
+        SaaS->>PayAPI: 구독 결제 정보 저장 · Redis 상태 업데이트
+        PayAPI-->>Notify: 구독 시작/변경 메일 및 Slack 알림 (비동기)
+        SaaS->>Member: 내부 구독 생성/변경 반영 및 Redis 상태 삭제
+        Member-->>Front: 완료 응답 (실패 시 Slack 알림 · 대기 안내)
+    else 결제 취소/실패 (Cancel URL 리턴)
+        Stripe-->>Front: 결제 실패/취소 리턴
+    end
+```
 
-        alt 구독 유효성 검사 실패
-            Membership_API-->>Saas: 에러 응답 (ex 구독 내역 있음)
-            Saas-->>Front: 에러 응답 (ex 구독 내역 있음)
-        else 구독 유효성 검사 성공
-            Membership_API->>Redis: 상태 저장
-            Membership_API-->>Saas: 유효성 검증 통과 응답
+#### 2. Stripe Webhook 기반 비동기 구독 생성 · 결제 성공/실패 동기화
 
-            Saas->>Payment_API: 세션 생성 요청
-            Payment_API->>Stripe: 세션 생성 요청
-            Stripe-->>Payment_API: 세션 응답
-            Payment_API->>Redis: 상태 업데이트
-            Payment_API-->>Saas: 세션 응답
-            Saas-->>Front: 세션 응답
+프론트엔드 리다이렉트(Success URL) 누락이나 비동기 정기 결제 갱신·실패 이벤트에 대응하기 위해 **Stripe Webhook**으로 구독 상태를 동기화했습니다.
 
-            Front->>Stripe: 구독 결제 요청
-            alt Stripe 구독 생성 실패 (Cancel URL 호출)
-                Stripe-->>Front: 구독 생성 실패 (Cancel URL 호출)
-            else Stripe 구독 생성 성공 (Success URL 호출)
-                Stripe-->>Front: 구독 생성 성공 (Success URL 호출)
-                Front->>Saas: 구독 생성 요청
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Stripe as Stripe Webhook
+    participant PayAPI as Payment API
+    participant Redis as Redis
+    participant Bus as Azure Service Bus
+    participant Member as Membership API
+    participant Notify as 알림 센터 / Slack
 
-                alt 구독 생성 성공
-                    Saas->>Payment_API: 구독 결제 정보 생성 요청
-                    Payment_API->>Redis: 상태 업데이트
-                    Payment_API-->>Saas: 생성 성공 응답
-                    par
-                        Payment_API-)Slack: 구독 시작 알림 발송
-                        Payment_API-)ALARM_CENTER: 구독 시작 메일 발송
-                    end
-                    Saas->>Membership_API: 구독 정보 생성 요청
-                    Membership_API->>Redis: 상태 정보 삭제
-                    Membership_API-->>Saas: 생성 성공 응답
-                    Saas-->>Front: 생성 성공 응답
-                else 구독 생성 실패
-                    Saas->>Slack: 실패 알림 발송
-                    Saas-->>Front: 구독 생성 실패 응답
-                end
-            end
+    Note over Stripe,Notify: Checkout 완료 Webhook (비동기 구독 생성 보완)
+    Stripe->>PayAPI: Checkout 완료 Webhook 전송
+    PayAPI->>Stripe: Stripe 구독 상세 · 메타데이터 조회
+    Stripe-->>PayAPI: 구독 정보 응답 (실패 시 Slack 알림)
+    PayAPI->>Redis: 결제 진행 상태 조회
+    PayAPI->>PayAPI: 메타데이터 + 상태 정보로 구독 결제 정보 생성
+    PayAPI-->>Notify: 구독 시작 메일 및 Slack 알림 (비동기)
+    PayAPI->>Bus: 구독 생성 메시지 발행
+    Bus->>Member: 구독 생성 메시지 수신 및 내부 구독 완료
+
+    Note over Stripe,Notify: 정기 결제 성공 / 실패(5일 간격 2회 재시도 -> CANCEL)
+    Stripe->>PayAPI: 결제 성공 / 실패 / CANCEL Webhook 전송
+    alt 결제 성공
+        PayAPI->>PayAPI: 결제 내역 저장
+        PayAPI-->>Notify: 결제 성공 메일 및 Slack 알림 (비동기)
+    else 결제 실패 (1~3차) 및 최종 CANCEL
+        PayAPI-->>Notify: 실패 · 취소 Slack 알림 (비동기)
+        opt 최종 실패로 CANCEL 전환 시
+            PayAPI->>PayAPI: 구독 결제 정보 정리
+            PayAPI->>Bus: 구독 취소 메시지 발행
+            Bus->>Member: 구독 만료일 업데이트 및 취소 반영
+            PayAPI-->>Notify: 구독 취소 메일 발송 (비동기)
         end
     end
+```
 
-~~~
+### 주요 구현 내용
 
-### 구독 변경 Flow Chart
+#### 1. Stripe Checkout 기반 구독 생성·변경·해지 연동
 
-~~~mermaid
+- **구독 생성·변경:** 사용자가 월간·연간 플랜을 선택하면 기존 결제·구독 유효성 검증 후 `Stripe Checkout` 세션을 생성했습니다. 플랜 변경 시에는 신규 구독 생성과 함께 기존 Stripe 구독을 해지하고 내부 구독 상태를 일관되게 전환했습니다.
+- **구독 해지:** 사용자 해지 요청 시 `Payment API`에서 Stripe 구독 취소와 결제 정보 정리를 수행한 뒤 `Membership API`에 구독 만료일을 반영했습니다.
 
-flowchart TD
-    
-    %% 시스템 정의
-    1["Front Page"]:::front
-    2["Backend API"]:::backend
-    3["Stripe"]:::stripe
+#### 2. `Redis` 진행 상태 관리 및 내부 ID 매핑·정산 연계
 
-    A["구독 변경 시작"] --> B["플랜 조회 API 호출"]:::backend
-    B --> C["구독 변경 페이지 이동"]:::front
-    C --> D["구독 변경 세션 생성 API 호출"]:::backend
-    
-    D --> E["Stripe에 변경 구독 생성 요청"]:::stripe
-    E --> F{"Stripe 변경 구독 생성 성공 여부"}:::stripe
-    
-    %% Stripe 구독 생성 성공/실패 분기
-    F -- ✅ 성공 --> G["변경 구독 생성 API 호출"]:::backend
-    G --> M["stripe에 기존 구독 삭제 요청"]:::stripe
-    M --> N["Tradlinx 변경 구독 생성 및 기존 구독 해지"]:::backend
-    F -- ❌ 실패 --> H["구독 실패 페이지 이동"]:::front
+- **세션 진행 상태 추적:** 결제 세션 생성부터 구독 완료 전까지의 중간 상태를 `Redis`에 저장·갱신하고, 완료 시 정리함으로써 프론트 콜백과 Webhook 경로가 동일한 컨텍스트를 참조할 수 있게 구성했습니다.
+- **ID 매핑 및 이력 투명성:** `Stripe Subscription ID`를 내부 `Billing ID`로 변환하고 Stripe 결제 ID와 내부 `Order ID`를 매핑해, 기존 PayPal 결제 내역과 함께 `My Plan & Credit` 페이지 및 내부 정산 시스템에서 통합 관리되도록 연동했습니다.
 
-    %% Tradlinx 구독 생성 후 처리
-    N --> I{"Tradlinx 구독 생성 성공 여부"}:::backend
-    I -- ✅ 성공 --> J["구독 성공 페이지 이동"]:::front
-    I -- ❌ 실패 --> L["Slack 메시지 전송"]
-    L --> K["구독 대기 페이지 이동"]:::front
-    
+#### 3. Webhook 예외 대응 및 운영 관측
 
-    %% 색상 스타일 지정
-    classDef front fill:#ffeb3b,stroke:#333,stroke-width:2px;
-    classDef backend fill:#ff80ab,stroke:#333,stroke-width:2px;
-    classDef stripe fill:#81d4fa,stroke:#333,stroke-width:2px;
+- Stripe 구독 조회 실패, 구독 생성 실패, 정기 결제 실패(1~3차 재시도 및 최종 취소) 이벤트를 감지해 `Slack` 운영 알림과 사용자 이메일 안내를 자동 발행했습니다.
 
+### 현재 관점에서 정리한 다중 PG 구독 설계 보완
 
-~~~
+아래 내용은 당시 구현을 완료한 실적이 아니라, **프론트 콜백과 Webhook이 공존하는 다중 PG 구독 시스템을 현재 관점에서 고도화한다면 보완할 기준**입니다.
 
-### 구독 변경 Sequence Diagram
-
-~~~mermaid
-
-sequenceDiagram
-    participant Front
-    participant Saas
-    participant Payment_API
-    participant Stripe
-    participant Membership_API
-    participant Service_Bus
-    participant Redis
-    participant Slack
-    participant ALARM_CENTER
-
-    Front->>Saas: 세션 생성 요청
-    Saas->>Payment_API: 사용자 결제 유효성 검사 요청
-    Payment_API->>Stripe: 결제 내역 요청
-    Stripe-->>Payment_API: 결제 내역 응답
-
-    alt 결제 유효성 검사 실패
-        Payment_API-->>Saas: 에러 응답 (ex 결제 내역 있음)
-        Saas-->>Front: 에러 응답 (ex 결제 내역 있음)
-    else 결제 유효성 검사 성공
-        Payment_API-->>Saas: 유효성 검증 통과 응답
-        Saas->>Membership_API: 사용자 구독 유효성 검사 요청
-
-        alt 구독 유효성 검사 실패
-            Membership_API-->>Saas: 에러 응답 (ex 구독 내역 없음)
-            Saas-->>Front: 에러 응답 (ex 구독 내역 없음)
-        else 구독 유효성 검사 성공
-            Membership_API->>Redis: 상태 저장
-            Membership_API-->>Saas: 유효성 검증 통과 응답
-
-            Saas->>Payment_API: 세션 생성 요청
-            Payment_API->>Stripe: 세션 생성 요청
-            Stripe-->>Payment_API: 세션 응답
-            Payment_API->>Redis: 상태 업데이트
-            Payment_API-->>Saas: 세션 응답
-            Saas-->>Front: 세션 응답
-
-            Front->>Stripe: 구독 결제 요청
-            alt Stripe 구독 생성 실패 (Cancel URL 호출)
-                Stripe-->>Front: 구독 생성 실패 (Cancel URL 호출)
-            else Stripe 구독 생성 성공 (Success URL 호출)
-                Stripe-->>Front: 구독 생성 성공 (Success URL 호출)
-                Front->>Saas: 구독 생성 요청
-
-                alt 구독 생성 성공
-                    Saas->>Payment_API: 구독 결제 정보 변경 요청
-                    Payment_API->>Stripe: 기존 구독 취소 요청
-                    Stripe-->>Payment_API: 기존 구독 취소 응답
-                    Payment_API->>Redis: 상태 업데이트
-                    Payment_API-->>Saas: 생성 성공 응답
-                    par
-                        Payment_API-)Slack: 구독 변경 알림 발송
-                        Payment_API-)ALARM_CENTER: 구독 변경 메일 발송
-                    end
-                    Saas->>Membership_API: 구독 정보 변경 요청
-                    Membership_API->>Redis: 상태 정보 삭제
-                    Membership_API-->>Saas: 변경 성공 응답
-                    Saas-->>Front: 변경 성공 응답
-                else 구독 생성 실패
-                    Saas->>Slack: 실패 알림 발송
-                    Saas-->>Front: 구독 변경 실패 응답
-                end
-            end
-        end
-    end
-
-~~~
-
-### STRIPE WEBHOOK으로 구독 생성 Sequence Diagram
-
-~~~mermaid
-
-sequenceDiagram
-    participant STRIPE
-    participant PAYMENT_API
-    participant REDIS
-    participant AZURE_SERVICE_BUS
-    participant MEMBERSHIP_API
-    participant ALARM_CENTER
-    participant SLACK
-
-    STRIPE--)PAYMENT_API: 구독 세션 CHECK OUT 성공 WEBHOOK
-    PAYMENT_API->>STRIPE: 구독 정보 요청
-    STRIPE-->>PAYMENT_API: 구독 정보 응답
-
-    alt STRIPE 구독 정보 요청 실패
-        PAYMENT_API-->>SLACK: 구독 정보 조회 실패 알림
-        PAYMENT_API-->>STRIPE: 구독 정보 요청 재시도 또는 실패 응답
-    else 구독 정보 요청 성공
-        PAYMENT_API->>PAYMENT_API: 구독 정보에서 메타 데이터 조회
-        PAYMENT_API->>REDIS: 상태 정보 조회
-        REDIS-->>PAYMENT_API: 상태 정보 응답
-        PAYMENT_API->>PAYMENT_API: (메타 데이터 + 상태 정보)로 구독 결제 정보 생성
-
-        par
-            PAYMENT_API-)SLACK: 구독 시작 알림 발송
-            PAYMENT_API-)ALARM_CENTER: 구독 시작 메일 발송
-        end
-
-        PAYMENT_API->>AZURE_SERVICE_BUS: 구독 생성 요청 메시지 전송
-        MEMBERSHIP_API--)AZURE_SERVICE_BUS: 구독 생성 메시지 수신
-        MEMBERSHIP_API->>MEMBERSHIP_API: 구독 생성 완료
-    end
-
-
-~~~
-
-### 구독 해지 Flow Chart
-
-~~~mermaid
-
-flowchart TD
-    
-    1["Front Page"]:::front
-    2["Backend API"]:::backend
-    3["Stripe"]:::stripe
-    
-  A[구독 해지]
-  B[구독 변경 페이지]:::front
-  C{"구독 해지?"}:::front
-  D[End]
-  E[구독 해지 API]:::backend
-  F[STRIPE 구독 취소]:::stripe
-  A --> B
-  B --> C
-  C -- NO --> B
-  C -- YES --> D
-  C --> E
-  E -.-> F
-  
-  classDef front fill:#ffeb3b,stroke:#333,stroke-width:2px;
-  classDef backend fill:#ff80ab,stroke:#333,stroke-width:2px;
-  classDef stripe fill:#81d4fa,stroke:#333,stroke-width:2px;
-
-
-~~~
-
-### 구독 해지 Sequence Diagram
-
-~~~mermaid
-
-sequenceDiagram
-    participant FRONT
-    participant SaaS
-    participant MEMBERSHIP_API
-    participant PAYMENT_API
-    participant STRIPE
-    FRONT->>SaaS: 구독 해제 요청
-    SaaS->>PAYMENT_API: 구독 해제 요청
-    PAYMENT_API->>STRIPE: 구독 취소 요청
-    STRIPE-->>PAYMENT_API: 구독 취소 완료 응답
-    PAYMENT_API-->>SaaS: 구독 결제 정보 삭제 및 PAYPAL 구독 취소 성공 응답
-    SaaS->>MEMBERSHIP_API: 구독 해제 요청 (구독 만료일을 현재 구독 만료일로 설정)
-    MEMBERSHIP_API-->>SaaS: 구독 해제 성공 응답
-    SaaS-->>FRONT: 구독 해제 완료 응답
-
-~~~
-
-
-### STRIPE 구독 결제 성공 웹훅 Sequence Diagram
-
-~~~mermaid
-
-sequenceDiagram
-    participant STRIPE
-    participant PAYMENT_API
-    participant ALARM_CENTER
-    participant SLACK
-    STRIPE--)PAYMENT_API: 결제 성공 웹훅 이벤트 전송
-    PAYMENT_API->>PAYMENT_API: 웹훅 검증 (구독 결제 여부 확인)
-    alt 구독 결제 성공
-        PAYMENT_API->>PAYMENT_API: 결제 내역 저장
-        PAYMENT_API-)ALARM_CENTER: 결제 성공 메일 발송 (비동기)
-        PAYMENT_API-)SLACK: 결제 성공 알림 전송 (비동기)
-    end
-    
-~~~
-
-### STRIPE 구독 결제 실패로 인한 상태 변경 웹훅 Sequence Diagram
-
-~~~mermaid
-
-sequenceDiagram
-    participant STRIPE
-    participant PAYMENT_API
-    participant MEMBERSHIP_API
-    participant AZURE_SERVICE_BUS
-    participant ALARM_CENTER
-    participant SLACK
-    STRIPE->>STRIPE: 결제 실패 감지 (1차 시도)
-    STRIPE--)PAYMENT_API: 결제 실패 웹훅 이벤트 전송
-    PAYMENT_API-)SLACK: 결제 실패 알림 전송 (비동기)
-    STRIPE->>STRIPE: 5일 후 재결제 시도 (2차 시도)
-    STRIPE--)PAYMENT_API: 결제 실패 웹훅 이벤트 전송
-    PAYMENT_API-)SLACK: 결제 실패 알림 전송 (비동기)
-    STRIPE->>STRIPE: 5일 후 재결제 시도 (3차 시도)
-    STRIPE--)PAYMENT_API: 결제 실패 웹훅 이벤트 전송
-    PAYMENT_API-)SLACK: 결제 실패 알림 전송 (비동기)
-    alt 모든 결제 시도 실패
-        STRIPE->>STRIPE: 구독 상태를 CANCEL로 변경
-        STRIPE--)PAYMENT_API: 웹훅 이벤트 전송 (구독 상태: CANCEL)
-        PAYMENT_API->>PAYMENT_API: 구독 결제 정보 삭제
-        PAYMENT_API->>AZURE_SERVICE_BUS: 구독 취소 메시지 큐에 전송
-        PAYMENT_API-)ALARM_CENTER: 구독 취소 메일 전송 (비동기)
-        PAYMENT_API-)SLACK: 구독 취소 알림 전송 (비동기)
-        MEMBERSHIP_API--)AZURE_SERVICE_BUS: 구독 취소 요청 메시지 수신
-        MEMBERSHIP_API->>MEMBERSHIP_API: 구독 취소 처리 (구독 만료일 업데이트)
-    end
-
-~~~
+- **Success URL 콜백과 Webhook의 동시 도착(Race Condition) 수렴:** 사용자가 Checkout을 완료하면 프론트 `Success URL` 요청과 `Stripe Webhook`이 거의 동시에 도착해 `Redis` 상태 조회·삭제와 구독 생성이 경합할 수 있습니다. `Redis` 임시 상태에 의존하기보다 DB의 `(stripe_checkout_session_id)` 또는 `stripe_subscription_id` 고유 제약과 분산 락(또는 `UPSERT` 상태 전이)을 기준 원장으로 삼고, `Webhook`을 최종 진실 원천(Source of Truth)으로 설계해 이중 생성·상태 유실을 원천 차단하겠습니다.
+- **다중 PG(PayPal · Stripe) 공통 추상화:** PayPal과 Stripe는 세션·구독·Webhook 이벤트 형식이 다르지만 내부 구독 생명주기(생성·변경·해지·갱신·실패 취소)는 동일합니다. 결제 수단별 어댑터와 공통 내부 이벤트 스키마로 경계를 분리하고, Stripe Webhook 서명(`Stripe-Signature`) 검증과 `event.id` 멱등 저장을 공통 필터로 일원화하겠습니다.
