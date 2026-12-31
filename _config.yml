@@ -484,6 +484,8 @@ exclude:
   - vendor
   - Gemfile
   - Gemfile.lock
+  # Original exchange screenshots are not part of the public portfolio.
+  - assets/img/coin-exchange
 
 include:
   - .well-known
