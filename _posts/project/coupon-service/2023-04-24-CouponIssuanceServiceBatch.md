@@ -1,5 +1,6 @@
 ---
 layout: post
+title: '배치 (Batch)'
 bigtitle: '쿠폰 서비스'
 subtitle: Quartz 기반 통계·외부 파일 연동·운영 배치 개발
 date: '2023-04-24 00:00:00 +0900'

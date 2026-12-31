@@ -1,5 +1,6 @@
 ---
 layout: post
+title: '관리자 (Admin)'
 bigtitle: '쿠폰 서비스'
 subtitle: 프로모션·타겟팅·수신 동의·통계·권한 관리 운영 웹(Admin) 개발
 date: '2023-04-27 00:00:00 +0900'

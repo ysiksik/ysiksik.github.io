@@ -1,5 +1,6 @@
 ---
 layout: post
+title: '휴대폰 소액결제 요청 가상 시뮬레이터'
 bigtitle: '쿠폰 서비스'
 subtitle: 휴대폰 소액결제 가상 시뮬레이터 단독 개발 (Spring Boot · JPA · React)
 date: '2023-05-03 00:00:01 +0900'

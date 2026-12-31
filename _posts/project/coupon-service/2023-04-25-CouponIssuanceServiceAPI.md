@@ -1,5 +1,6 @@
 ---
 layout: post
+title: 'REST API'
 bigtitle: '쿠폰 서비스'
 subtitle: 쿠폰 조회·발급 및 수신 동의·결제 결과 연동 REST API 개발
 date: '2023-04-25 00:00:01 +0900'
