@@ -488,6 +488,8 @@ exclude:
   - assets/img/coin-exchange
   # Original coupon-service diagrams and internal UI screenshots are excluded from public builds.
   - assets/img/coupon-service
+  # Original payment-system diagrams and internal UI screenshots are excluded from public builds.
+  - assets/img/payment-system
 
 include:
   - .well-known
