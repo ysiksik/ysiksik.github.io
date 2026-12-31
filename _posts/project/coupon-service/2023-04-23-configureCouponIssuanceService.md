@@ -1,43 +1,133 @@
 ---
 layout: post
 bigtitle: '쿠폰 서비스'
-subtitle: 쿠폰 서비스 구성
+subtitle: 휴대폰 소액결제 마케팅·쿠폰 플랫폼 아키텍처와 처리 흐름
 date: '2023-04-23 00:00:00 +0900'
 categories:
 - coupon-service
 comments: true
 ---
 
-# 쿠폰 발급 서비스 구성
-
-# 쿠폰 발급 서비스 구성
 * toc
 {:toc}
 
-## 개요
-+ 휴대폰 소액 결제 마케팅 및 쿠폰 서비스 
+### 프로젝트 개요
 
-## 서비스 구성
-+ ![img_1.png](../../../assets/img/coupon-service/configureCouponIssuanceService_1.png)
+휴대폰 소액결제와 연계해 **프로모션 쿠폰 발급·조회·사용·취소(복원) 및 마케팅 문자 발송을 지원하는 마케팅·쿠폰 플랫폼**의 백엔드 개발에 참여했습니다. 이 글은 본 프로젝트의 전체 시스템 구성과 핵심 도메인 흐름을 일반화해 정리한 개요 문서이며, 세부 구현은 배치·API·관리자·검증 도구별 후속 글에서 다룹니다.
 
-## 쿠폰 발급/사용 프로세스 
-+ 고객 프로모션 쿠폰 발급 프로세스 (타겟팅)
-  + ![img_2.png](../../../assets/img/coupon-service/configureCouponIssuanceService_2.png)
-+ 고객 프로모션 쿠폰 발급 프로세스 (MPAY 쿠폰 신규 발급)
-  + ![img_3.png](../../../assets/img/coupon-service/configureCouponIssuanceService_3.png)
-+ 고객 프로모션 쿠폰 사용 프로세스
-  + ![img_4.png](../../../assets/img/coupon-service/configureCouponIssuanceService_4.png)
+| 구분 | 기간 | 인원 | 주요 담당 영역 | 주요 기술 환경 |
+| --- | --- | --- | --- | --- |
+| 플랫폼 본체 (API · Admin · Batch) | 2019.08 ~ 2021.04 | 2명 | REST API, 운영자 웹(Admin), 정기·수동 배치 개발 | Java 7, Spring 4.1, MyBatis, Quartz, PostgreSQL(PPAS), JSP/jQuery |
+| 검증 도구 (결제 시뮬레이터 · 자동 시나리오 테스트) | 2021.01 ~ 2021.04 | 1명 | 가상 결제 시뮬레이터 및 E2E 시나리오 테스트 자동화 도구 단독 개발 | Java 8, Spring Boot 2.2, JPA, Querydsl, React 16(시뮬레이터), Jenkins |
 
-## 광고 문자 전송 프로세스
-+ 고객 결제 후 광고 문자 전송(CP 광고 문자 전송) 프로세스
-  + ![img_5.png](../../../assets/img/coupon-service/configureCouponIssuanceService_5.png)
-+ 멀티 벌크 광고 문자 전송(CP 광고 문자 전송) 프로세스
-  + ![img_6.png](../../../assets/img/coupon-service/configureCouponIssuanceService_6.png)
-+ CTN 광고 문자 전송 프로세스
-  + ![img_7.png](../../../assets/img/coupon-service/configureCouponIssuanceService_7.png)
+### 전체 시스템 구성
 
-## 휴대폰 소액 결제 요청 처리 SEQUENCE DIAGRAM
-+ ![img_8.png](../../../assets/img/coupon-service/configureCouponIssuanceService_8.png)
+플랫폼은 제휴 결제 경로(콘텐츠 제공사 CP · 결제대행사 PG · 결제 중계 시스템)와 제휴 앱, 문자 발송 게이트웨이, 사내 데이터 분석·감사 로그 시스템 사이에서 **프로모션 조건 관리, 쿠폰 상태 제어, 수신 동의 검증, 통계·파일 배치 연동**을 담당합니다.
 
-## 휴대폰 소액 결제 취소 요청 처리 SEQUENCE DIAGRAM
-+ ![img_9.png](../../../assets/img/coupon-service/configureCouponIssuanceService_9.png)
+```mermaid
+flowchart LR
+    USER["이용자"] --> CP["제휴 CP / PG"]
+    USER --> APP["제휴 결제 앱"]
+    ADMIN_USER["운영자"] --> ADMIN["관리자 웹 (Admin)"]
+
+    CP -->|"쿠폰 조회 · 수신 동의"| API["쿠폰 플랫폼 REST API"]
+    APP -->|"신규 가입 발급 · 쿠폰 조회 · 동의"| API
+    CP -->|"결제 / 취소 요청"| PAY["결제 중계 시스템"]
+
+    subgraph PLATFORM["쿠폰 · 마케팅 플랫폼"]
+        API
+        ADMIN
+        BATCH["정기 · 수동 배치 (Quartz)"]
+        ENGINE["타겟팅 · 쿠폰 · 문자 처리 모듈"]
+        DB[("플랫폼 DB (PostgreSQL)")]
+
+        API --> DB
+        ADMIN --> DB
+        BATCH --> DB
+        ENGINE --> DB
+    end
+
+    PAY -->|"쿠폰 사용 검증"| ENGINE
+    PAY -->|"결제 · 취소 내역 전달"| SYNC["결제 · 고객 데이터 연동 채널"]
+    SYNC -->|"데이터 현행화"| ENGINE
+
+    ENGINE -->|"수신 동의 검증 후 발송 요청"| SMS["외부 문자 발송 게이트웨이"]
+    SMS -->|"쿠폰 · 광고 문자"| USER
+
+    BATCH <-->|"통계 · 한도 · 등급 · 감사 로그 파일 연동"| EXT["외부 분석 · 감사 · 고객 시스템"]
+```
+
+- **웹·API·배치 영역(개발 담당):** 프로모션·타겟팅·수신 동의·통계·배치 이력을 다루는 관리자 웹, 외부 연동용 REST API, 통계 집계·결제 및 파트너 파일 생성·외부 파일(`SFTP` 기반 `File ↔ DB`) 연동·만기 파티션 삭제를 처리하는 배치 작업을 구현했습니다.
+- **실시간 엔진·외부 중계 영역(연동 대상):** 결제 중계 시스템과 데이터 연동 채널을 통해 들어오는 결제·취소 내역을 기반으로 실시간 쿠폰 사용 검증·타겟팅·문자 게이트웨이 연동이 수행되며, 이 구간의 검증 효율을 높이기 위해 별도 **결제 가상 시뮬레이터**와 **자동 시나리오 테스트 도구**를 단독 개발했습니다.
+
+### 핵심 도메인 흐름
+
+#### 1. 결제 연계 쿠폰 발급·사용 및 취소 복원
+
+쿠폰 생명주기는 **프로모션 등록 → 조회·적용 → 결제 승인 및 내역 현행화·타겟팅 발급 → 결제 취소 시 복원/회수** 단계로 이어집니다. 아래 다이어그램은 정상 승인 기준의 대표 처리 흐름 예시입니다.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant User as 이용자
+    participant CPG as 제휴 CP / PG
+    participant API as 쿠폰 REST API
+    participant Pay as 결제 중계 / 데이터 연동
+    participant Core as 쿠폰 · 타겟팅 처리 모듈
+    participant DB as 플랫폼 DB
+    participant SMS as 문자 발송 게이트웨이
+
+    User->>CPG: 상품 결제 요청
+    CPG->>API: 사용 가능 쿠폰 조회
+    API->>DB: 유효 쿠폰 조회
+    DB-->>API: 유효 쿠폰 결과 반환
+    API-->>CPG: 사용 가능 쿠폰 응답
+
+    alt 쿠폰 적용 결제 요청 (정상 승인 예시)
+        CPG->>Pay: 결제 요청 (적용 쿠폰 정보 포함)
+        Pay->>Core: 쿠폰 사용 검증 요청
+        Core->>DB: 쿠폰 유효성 확인 및 사용 처리
+        Core-->>Pay: 쿠폰 검증 응답
+    else 일반 결제 요청
+        CPG->>Pay: 결제 요청 (일반 결제)
+    end
+
+    Pay-->>CPG: 결제 승인 응답
+    CPG-->>User: 상품 결제 응답
+    Pay->>Core: 결제 완료 내역 연동 전달
+    Core->>DB: 결제 내역 현행화 및 타겟팅 조건 검증
+
+    opt 타겟팅 조건 충족 시
+        Core->>DB: 신규 프로모션 쿠폰 발급 저장
+        opt 문자 수신 동의 고객
+            Core->>SMS: 쿠폰 발급 안내 문자 요청
+            SMS-->>User: 쿠폰 안내 문자 전송
+        end
+    end
+```
+
+- **결제 후 타겟팅 발급:** 운영자가 프로모션과 타겟팅 조건을 등록해 두면, 결제 완료 내역이 데이터 연동 채널을 거쳐 현행화된 뒤 조건을 만족하는 고객에게 쿠폰을 발급하고 수신 동의 고객에게 안내 문자를 발송합니다.
+- **제휴 앱 신규 가입 발급:** 제휴 결제 앱의 신규 가입 요청 시 REST API가 발급 자격을 검증해 발급 정보를 등록하고, 문자 발송 흐름을 통해 안내 문자를 전달합니다.
+- **결제 시 쿠폰 사용 및 취소 처리:** 결제 단계에서 사용 가능한 쿠폰을 조회해 적용 요청하면 검증과 승인·현행화 과정을 거쳐 상태가 `발급 → 사용`으로 반영됩니다. 이후 결제가 취소되면 취소 거래의 성격에 따라 구분 처리합니다.
+  - **쿠폰을 사용해 결제한 거래 취소:** 사용했던 쿠폰 상태를 다시 `발급(미사용)`으로 복원합니다.
+  - **타겟팅 발급 조건이 되었던 결제 취소:** 조건 미충족에 따라 해당 결제로 발급된 쿠폰을 회수(취소)하고, 수신 동의 고객에게 취소 안내 문자를 발송합니다.
+
+#### 2. 마케팅 광고 문자 발송 프로세스
+
+마케팅 문자는 발송 트리거와 대상 추출 방식에 따라 세 가지 경로로 동작하며, 발송 직전 단계에서 공통 검증을 거칩니다.
+
+| 발송 유형 | 트리거 및 대상 선정 방식 | 공통 검증 및 발송 |
+| --- | --- | --- |
+| 결제 후 연동 발송 | 운영자가 등록한 광고 콘텐츠를 기준으로 결제 완료 이벤트 전달 시 대상 조회 | 광고 수신 동의 확인 후 외부 문자 게이트웨이로 발송 |
+| 대량 벌크 발송 | 1차 조건 추출(이전 추출 데이터 정리 후 재적재) → 모수 조회 → 발송 일정에 맞춰 2차 발송 대상 추출 | **광고 수신 동의 여부 및 월별 발송 횟수 제한** 검증 후 발송 |
+| 지정 리스트 발송 | 운영자가 대상 번호 리스트를 업로드해 모수를 조회하고 일정에 맞춰 2차 발송 대상 추출 | **광고 수신 동의 여부 및 월별 발송 횟수 제한** 검증 후 발송 |
+
+### 세부 구현 시리즈 구성
+
+이 프로젝트의 실제 구현 내용과 기술적 고민은 역할별 후속 글로 나누어 정리했습니다.
+
+1. **Batch:** Quartz 기반 정기·수동 배치, 외부 `SFTP` 파일 연동(`File ↔ DB`), 통계 집계 및 보관 기간 만기 파티션 삭제
+2. **API:** 쿠폰 조회·발급, 광고·PUSH 수신 동의 관리, 결제 및 취소 처리 결과 전송 요청 REST API와 전송 구간 보안
+3. **Admin:** 프로모션·타겟팅·수신 동의·광고 발송·통계 및 권한 관리 운영 웹
+4. **휴대폰 소액결제 요청 가상 시뮬레이터 (1인 개발):** 결제·취소 및 쿠폰 발급/사용/복원 흐름을 검증하는 Spring Boot · JPA · React 기반 테스트 웹 도구
+5. **자동 시나리오 테스트 프로그램 (1인 개발):** 프로모션 유형별 결제 → 발급 → 사용 → 복원 → 취소 E2E 검증과 오류 이력 저장을 Jenkins 스케줄로 자동화한 도구

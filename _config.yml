@@ -486,6 +486,8 @@ exclude:
   - Gemfile.lock
   # Original exchange screenshots are not part of the public portfolio.
   - assets/img/coin-exchange
+  # Original coupon-service diagrams and internal UI screenshots are excluded from public builds.
+  - assets/img/coupon-service
 
 include:
   - .well-known
