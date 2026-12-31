@@ -14,13 +14,13 @@ comments: true
 
 ### 프로젝트 개요
 
-글로벌 물류 SaaS 고객을 위해 **PayPal Subscriptions API 기반 정기 구독 결제 및 구독 생명주기 관리 시스템**을 구축했습니다. 기존 프라이싱 플랜을 글로벌 친화적인 월간·연간 모델로 개편하고, **2주 Free Trial 전환(즉시 유료 전환 시 400 Credit 지급), 플랜 업그레이드/다운그레이드, 사용자·관리자 해지, PayPal 외부 직접 취소·환불, 3단계 결제 실패 자동 취소**까지 전 과정을 `Membership API` · `Payment API` · `Azure Service Bus` · `알림 센터` · `Slack`과 연계해 구현했습니다.
+글로벌 물류 SaaS 고객을 위해 **PayPal Subscriptions API 기반 정기 구독 결제 및 구독 생명주기 관리 시스템**을 구축했습니다. 기존 프라이싱 플랜을 글로벌 친화적인 월간·연간 모델로 개편하고, **2주 Free Trial 전환(즉시 유료 전환 시 400 Credit 지급), 플랜 업그레이드/다운그레이드, 사용자·관리자 해지, PayPal 외부 직접 일시 정지·취소·환불, 3단계 결제 실패 자동 취소**까지 전 과정을 `Membership API` · `Payment API` · `Azure Service Bus` · `알림 센터` · `Slack`과 연계해 구현했습니다.
 
 | 항목 | 내용 |
 | --- | --- |
 | 개발 기간 | 2024.07.15 ~ 2024.08.27 (Demo: 07.31, 결제 기능 출시: 08.14, 정식 오픈: 08.27) |
 | 팀 구성 | 백엔드 4명, 프론트엔드 2명, 기획 1명, 디자인 1명, QA 1명 (총 9명) |
-| 담당 범위 | PayPal 구독 생성·변경·해지·조회·인보이스 REST API, 실패 보상(롤백) 흐름, PayPal Webhook 상태 동기화, `Azure Service Bus` 비동기 구독 취소 연동, 백오피스 구독·정산 관리 |
+| 담당 범위 | PayPal 구독 생성·변경·해지·조회·인보이스 REST API, 실패 보상(롤백) 흐름, PayPal Webhook 검증·중복 방지·상태 동기화, `Azure Service Bus` 비동기 구독 취소 연동, 백오피스 구독·정산 관리 |
 | 기술 스택 | Java, Spring Boot, Spring Security, JWT, PayPal Subscriptions API, MSSQL, Redis, Azure Service Bus, Slack API |
 | 배포 및 운영 | Azure DevOps |
 
@@ -31,7 +31,7 @@ comments: true
 | 프라이싱 플랜 | 월간 / 연간 결제 모델(연간 결제 할인), 구독 변경 시 차액 추가 결제 또는 크레딧 환불 | 플랜 가격 조회 API 및 SaaS 내 구독 관리 페이지 제공 |
 | 2주 Free Trial 전환 | 신규 사용자 2주 무료 Trial 제공, 종료 후 유료 자동 시작; **Trial 중 즉시 유료 결제 시 Trial 종료 + 400 Credit 추가 지급** | `Membership API`에서 기존 구독 유형(신규 vs Trial) 분기 후 크레딧 충전 |
 | 결제 실패 재시도 | 최초 실패 후 **5일 간격 2회(5일 후·10일 후)** 추가 결제 시도; 최종 실패 시 `SUSPEND` 전환 후 구독 자동 취소·만료 | 회차별 `Slack` 알림 + 최종 `SUSPEND` 시 PayPal 취소 확정 및 `Azure Service Bus` 취소 발행 |
-| 외부 직접 취소 · 환불 | 사용자가 PayPal에서 직접 일시 정지·취소하거나 환불이 발생한 경우 | `PayPal Webhook` 수신 즉시 내부 구독·결제 상태 동기화 및 CX 팀 `Slack` 알림 |
+| 외부 직접 일시 정지 · 취소 · 환불 | 사용자가 PayPal에서 직접 일시 정지·취소하거나 환불이 발생한 경우 | `PayPal Webhook` 서명·유효성 검증 및 중복 방지 후 내부 상태 동기화·CX 팀 `Slack` 알림 |
 
 ### 구독 생명주기 및 분산 보상 아키텍처
 
@@ -73,7 +73,7 @@ sequenceDiagram
             PayAPI-->>SaaS: 구독 결제 정보 저장 완료
             SaaS-->>Front: 성공 응답
             PayAPI-->>Notify: 구독 시작 메일 · Slack 알림 (비동기)
-        else 결제 실패 (보상 트랜잭션)
+        else 결제 실패 (보상 호출)
             PayAPI->>PayPal: PayPal 구독 취소 요청 (status: cancel)
             PayAPI-->>SaaS: 실패 응답
             SaaS->>Member: 내부 구독 롤백 요청
@@ -210,15 +210,16 @@ sequenceDiagram
 - 구독 생성·변경 실패 시 `PayPal 취소 + 내부 구독 롤백` 보상 흐름과 `Webhook + Azure Service Bus` 기반 비동기 상태 동기화 구현
 - 결제 실패·외부 취소·일시 정지 발생 시 `Slack` 실시간 알림 연계로 CX 및 운영 대응 시간 단축
 
-### 현재 관점에서 정리한 구독 결제 설계 보완
+### 아키텍처 확장 관점의 고도화 방향
 
-아래 내용은 당시 구현을 완료한 실적이 아니라, **외부 PG 구독 결제와 분산 서비스 동기화를 현재 백엔드 관점에서 고도화한다면 보완할 설계 기준**입니다.
+아래 두 주제는 당시 운영 범위를 넘어 **분산 구독·결제 플랫폼의 장기 일관성과 회계 정합성을 한 단계 끌어올리기 위한 아키텍처 확장 방향**입니다.
 
-#### 1. 분산 보상(Saga)의 부분 실패 복구와 Outbox · 정기 대사
+#### 1. 분산 보상(Saga)의 상태 영속화와 외부 PG 원장 자동 대사(Reconciliation)
 
-- **문제 인식:** 구독 생성·변경 중 결제 실패 시 수행하는 보상 호출(`PayPal 취소` → `Membership API 롤백`) 자체가 네트워크 타임아웃으로 실패하거나, `Payment API`가 DB에서 결제 정보를 삭제한 직후 `Azure Service Bus` 발행이 실패하면 PayPal과 내부 구독 상태가 영구 불일치(Drift)할 수 있습니다.
-- **보완 설계:** 구독 생성·변경 요청을 상태 머신 기반 사가(Saga) 테이블로 추적하고, 결제 상태 변경과 Outbox 이벤트 레코드 저장을 **단일 DB 트랜잭션으로 원자 커밋**한 뒤 별도 릴레이 프로세스가 `Azure Service Bus`로 `at-least-once` 발행하고 컨슈머가 멱등 처리하도록 분리하겠습니다. 추가로 주기적 대사 배치가 PayPal Subscriptions API에서 활성/취소 상태를 조회해 내부 원장과 대조·보정하는 안전망을 두겠습니다.
+- **확장 과제:** 현재 구독 생성·변경 실패 시 동기 HTTP 보상 호출(`PayPal 취소 → Membership API 롤백`)을 수행하고, Webhook 취소 시 DB 삭제 후 `Azure Service Bus` 메시지를 발행합니다. 트래픽과 외부 API 타임아웃 빈도가 높아지면 보상 호출 자체가 실패하거나 발행 직전 장애가 발생해 PayPal 상태와 내부 구독 원장 간 장기 드리프트(Drift)가 누적될 수 있습니다.
+- **확장 설계:** DB 변경과 Outbox 이벤트 저장을 단일 트랜잭션으로 커밋하고 별도 릴레이 프로세스가 `Azure Service Bus`로 `at-least-once` 발행하는 구조로 분산 결합을 끊겠습니다. 이에 더해 **일간 구독 대사 배치**가 PayPal Subscriptions API의 실제 활성/정지/취소 상태와 내부 `Membership`·`Payment` 원장을 교차 검증해 불일치 건을 자동 탐지·보정하도록 구성하겠습니다.
 
-#### 2. Webhook 서명 검증 · 이벤트 멱등성 · 역순 도착 방어
+#### 2. 구독 크레딧·환불·부분 차액의 복식부기 원장(Double-Entry Ledger) 모델 전환
 
-- **보완 설계:** PayPal Webhook은 동일 이벤트가 중복 전송되거나 순서가 뒤바뀌어 도착할 수 있습니다. PayPal 공식 서명 검증을 통과한 요청만 수용하고 `paypal_webhook_event_id` 고유 제약으로 중복 처리를 차단하며, 이벤트 생성 시각(`create_time`)과 허용 상태 전이(`ACTIVE → SUSPENDED → CANCELLED`)를 검증해 늦게 도착한 결제 성공 이벤트가 이미 확정된 취소·환불 상태를 덮어쓰지 않도록 보호하겠습니다.
+- **확장 과제:** Trial 전환 시 400 Credit 지급, 플랜 변경 시 차액 결제·크레딧 환불, 인보이스 결제와 환불이 얽히면 단순 상태 컬럼 업데이트만으로는 특정 시점의 크레딧 잔액과 매출 인식(Revenue Recognition)을 역추적하기 어렵습니다.
+- **확장 설계:** 결제·크레딧·환불 내역을 수정 불가능한(Append-Only) 복식부기 분개 원장 이벤트로 기록하고, 사용자 화면과 정산 리포트는 원장 기반 집계 뷰로 분리해 회계 감사 추적성과 환불·차액 재계산 정확도를 함께 확보하겠습니다.
